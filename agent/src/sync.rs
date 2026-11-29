@@ -366,7 +366,15 @@ pub fn resume(record: &mut TxnRecord, replica: &mut Replica) -> Result<(u64, Str
     if record.phase != "applying" {
         return Err("INVALID_REQUEST transaction is not in apply".into());
     }
-    ensure_blobs(record, replica)?;
+    if record.changes.is_empty() {
+        if let Err(error) = ensure_blobs(record, replica) {
+            let _lock = workspace::registry_lock()?;
+            workspace::clear_journal(&replica.state)?;
+            return Err(error);
+        }
+    } else {
+        ensure_blobs(record, replica)?;
+    }
     let desired = Manifest::from_entries(record.entries.clone())?;
     let policy = record.policy.compile()?;
     fault_point()?;
