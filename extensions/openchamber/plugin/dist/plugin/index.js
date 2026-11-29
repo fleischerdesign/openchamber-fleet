@@ -2,15 +2,17 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { compileExcludes, hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
+import { parseDurationMs } from '../duration.js';
 import { FleetError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
-import { runWorkspace, syncForRun, syncOnlyState } from '../run.js';
+import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { scratchConfig } from '../scratch.js';
-import { replicaState } from '../status.js';
+import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../v1/errors.js';
-import { transferSourceIdentity, transferTargetIdentity, connectSsh, downloadFile, execCommand, recoverWorkspace, status, syncWorkspace, uploadFile, } from '../v1/operations.js';
+import { supportsReplicaPool } from '../v1/claim.js';
+import { transferSourceIdentity, transferTargetIdentity, connectSsh, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../v1/operations.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
@@ -134,6 +136,9 @@ function hostOf(config, input, operation) {
         throw new AgentError('HOST_NOT_ALLOWED', `host ${JSON.stringify(alias)} is not allowed for ${operation}`);
     }
     return host;
+}
+function hostPolicy(host) {
+    return { maxReplicas: host.maxReplicas, idleMs: host.replicaIdleHours * 3_600_000 };
 }
 function sessionIDOf(context) {
     if (!context?.sessionID)
@@ -385,12 +390,48 @@ export default {
                     recovery: boolean,
                     statusLabel: string,
                     nextStep: string,
-                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep']),
+                    poolSupported: boolean,
+                    maxReplicas: { type: ['number', 'null'] },
+                    idleMs: { type: ['number', 'null'] },
+                    replicas: { type: 'array', items: schema({
+                            replicaId: { type: 'number' },
+                            root: string,
+                            state: string,
+                            generation: { type: 'number' },
+                            manifestDigest: string,
+                            owner: string,
+                            lastOwner: string,
+                            lastUsedAt: { type: 'number' },
+                            journalPhase: string,
+                            entries: { type: 'number' },
+                        }, ['replicaId', 'root', 'state', 'generation', 'manifestDigest', 'lastUsedAt', 'entries']) },
+                    store: { type: ['object', 'null'], additionalProperties: { type: 'number' } },
+                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
                     const config = await workspaceOfTarget(ctx, context, targetOf(input));
                     const host = hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
-                    const info = await withClient(host, context, (client) => status(client, config.name, host.root, context?.signal));
+                    const { info, summary } = await withClient(host, context, async (client) => {
+                        const info = await status(client, config.name, host.root, context?.signal);
+                        const supported = supportsReplicaPool(client);
+                        let pool = null;
+                        if (supported) {
+                            try {
+                                await openWorkspaceReadOnly(client, config.name, host.root, context?.signal);
+                            }
+                            catch {
+                                // An absent or unopened workspace still has a status; only the
+                                // pool detail is unavailable.
+                            }
+                            try {
+                                pool = await poolStatus(client, config.name, host.root, context?.signal);
+                            }
+                            catch {
+                                // A replica.list failure must never turn status into an error.
+                            }
+                        }
+                        return { info, summary: poolSummary({ supported, pool }) };
+                    });
                     const state = selected === 'scratch'
                         && info.generation === 0
                         && info.recovery !== true
@@ -408,6 +449,11 @@ export default {
                         recovery: info.recovery === true,
                         statusLabel: state.label,
                         nextStep: state.nextStep,
+                        poolSupported: summary.supported,
+                        maxReplicas: summary.maxReplicas,
+                        idleMs: summary.idleMs,
+                        replicas: summary.replicas,
+                        store: summary.store,
                     });
                 },
             });
@@ -476,6 +522,7 @@ export default {
                         excludes,
                         mode,
                         owner: ownerOf(context),
+                        ...hostPolicy(host),
                         ...(typeof input.planToken === 'string' ? { planToken: input.planToken } : {}),
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
@@ -543,6 +590,7 @@ export default {
                             timeoutMs: exec.timeoutMs,
                             target: selected,
                             owner: ownerOf(context),
+                            ...hostPolicy(host),
                             startupSignal: context?.signal,
                             agentPath: agentPath(),
                         });
@@ -574,6 +622,7 @@ export default {
                         env: exec.env,
                         timeoutMs: exec.timeoutMs,
                         owner: ownerOf(context),
+                        ...hostPolicy(host),
                         unmanaged: selected === 'scratch',
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
@@ -677,14 +726,15 @@ export default {
                         sync: syncMode,
                         excludes: extra,
                         owner: ownerOf(context),
+                        ...hostPolicy(host),
                         signal: context?.signal,
                         onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     };
                     if (background) {
                         await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes });
                         const prepared = selected === 'scratch'
-                            ? { sync: null, required: false }
-                            : await withClient(host, context, (client) => syncForRun(client, config, host, {
+                            ? { sync: null, required: false, pin: null }
+                            : await withClient(host, context, (client) => prepareBackgroundRun(client, config, host, {
                                 ...common,
                                 argv: exec.argv,
                             }), { closeOnAbort: false });
@@ -705,7 +755,9 @@ export default {
                                 ? { expectedManifestDigest: prepared.sync.manifestDigest }
                                 : {}),
                             ...(typeof prepared.sync?.replicaId === 'number' ? { preferReplica: prepared.sync.replicaId } : {}),
+                            ...(prepared.pin === null ? {} : { pinId: prepared.pin.pinId, pinExpiresAt: prepared.pin.expiresAt }),
                             owner: ownerOf(context),
+                            ...hostPolicy(host),
                             target: selected,
                             startupSignal: context?.signal,
                             agentPath: agentPath(),
@@ -729,6 +781,7 @@ export default {
                             env: exec.env,
                             timeoutMs: exec.timeoutMs,
                             owner: ownerOf(context),
+                            ...hostPolicy(host),
                             unmanaged: true,
                             signal: context?.signal,
                             onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
@@ -903,6 +956,7 @@ export default {
                         root: host.root,
                         path: artifact,
                         dest: target,
+                        unmanaged: selected === 'scratch',
                         expectedTarget: target,
                         ...(targetIdentity.dev === null ? {} : { expectedParentDev: targetIdentity.dev }),
                         ...(targetIdentity.ino === null ? {} : { expectedParentIno: targetIdentity.ino }),
@@ -983,6 +1037,7 @@ export default {
                         root: host.root,
                         path: remotePath,
                         source,
+                        unmanaged: true,
                         expectedDev: sourceIdentity.dev,
                         expectedIno: sourceIdentity.ino,
                         overwrite: input.overwrite === true,
@@ -1076,6 +1131,7 @@ export default {
                         root: host.root,
                         path: remotePath,
                         dest: destination,
+                        unmanaged: selected === 'scratch',
                         expectedTarget: destination,
                         ...(targetIdentity.dev === null ? {} : { expectedParentDev: targetIdentity.dev }),
                         ...(targetIdentity.ino === null ? {} : { expectedParentIno: targetIdentity.ino }),
@@ -1205,6 +1261,82 @@ export default {
                         nextStep: ready
                             ? recovered ? 'The replica is ready; continue with fleet_sync.' : 'No action needed.'
                             : 'Inspect the workspace and retry fleet_recover.',
+                    });
+                },
+            });
+            tools.add({
+                name: 'fleet_gc',
+                description: 'Collect unreferenced blobs and manifests from the project store on one host. Dry-run by default: it reports what would be deleted unless dryRun=false. minAge accepts a duration such as 30m, 1h or 7d; the agent default is seven days.',
+                options: { codemode: false, permission: 'fleet.gc' },
+                input: schema({
+                    host: string,
+                    dryRun: boolean,
+                    minAge: string,
+                }, ['host']),
+                output: output({
+                    workspace: string,
+                    host: string,
+                    dryRun: boolean,
+                    minAgeMs: { type: ['number', 'null'] },
+                    deletedBlobs: { type: 'number' },
+                    deletedBytes: { type: 'number' },
+                    deletedManifests: { type: 'number' },
+                    skipped: boolean,
+                    reason: { type: ['string', 'null'] },
+                    nextStep: string,
+                }, ['workspace', 'host', 'dryRun', 'deletedBlobs', 'deletedBytes', 'deletedManifests', 'skipped', 'reason', 'nextStep']),
+                async execute(input, context) {
+                    const config = await workspaceOf(ctx, context);
+                    const host = hostOf(config, input, 'workspace');
+                    const dryRun = input.dryRun !== false;
+                    let minAgeMs;
+                    if (input.minAge !== undefined) {
+                        if (typeof input.minAge !== 'string' || input.minAge.length === 0) {
+                            throw new AgentError('INVALID_REQUEST', 'minAge must be a duration string such as 30m, 1h or 7d');
+                        }
+                        try {
+                            minAgeMs = parseDurationMs(input.minAge);
+                        }
+                        catch (error) {
+                            throw new AgentError('INVALID_REQUEST', error instanceof Error ? error.message : String(error));
+                        }
+                    }
+                    const descriptor = JSON.stringify({
+                        workspaceId: config.name,
+                        host: host.alias,
+                        ssh: host.ssh,
+                        port: host.port,
+                        root: host.root,
+                        dryRun,
+                        minAgeMs: minAgeMs ?? null,
+                    });
+                    await assertPermission(ctx, context, 'fleet.gc', [descriptor], {
+                        workspace: workspaceLabel(config),
+                        host: host.alias,
+                        dryRun,
+                        ...(minAgeMs === undefined ? {} : { minAgeMs }),
+                    }, [descriptor]);
+                    const result = await withClient(host, context, (client) => storeGc(client, {
+                        workspaceId: config.name,
+                        dryRun,
+                        ...(minAgeMs === undefined ? {} : { minAgeMs }),
+                        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                    }));
+                    return jsonResult({
+                        workspace: workspaceLabel(config),
+                        host: host.alias,
+                        dryRun,
+                        minAgeMs: minAgeMs ?? null,
+                        deletedBlobs: result.deletedBlobs,
+                        deletedBytes: result.deletedBytes,
+                        deletedManifests: result.deletedManifests,
+                        skipped: result.skipped === true,
+                        reason: result.reason ?? null,
+                        nextStep: result.skipped === true
+                            ? 'A sync holds the store lock; retry later.'
+                            : dryRun
+                                ? 'Review the counts; rerun with dryRun=false to delete.'
+                                : 'No action needed.',
                     });
                 },
             });

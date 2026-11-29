@@ -86,7 +86,11 @@ export function isJobRecord(value) {
         && (value.endedAt === undefined || isInteger(value.endedAt))
         && (value.exitCode === undefined || value.exitCode === null || isInteger(value.exitCode))
         && (value.signal === undefined || value.signal === null || isInteger(value.signal))
-        && (value.error === undefined || typeof value.error === 'string');
+        && (value.error === undefined || typeof value.error === 'string')
+        && (value.pinId === undefined || isNonEmptyString(value.pinId))
+        && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
+        && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
+        && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt));
 }
 export function isStartRequest(value) {
     if (!isRecord(value))
@@ -106,6 +110,10 @@ export function isStartRequest(value) {
         && (value.expectedManifestDigest === undefined || isNonEmptyString(value.expectedManifestDigest))
         && (value.owner === undefined || isNonEmptyString(value.owner))
         && (value.preferReplica === undefined || (isInteger(value.preferReplica) && value.preferReplica >= 0))
+        && (value.maxReplicas === undefined || (isInteger(value.maxReplicas) && value.maxReplicas >= 1 && value.maxReplicas <= 16))
+        && (value.idleMs === undefined || (isInteger(value.idleMs) && value.idleMs > 0))
+        && (value.pinId === undefined || isNonEmptyString(value.pinId))
+        && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
         && isNonEmptyString(value.agentPath)
         && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
         && (value.sshEnv === undefined || isEnv(value.sshEnv))

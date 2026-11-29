@@ -1,4 +1,49 @@
 /** Human-readable replica state shared by the plugin card and the status section. */
+function formatPoolBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0)
+        return '0 B';
+    const units = [
+        ['TB', 1024 ** 4],
+        ['GB', 1024 ** 3],
+        ['MB', 1024 ** 2],
+        ['KB', 1024],
+    ];
+    for (const [unit, size] of units) {
+        if (bytes >= size) {
+            const value = bytes / size;
+            return `${value.toFixed(1).replace(/\.0$/, '')} ${unit}`;
+        }
+    }
+    return `${bytes} B`;
+}
+/** Summarize a replica list for status lines; an unsupported agent keeps every pool field empty. */
+export function poolSummary(input) {
+    if (!input.supported || input.pool === null) {
+        return {
+            supported: false,
+            total: 0,
+            held: 0,
+            label: '',
+            maxReplicas: null,
+            idleMs: null,
+            replicas: [],
+            store: null,
+        };
+    }
+    const replicas = input.pool.replicas.map((replica) => ({ ...replica }));
+    const held = replicas.filter((replica) => replica.state === 'HELD' || replica.state === 'SYNCING').length;
+    const store = { ...input.pool.store };
+    return {
+        supported: true,
+        total: replicas.length,
+        held,
+        label: `${replicas.length} replica${replicas.length === 1 ? '' : 's'} · ${held} held · ${formatPoolBytes(store.bytes)} store`,
+        maxReplicas: input.pool.maxReplicas,
+        idleMs: input.pool.idleMs,
+        replicas,
+        store,
+    };
+}
 export function replicaState(input) {
     if (input.recovery === true) {
         return {

@@ -1,7 +1,7 @@
 /** Agent-facing run: synchronize when needed, then execute in one operation. */
 import { compileExcludes } from './config.js';
 import { AgentError } from './v1/errors.js';
-import { execCommand, openWorkspace, openWorkspaceUnmanaged, syncWorkspace, } from './v1/operations.js';
+import { execCommand, openWorkspace, openWorkspaceUnmanaged, pinManifest, syncWorkspace, } from './v1/operations.js';
 import { acquireClaim, supportsReplicaPool } from './v1/claim.js';
 const defaultOperations = {
     sync: syncWorkspace,
@@ -73,6 +73,8 @@ export async function syncForRun(client, config, host, options, operations = def
                 ...(claim === undefined ? {} : { claim }),
                 ...(options.owner === undefined ? {} : { owner: options.owner }),
                 ...(options.unmanaged === undefined ? {} : { unmanaged: options.unmanaged }),
+                ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+                ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
                 signal: options.signal,
                 onProgress: options.onSyncProgress,
             });
@@ -95,6 +97,58 @@ export function syncOnlyState(mode, required) {
     if (mode === 'plan')
         return 'sync-planned';
     return null;
+}
+/** The agent's default exec timeout, used when the caller names none. */
+const DEFAULT_JOB_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const MIN_PIN_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_PIN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * A background job's manifest pin must outlive the job. It covers the effective exec timeout
+ * plus one hour, never less than 24 hours, and is capped at seven days.
+ */
+export function backgroundPinTtlMs(timeoutMs) {
+    const effective = timeoutMs === undefined || timeoutMs <= 0 ? DEFAULT_JOB_TIMEOUT_MS : timeoutMs;
+    return Math.min(Math.max(MIN_PIN_TTL_MS, effective + 60 * 60 * 1000), MAX_PIN_TTL_MS);
+}
+/**
+ * Prepare a background run under one claim: sync, then pin the committed manifest, then release.
+ * The pin closes the window between the preparing claim and the supervisor's own claim. A plan
+ * never pins; it cannot start a job.
+ */
+export async function prepareBackgroundRun(client, config, host, options, operations = defaultOperations) {
+    const requested = options.sync ?? 'auto';
+    if (requested === 'never')
+        return { sync: null, required: false, pin: null };
+    if (requested === 'plan' || !supportsReplicaPool(client)) {
+        const { sync, required } = await syncForRun(client, config, host, options, operations);
+        return { sync, required, pin: null };
+    }
+    await openWorkspace(client, config.name, host.root, false, options.signal);
+    let claim;
+    try {
+        claim = await acquireClaim(client, {
+            workspaceId: config.name,
+            root: host.root,
+            ...(options.owner === undefined ? {} : { owner: options.owner }),
+            ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+            ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+            signal: options.signal,
+        });
+        const { sync, required } = await syncForRun(client, config, host, options, operations, claim);
+        if (sync?.manifestDigest === null || sync?.manifestDigest === undefined) {
+            throw new AgentError('INTERNAL', 'background preparation produced no manifest digest to pin');
+        }
+        const pin = await pinManifest(client, {
+            workspaceId: config.name,
+            manifestDigest: sync.manifestDigest,
+            ttlMs: backgroundPinTtlMs(options.timeoutMs),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        return { sync, required, pin };
+    }
+    finally {
+        await claim?.release();
+    }
 }
 /**
  * The agent's normal execution path: synchronize the workspace (unless the caller explicitly says
@@ -183,6 +237,8 @@ export async function runWorkspace(client, config, host, options, operations = d
             workspaceId: config.name,
             root: host.root,
             ...(options.owner === undefined ? {} : { owner: options.owner }),
+            ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+            ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             signal: options.signal,
         });
         let sync = null;

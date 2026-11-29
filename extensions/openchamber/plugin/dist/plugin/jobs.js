@@ -89,6 +89,8 @@ export class FleetJobRegistry {
                 ...(input.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: input.expectedManifestDigest }),
                 ...(input.owner === undefined ? {} : { owner: input.owner }),
                 ...(input.preferReplica === undefined ? {} : { preferReplica: input.preferReplica }),
+                ...(input.maxReplicas === undefined ? {} : { maxReplicas: input.maxReplicas }),
+                ...(input.idleMs === undefined ? {} : { idleMs: input.idleMs }),
                 ...(input.target === 'scratch' ? { unmanaged: true } : {}),
                 signal: startup.signal,
                 onProgress: input.onProgress,

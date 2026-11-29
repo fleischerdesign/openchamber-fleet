@@ -339,6 +339,8 @@ export async function syncWorkspace(client, matcher, options) {
             ...(options.owner === undefined ? {} : { owner: options.owner }),
             operationId: operationId(),
             desiredManifestDigest,
+            ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+            ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             signal: options.signal,
         });
         ownClaim = true;
@@ -658,6 +660,8 @@ export async function startExecCommand(client, options) {
                     ...(options.owner === undefined ? {} : { owner: options.owner }),
                     ...(options.preferReplica === undefined ? {} : { prefer: options.preferReplica }),
                     ...(options.expectedManifestDigest === undefined ? {} : { desiredManifestDigest: options.expectedManifestDigest }),
+                    ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+                    ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
                     operationId: operationId(),
                     signal: options.signal,
                 });
@@ -939,9 +943,14 @@ export async function uploadFile(client, options) {
         const digest = await sha256Fd(fd);
         throwIfAborted(options.signal);
         await report(options.onProgress, { phase: 'opening', bytes: 0 });
-        // An upload is a write: scratch has no sync lifecycle, so the agent must
-        // create its root and state before the first file lands.
-        await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
+        // An upload is a write: scratch has no sync lifecycle and no managed state.
+        // Pool agents register it unmanaged; old agents keep the managed-open path.
+        if (options.unmanaged === true && supportsReplicaPool(client)) {
+            await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
+        }
+        else {
+            await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
+        }
         const put = (await client.request('transfer.put', {
             workspaceId: options.workspaceId,
             path: options.path,
@@ -983,8 +992,9 @@ export async function downloadFile(client, options) {
     if (fs.existsSync(target) && options.overwrite !== true) {
         throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
     }
+    const unmanaged = options.unmanaged === true && supportsReplicaPool(client);
     const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
-    if (probe.state !== 'READY') {
+    if (!unmanaged && probe.state !== 'READY') {
         throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
             state: probe.state,
         });
@@ -993,7 +1003,12 @@ export async function downloadFile(client, options) {
         && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
         throw new AgentError('PATH_UNSAFE', `download parent changed after permission check: ${parentPath}`);
     }
-    await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
+    if (unmanaged) {
+        await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
+    }
+    else {
+        await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
+    }
     const parent = path.dirname(target);
     const temporary = path.join(parent, `.fleet-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
     await report(options.onProgress, { phase: 'opening', bytes: 0 });
