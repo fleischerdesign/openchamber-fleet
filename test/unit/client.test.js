@@ -114,3 +114,30 @@ describe('negotiated data limit', () => {
     }
   });
 });
+describe('transport diagnostics', () => {
+  test('a transport that ends during initialize reports sanitized stderr', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    stdin.on('data', () => {
+      stderr.write('\u001b[31mssh: connect to host 10.0.0.9 port 22: Connection timed out\u001b[0m\r\n');
+      setImmediate(() => stdout.end());
+    });
+    const transport = {
+      stdin,
+      stdout,
+      stderr,
+      kill() {
+        stdin.destroy();
+        stdout.destroy();
+        stderr.destroy();
+      },
+    };
+    await assert.rejects(AgentClient.connect(transport), (error) => {
+      assert.equal(error.code, 'INVALID_FRAME');
+      assert.match(error.message, /agent connection failed: ssh: connect to host 10\.0\.0\.9 port 22: Connection timed out/);
+      assert.doesNotMatch(error.message, /\u001b|\r/);
+      return true;
+    });
+  });
+});
