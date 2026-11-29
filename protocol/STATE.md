@@ -49,8 +49,9 @@ FREE ─────────────────────────
 - `HELD`: claim probe fails and no journal exists.
 - `SYNCING`: claim probe fails and a journal exists. This is a live transaction, never a recovery
   instruction.
-- `STALE`: claim probe succeeds and a journal exists. Replica 0 requires manual recovery; a derived
-  replica heals on its next claim.
+- `STALE`: claim probe succeeds and a journal exists. Pool selection skips a stale replica 0;
+  explicit replica 0 or no usable alternative returns `RECOVERY_REQUIRED`, while a derived replica
+  heals on its next claim.
 
 Derived healing under a fresh claim:
 
@@ -77,13 +78,18 @@ Crash windows:
 ```
 FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost──▶ FREE
   │                                 │
-  └──held by another ───────────────┴──▶ select another replica / create / REPLICA_POOL_EXHAUSTED
+  └──held by another ───────────────┴──▶ select another replica / create /
+                                          REPLICA_POOL_EXHAUSTED / RECOVERY_REQUIRED
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
 - A contended replica is skipped, never waited for.
 - Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (idle
   eviction at the cap) → `REPLICA_POOL_EXHAUSTED`.
+- Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
+  to replica 0, or no usable alternative after selection/creation/eviction returns
+  `RECOVERY_REQUIRED` with `data:{replicaId:0}`. `workspace.lease` still claims replica 0 and
+  returns the same error while it is stale.
 - Replica 0 uses `lease.lock`, so `workspace.lease` and `replica.claim` contend on the same
   primitive. `workspace.lease` maps to replica 0.
 - A claim covers sync and exec. Release is refused while the claim owns a transaction or a running

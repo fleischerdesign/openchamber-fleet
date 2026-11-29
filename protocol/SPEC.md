@@ -212,11 +212,16 @@ Selection order:
   Release is refused as `WORKSPACE_BUSY` while that claim owns a transaction or a running job.
 - `lastOwner`, `lastUsedAt`, `operationId` and `claim.json` are advisory; the kernel lock is the
   authority. A leftover metadata file is never treated as ownership.
-- Replica 0 with a stale journal returns `RECOVERY_REQUIRED` for the workspace (no new claim is
-  granted); manual `fleet_recover` remains the resolution. A held replica-0 journal is a live sync
-  and does not block derived replicas. Derived replicas heal on claim: a journal before `applying` is discarded, an
-  `applying` journal resumes forward, and a materialization that never committed is wiped and
-  starts empty. A failed derived heal wipes the replica.
+- Replica 0 with a stale journal is skipped by pool selection; derived replicas remain usable and
+  are selected or created normally. An explicit `prefer:0` is never silently substituted: while
+  replica 0 is stale it returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. A pool that can only
+  resolve to replica 0 (for example `maxReplicas:1`) and a selection that leaves no usable replica
+  after creation and eviction return the same error rather than `REPLICA_POOL_EXHAUSTED`. A held
+  replica-0 journal is a live sync. `workspace.lease` is unchanged: it always claims replica 0 and
+  returns `RECOVERY_REQUIRED` while replica 0 is stale. Manual `fleet_recover` remains the
+  resolution for replica 0. Derived replicas heal on claim: a journal before `applying` is
+  discarded, an `applying` journal resumes forward, and a materialization that never committed is
+  wiped and starts empty. A failed derived heal wipes the replica.
 - `verify:true` runs the drift verification of §7.7 during the claim and returns `verified:true` on
   success. `exec.start` and the no-op `sync.begin` path verify at the point of use, so a sync that
   follows a claim does not pay twice.
@@ -439,10 +444,13 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 - `sync.recover {txnId, claimId|leaseId}` completes an apply that was interrupted; the apply is
   idempotent. A legacy lease acquired with `recovery: true` is allowed only while replica 0 has a
   journal, and is bound to its `txnId`.
-- Replica 0 with a stale journal refuses ordinary claims and leases with `RECOVERY_REQUIRED` until
-  `fleet_recover` resolves it. A derived replica heals under its new claim: discard a journal before
-  `applying`, resume an `applying` journal forward, wipe a never-committed materialization. If
-  healing fails, the derived replica is wiped and starts empty.
+- Replica 0 with a stale journal is skipped by pool claims; derived replicas remain usable.
+  `prefer:0`, a pool limited to replica 0, or no usable alternative after selection/creation/
+  eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The legacy `workspace.lease` is
+  unchanged and always claims replica 0, so it also returns `RECOVERY_REQUIRED` while stale. A
+  derived replica heals under its new claim: discard a journal before `applying`, resume an
+  `applying` journal forward, wipe a never-committed materialization. If healing fails, the derived
+  replica is wiped and starts empty.
 
 ### 7.7.1 Drift verification
 

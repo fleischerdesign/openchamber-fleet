@@ -136,7 +136,9 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | POOL-01 | A contended replica is skipped for another free replica; no claim waits | `pool::tests::contention_moves_to_another_replica_and_affinity_reuses_it` |
 | POOL-02 | Exhaustion returns `REPLICA_POOL_EXHAUSTED` with holders and maxReplicas | `pool::tests::exhaustion_reports_holders`, `session::tests::replica_pool_exhaustion_has_structured_holders` |
 | POOL-03 | A free replica last used by the same owner is reused before MRU order | `pool::tests::contention_moves_to_another_replica_and_affinity_reuses_it` |
-| POOL-04 | A stale replica 0 requires manual recovery; a stale derived replica heals on claim | `pool::tests::stale_replica_zero_requires_recovery_but_derived_replica_heals` |
+| POOL-04 | A stale replica 0 is skipped by pool claims; a derived replica is created or reused, and a stale derived replica heals on claim | `pool::tests::stale_replica_zero_requires_recovery_but_derived_replica_heals` |
+| POOL-10 | Explicit `prefer:0` and `maxReplicas:1` return `RECOVERY_REQUIRED` with `replicaId:0` while c0 is stale, never a substitute | same test |
+| POOL-11 | Legacy `workspace.lease` still claims replica 0 and returns `RECOVERY_REQUIRED` while it is stale | same test, `test/v1/failure.test.js` |
 | POOL-05 | Eviction removes only free, idle, Fleet-created replicas `k>=1` | `pool::tests::eviction_only_removes_idle_derived_replicas` |
 | POOL-06 | `workspace.lease` maps to replica 0 on `lease.lock` and returns a claimId | `pool::tests::legacy_claim_maps_to_replica_zero`, `session::tests::replica_pool_wire_modes_and_legacy_lease` |
 | POOL-07 | `replica.list` is read-only and reports FREE/HELD/SYNCING/STALE | `pool::tests::list_is_read_only_and_reports_syncing_stale` |

@@ -69,7 +69,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Ownership is rechecked before the remote start | HOST-11 | `src/v1/operations.ts`, `src/supervisor/core.ts` |
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
-| Stale replica 0 vs healable derived replica | POOL-04 | `agent/src/pool.rs` tests |
+| Stale c0 skipped by pool; explicit/no-alternative recovery; legacy lease unchanged | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
 | Eviction of idle derived replicas only | POOL-05 | `agent/src/pool.rs` tests |
 | Legacy lease maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
 | Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |

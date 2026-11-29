@@ -161,9 +161,11 @@ design and its failure table are in ADR-0007.
 
 Stable codes (`protocol/errors.json`) and a `retryable` hint. Mutations are not replayed
 automatically; an unknown outcome is inspected first. The controller's `sync` wraps a transaction in
-`abort` on failure. The agent refuses new claims for the workspace while replica 0's journal is
-stale, but a live journal on a held replica is `SYNCING`, never a recovery instruction. Derived replicas heal
-under a new claim; the old controller and manual `fleet_recover` keep working on replica 0.
+`abort` on failure. The agent skips a stale replica 0 for pool claims, so derived replicas remain
+usable; an explicit `prefer:0`, a pool limited to replica 0, or no usable alternative returns
+`RECOVERY_REQUIRED`, while a live journal on a held replica is `SYNCING`, never a recovery
+instruction. The legacy lease still claims replica 0 and reports recovery; derived replicas heal
+under a new claim, and manual `fleet_recover` keeps working on replica 0.
 
 ## 9. Non-goals for v1
 

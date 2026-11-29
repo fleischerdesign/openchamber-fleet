@@ -684,7 +684,26 @@ fn holders(workspace: &Workspace, max: u64) -> Vec<Value> {
     result
 }
 
+fn replica_zero_is_stale(workspace: &Workspace) -> bool {
+    exists(workspace, 0)
+        && workspace::journal_exists(&workspace.state)
+        && workspace::claim_is_free(&workspace.state.join("lease.lock"))
+}
+
+fn recovery_required_zero() -> PoolError {
+    PoolError::new(
+        "RECOVERY_REQUIRED",
+        "replica 0 has a stale journal; run fleet recover",
+        true,
+    )
+    .with_data(json!({"replicaId": 0}))
+}
+
 /// Select, claim, heal and optionally verify one replica. Never waits for a held replica.
+///
+/// A stale replica 0 is a recovery obligation for replica 0 only: pool selection skips it and
+/// continues with derived replicas. An explicit `prefer: 0`, a pool whose only possible replica is
+/// 0, or a selection that leaves no usable replica reports `RECOVERY_REQUIRED` instead.
 pub fn claim(
     workspace: &Workspace,
     request: &ClaimRequest,
@@ -693,22 +712,16 @@ pub fn claim(
     let max = clamp_max(request.max_replicas.unwrap_or(policy.max_replicas));
     let ttl_ms = workspace::DEFAULT_LEASE_MS;
     let now = now_ms();
-
-    // S7: a stale replica 0 journal is the workspace's recovery obligation. It is not silently
-    // bypassed by creating derived replicas.
-    if exists(workspace, 0)
-        && workspace::journal_exists(&workspace.state)
-        && workspace::claim_is_free(&workspace.state.join("lease.lock"))
-    {
-        return Err(PoolError::new(
-            "RECOVERY_REQUIRED",
-            "replica 0 has a stale journal; run fleet recover",
-            true,
-        )
-        .with_data(json!({"replicaId": 0})));
+    let explicit_zero = request.prefer == Some(0);
+    let mut c0_stale = replica_zero_is_stale(workspace);
+    if c0_stale && explicit_zero {
+        return Err(recovery_required_zero());
     }
 
-    let ordered = ordered_candidates(workspace, request, max);
+    let mut ordered = ordered_candidates(workspace, request, max);
+    if c0_stale {
+        ordered.retain(|id| *id != 0);
+    }
     for id in ordered {
         let root = workspace::replica_root(&workspace.root, id);
         let state = workspace::replica_state(&workspace.state, id);
@@ -756,12 +769,12 @@ pub fn claim(
         if id == 0 {
             if workspace::journal_exists(&replica.state) {
                 drop(file);
-                return Err(PoolError::new(
-                    "RECOVERY_REQUIRED",
-                    "replica 0 has a stale journal; run fleet recover",
-                    true,
-                )
-                .with_data(json!({"replicaId": 0})));
+                if explicit_zero {
+                    return Err(recovery_required_zero());
+                }
+                // c0 became stale after the candidate scan; skip it and keep looking.
+                c0_stale = true;
+                continue;
             }
         } else if let Err(error) = heal_derived(workspace, &mut replica) {
             drop(file);
@@ -844,6 +857,10 @@ pub fn claim(
         });
     }
 
+    if c0_stale {
+        // No derived replica was available or creatable. Recovery is the actionable cause.
+        return Err(recovery_required_zero());
+    }
     let current_holders = holders(workspace, max);
     Err(PoolError::new(
         "REPLICA_POOL_EXHAUSTED",
@@ -1208,18 +1225,58 @@ mod tests {
             json!({"txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
-        let error = claim(&ws, &request("owner"), load_policy(&ws)).unwrap_err();
+
+        // Pool claims skip stale replica 0 and create a derived replica.
+        let created = claim(&ws, &request("owner-pool"), load_policy(&ws)).unwrap();
+        assert_eq!(created.replica_id, 1);
+        assert!(created.created);
+        assert_ne!(created.root, ws.root);
+        drop(created);
+
+        // A free derived replica is reused while c0 remains stale.
+        let reused = claim(&ws, &request("owner-reuse"), load_policy(&ws)).unwrap();
+        assert_eq!(reused.replica_id, 1);
+        assert!(!reused.created);
+        drop(reused);
+
+        // An explicit preference for stale c0 is not silently substituted.
+        let mut prefer_zero = request("owner-explicit");
+        prefer_zero.prefer = Some(0);
+        let error = claim(&ws, &prefer_zero, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.as_ref().unwrap()["replicaId"], 0);
+
+        // With no derived replica in the pool, c0 is the only possible answer.
+        let mut only_zero = request("owner-only");
+        only_zero.max_replicas = Some(1);
+        let error = claim(&ws, &only_zero, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.as_ref().unwrap()["replicaId"], 0);
+
+        // With c0 stale and the only derived replica held, the cause is recovery, not exhaustion.
+        let busy = claim(&ws, &request("owner-busy"), load_policy(&ws)).unwrap();
+        assert_eq!(busy.replica_id, 1);
+        let mut full = request("owner-full");
+        full.max_replicas = Some(2);
+        let error = claim(&ws, &full, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.as_ref().unwrap()["replicaId"], 0);
+        drop(busy);
+
+        // Legacy workspace.lease behavior is unchanged: it claims c0 and reports recovery.
+        let error =
+            claim_replica_zero(&ws, "op", "owner-legacy", "conn", 60_000, false).unwrap_err();
         assert_eq!(error.code, "RECOVERY_REQUIRED");
 
+        // Clear c0's stale journal, then hold c0 while a derived replica heals its own journal.
         fs::remove_file(ws.state.join("journal.json")).unwrap();
-        let held = claim(&ws, &request("owner"), load_policy(&ws)).unwrap();
+        let mut hold_zero = request("owner-zero");
+        hold_zero.prefer = Some(0);
+        let held = claim(&ws, &hold_zero, load_policy(&ws)).unwrap();
         assert_eq!(held.replica_id, 0);
-        // Replica 1 gets a stale journal of its own; claiming it under the held replica 0 heals
-        // the journal before the claim is handed out.
+
         let root1 = workspace::replica_root(&ws.root, 1);
         let state1 = workspace::replica_state(&ws.state, 1);
-        mkdir_private(&state1).unwrap();
-        mkdir_private(&root1).unwrap();
         seed_state(
             &Workspace {
                 state: state1.clone(),
@@ -1234,7 +1291,7 @@ mod tests {
             json!({"txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
-        let healed = claim(&ws, &request("owner-2"), load_policy(&ws)).unwrap();
+        let healed = claim(&ws, &request("owner-heal"), load_policy(&ws)).unwrap();
         assert_eq!(healed.replica_id, 1);
         assert!(!state1.join("journal.json").exists());
     }

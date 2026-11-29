@@ -78,15 +78,20 @@ agent". A contended replica is skipped, not queued.
   Contention selects another free replica, creates one, or returns `REPLICA_POOL_EXHAUSTED` with
   the holders. It never waits.
 - Selection order: `prefer`; `lastOwner == owner` affinity; matching manifest digest; most recently
-  used; create below the cap (evicting idle derived replicas first); failure.
+  used; create below the cap (evicting idle derived replicas first); failure. A stale replica 0 is
+  removed from the candidate list.
 - `lastOwner`, `lastUsedAt`, `operationId` and `claim.json` are advisory; the flock is authority.
 - A claim covers sync and exec together; there is no handoff and no second lease. Release is
   idempotent and refused while the claim owns a transaction or a running job.
 - Liveness is journal + claim: journal + free = `STALE` (replica 0: `RECOVERY`, manual recovery);
   journal + held = `SYNCING`; no journal = `FREE`/`HELD`. A journal alone is never RECOVERY.
-- Replica 0 with a stale journal returns `RECOVERY_REQUIRED`. Derived replicas heal under the new
-  claim: discard a journal before `applying`, resume an `applying` journal forward, wipe a
-  never-committed materialization; a failed heal wipes and starts empty.
+- Replica 0 with a stale journal is skipped by pool selection, so derived replicas remain usable and
+  can be created normally. An explicit `prefer:0`, a pool limited to replica 0, or no usable
+  alternative after selection/creation/eviction returns `RECOVERY_REQUIRED` with
+  `data:{replicaId:0}`. The legacy `workspace.lease` is unchanged and still claims replica 0,
+  returning the same error while stale. Derived replicas heal under the new claim: discard a journal
+  before `applying`, resume an `applying` journal forward, wipe a never-committed materialization;
+  a failed heal wipes and starts empty.
 - Eviction renames the root to `<root>.fleet/trash/<id>-<timestamp>` before deleting, so no claimer
   observes a half-deleted replica. Only free, idle, Fleet-created replicas `k>=1` are candidates.
 
@@ -172,11 +177,11 @@ is a hard acceptance gate.
 
 - Disk use grows with the pool: N roots plus the shared blobs. Bounded by `maxReplicas` and idle
   eviction; derived replicas contain managed files only.
-- A stale replica 0 blocks new claims for the workspace with `RECOVERY_REQUIRED` until manual
-  `fleet_recover`. This is deliberate in phase 1: the old controller remains the only sync path and
-  needs that signal, and a crashed c0 journal should not silently fork into fresh replicas. Phase 2
-  may relax it, since the lock and store already allow derived replicas to proceed; that would be a
-  protocol decision, not an agent accident.
+- A stale replica 0 does not block derived replicas: pool selection skips it, and a new claim can
+  create or reuse a derived replica. Only an explicit `prefer:0`, a pool limited to replica 0, or a
+  selection with no usable alternative returns `RECOVERY_REQUIRED`; the legacy `workspace.lease`
+  still claims replica 0 and reports recovery. The old controller therefore keeps its actionable
+  signal without making the whole workspace unavailable.
 - New replicas pay a first materialization: the store manifest is read locally, its blobs are
   applied to the new root, and a commit publishes the generation. There is no reflink optimization
   in phase 1; file bodies are copied from the store with the same temp/fsync/rename path. A later
@@ -190,7 +195,8 @@ is a hard acceptance gate.
 
 ## Testing
 
-- Rust: claim contention and affinity, exhaustion holders, stale c0 vs derived heal, eviction,
+- Rust: claim contention and affinity, exhaustion holders, stale c0 skipped for derived replicas,
+  explicit `prefer:0`/`maxReplicas:1` recovery, legacy lease recovery, stale derived heal, eviction,
   legacy lease mapping, read-only list, liveness labels, noop/known/entries, store
   publish/load/corrupt fallback, GC references and lock skipping, backfill, drift repair, stat cache.
 - Controller compatibility: the unchanged `node --test` suite against the new binary, including
