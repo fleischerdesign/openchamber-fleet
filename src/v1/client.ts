@@ -267,8 +267,16 @@ export class AgentClient {
       this.pending.delete(String(message.id));
       clearTimeout(pending.timer);
       if (message.error) {
-        const error = message.error as { code?: string; message?: string; retryable?: boolean };
-        pending.reject(new AgentError(error.code ?? 'INTERNAL', error.message ?? 'agent error', error.retryable === true));
+        const error = message.error as { code?: string; message?: string; retryable?: boolean; data?: unknown };
+        const details = error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)
+          ? error.data as Record<string, unknown>
+          : {};
+        pending.reject(new AgentError(
+          error.code ?? 'INTERNAL',
+          error.message ?? 'agent error',
+          error.retryable === true,
+          details,
+        ));
       } else {
         pending.resolve(message.result);
       }

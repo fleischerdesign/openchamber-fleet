@@ -31,6 +31,17 @@ function fakeTransport(maxData, minor = 1) {
         }));
       } else if (message.method === 'stream.end') {
         stdout.write(encodeControl({ jsonrpc: '2.0', id: message.id, result: { ok: true } }));
+      } else if (message.method === 'test.error') {
+        stdout.write(encodeControl({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: {
+            code: 'REPLICA_POOL_EXHAUSTED',
+            message: 'all replicas are claimed',
+            retryable: true,
+            data: { holders: [{ replicaId: 0, owner: 'other' }], maxReplicas: 1 },
+          },
+        }));
       }
     }
   });
@@ -55,6 +66,24 @@ describe('protocol minor', () => {
       (error) => error.code === 'UNSUPPORTED_PROTOCOL',
     );
     transport.kill();
+  });
+});
+
+describe('agent error details', () => {
+  test('keeps structured error data and retryability', async () => {
+    const transport = fakeTransport(4096);
+    const client = await AgentClient.connect(transport);
+    try {
+      await assert.rejects(client.request('test.error', {}), (error) => {
+        assert.equal(error.code, 'REPLICA_POOL_EXHAUSTED');
+        assert.equal(error.retryable, true);
+        assert.equal(error.details.maxReplicas, 1);
+        assert.equal(error.details.holders[0].replicaId, 0);
+        return true;
+      });
+    } finally {
+      client.close();
+    }
   });
 });
 

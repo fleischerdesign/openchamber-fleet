@@ -18,6 +18,7 @@ import type { HostConfig, HostOperation, WorkspaceConfig } from './config.js';
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
+import { processOwner } from './v1/claim.js';
 import type { RunSyncMode } from './run.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
@@ -355,6 +356,7 @@ async function cmdSync(parsed: Parsed): Promise<void> {
       excludes,
       mode: plan ? 'plan' : 'apply',
       adopt: flagSet(parsed.flags, 'adopt'),
+      owner: processOwner(),
       ...(typeof tokenFlag === 'string' ? { planToken: tokenFlag } : {}),
     });
     process.stdout.write(`plan ${result.changes.length} change(s) ${result.planDigest}\n`);
@@ -440,6 +442,8 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         cwd: typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined,
         env: envOf(parsed.flags),
         timeoutMs: timeoutMsOf(parsed.flags),
+        owner: processOwner(),
+        unmanaged: true,
       }).then((exec) => ({ state: exec.state, sync: null, exec }))
       : await runWorkspace(client, config, host, {
         argv,
@@ -448,6 +452,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         timeoutMs: timeoutMsOf(parsed.flags),
         sync,
         excludes: additions,
+        owner: processOwner(),
       });
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(`${JSON.stringify({
@@ -521,6 +526,8 @@ async function cmdExec(parsed: Parsed): Promise<void> {
       cwd,
       env,
       timeoutMs,
+      owner: processOwner(),
+      unmanaged: flagSet(parsed.flags, 'scratch'),
     });
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);

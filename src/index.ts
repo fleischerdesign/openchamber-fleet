@@ -34,6 +34,8 @@ export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
 export { AgentClient } from './v1/client.js';
 export type { AgentInfo, CollectOptions } from './v1/client.js';
+export { acquireClaim, processOwner, supportsReplicaPool } from './v1/claim.js';
+export type { ClaimOptions, ReplicaClaim } from './v1/claim.js';
 export { AgentError, exitCodeFor } from './v1/errors.js';
 export {
   artifactTarget,
@@ -42,13 +44,19 @@ export {
   connectSsh,
   execCommand,
   fetchArtifact,
+  ensureReplica,
   inspectRecovery,
   localDigest,
   openWorkspace,
+  openWorkspaceUnmanaged,
+  pinManifest,
+  poolStatus,
   recoverWorkspace,
   startExecCommand,
   status,
+  storeGc,
   syncWorkspace,
+  unpinManifest,
 } from './v1/operations.js';
 export type {
   ExecHandle,
@@ -59,7 +67,11 @@ export type {
   FetchProgress,
   FetchResult,
   Host,
+  PinInfo,
   RecoveryInfo,
+  ReplicaInfo,
+  ReplicaPoolInfo,
+  StoreGcResult,
   SyncOptions,
   SyncProgress,
   SyncSummary,
