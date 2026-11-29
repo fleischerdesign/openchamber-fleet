@@ -112,9 +112,12 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   verification unless a sync already committed under that claim.
 - At apply time the agent records `stat.json` for every managed non-directory entry
   `{ino, size, mtimeNs, ctimeNs}` (and the link target for a symlink). Directories are not recorded:
-  their mtime changes with children.
-- Verification is O(managed paths) of `lstat` calls and never hashes. A mismatch is repaired from
-  the store. A missing blob is `BLOB_MISSING`/`STORE_CORRUPT`, never silently accepted.
+  their mtime changes with children. A missing managed path is recorded explicitly as missing, not
+  as a capture failure.
+- Verification is O(managed paths) of `lstat` calls and never hashes. A cache from another
+  generation is a stale baseline: it is discarded, the tree is compared against the manifest, real
+  drift is repaired from the store, and only then is a new baseline written. Corrupt JSON stays
+  `STORE_CORRUPT`. A missing blob is `BLOB_MISSING`/`STORE_CORRUPT`, never silently accepted.
 - `replica.claim` verifies only when `verify:true`; the point of use (`exec.start` / noop
   `sync.begin`) verifies so a sync that follows does not pay twice.
 - The agent never copies controller mtimes. File replacements move mtime forward per replica, even
@@ -131,7 +134,8 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
 ### Protocol (additive, minor 1.2, capability `workspace.replicas@1`)
 
 - `replica.claim`, `replica.release`, `replica.list`.
-- `store.pin`, `store.unpin`, `store.gc`.
+- `store.pin`, `store.unpin` (`workspaceId` and `pinId`), `store.gc`; none requires
+  `workspace.open` on the calling connection, and a pin requires a published manifest.
 - `sync.begin` returns `noop` / `known` / `entries`; `claimId` aliases `leaseId` on all transaction
   operations and `exec.start`.
 - `exec.start` and no-op sync verify; legacy lease keeps the old behavior.
@@ -149,9 +153,11 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
 ## Controller lifecycle
 
 - **Claim ownership.** The controller opens a managed workspace, then acquires one `replica.claim`.
-  The owner is the affinity key: `session:<sessionID>` for the plugin, `cli:<pid>@<hostname>` for the
-  CLI, `supervisor:<instance>` as a fallback for supervisor-originated work. `release()` is
-  idempotent, swallows errors and fires once.
+  The owner is the affinity key: `session:<sessionID>` for the plugin, `cli@<hostname>` for the CLI
+  (stable across invocations; the random operation id distinguishes runs), and
+  `supervisor:<instance>` as a fallback for supervisor-originated work. A failed release leaves the
+  claim unreleased, logs a warning and does not mask the operation; connection close remains the
+  authority.
 - **One claim across sync and exec.** `runWorkspace` opens once, acquires one claim and passes the
   same claim to `syncWorkspace` and `startExecCommand`. The claim is released after the job reaches
   terminal, or when sync, `beforeExec` or exec throws. A supplied claim is owned by the caller;
@@ -187,7 +193,11 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
 - **Background pin, materialize, requeue.** Foreground background preparation opens once, acquires
   one claim with the host policy, syncs under it, pins the committed/current manifest and only then
   releases the claim, in the order commit → pin → release. It never uses a second claim or a second
-  apply path. A plan or an old agent pins nothing; a pin failure fails preparation and no job starts.
+  apply path. A plan or an old agent pins nothing. A `sync:"never"` job is different: preparation
+  reads the current replica list, chooses owner affinity then MRU, and pins that already committed
+  manifest without a claim or any mutation. If the manifest is not published, preparation fails with
+  `STORE_CORRUPT` telling the caller to sync once; it never starts an unmaterializable job. A pin
+  failure fails preparation and no job starts.
   The pin TTL is `min(7d, max(24h, effectiveTimeout + 1h))`, where an absent timeout means the
   agent's 24 h default. The pin id and expiry travel in `StartRequest` and the `JobRecord`
   additively. The supervisor materializes `expectedManifestDigest` through `ensureReplica` under its
@@ -203,15 +213,26 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   the filesystem supports it, otherwise a byte copy. The temp-file, mode, `sync_all`, mtime
   watermark, rename and parent fsync sequence is unchanged. A replica never hardlinks a store blob,
   and changing the replica leaves the blob intact.
+- **Replica addressing.** A read names a replica. `ExecResult`/`RunResult`, job records and tool/CLI
+  output carry `replicaId`; `fleet_download`, `fleet_fetch` and the CLI accept `--replica`. A pool
+  agent resolves an explicit id, otherwise the only replica; more than one is controller-side
+  `REPLICA_REQUIRED` with the list. An old agent is replica 0. A read never gates on replica 0
+  being `READY` when a named healthy replica exists; read-only open and digest verification catch a
+  mid-sync tree.
 - **Scratch transfers.** `fleet_upload`/`fleet_download` pass `unmanaged: true` for scratch. A
   replica-pool agent registers the root with `workspace.open {unmanaged:true}` and then uses
-  `transfer.put`/`transfer.get`; an old agent keeps the managed open. Scratch still has no state
-  directory, manifest or journal.
+  `transfer.put`/`transfer.get`; an old agent keeps the managed open, and old managed scratch state
+  is migrated once as above. Scratch still has no state directory, manifest or journal.
 - **Store GC.** `fleet_gc` and `fleet gc` default to a dry run and accept a duration grace age. The
   agent's references are every replica manifest, every journal (any phase), every pin and every
   transaction seeded from the store; GC takes the exclusive store lock non-blocking and reports
-  `skipped` while a sync holds it. A `replica.list` failure never turns status into an error, and an
-  old agent reports no pool.
+  `skipped` while a sync holds it. `store.pin`, `store.unpin` and `store.gc` resolve the workspace
+  by id on a fresh connection, which is what lets a job connection release its pin. A
+  `replica.list` failure never turns status into an error, and an old agent reports no pool.
+- **Supervisor coexistence.** A protocol-1 supervisor is structurally valid but is never sent new
+  work. A live protocol-1 lock is left in place; a dead one is cleared by instance and replaced by
+  protocol 2. The plugin runs new jobs in-process while a protocol-1 supervisor is live, releases
+  any preparation pin, and never grace-interrupts a live foreign supervisor's jobs.
 - **SSH diagnostics.** While `session.initialize` is in flight the client keeps at most 1 KiB of
   transport stderr and strips control characters. If the transport ends, the `INVALID_FRAME`
   message carries that text, for example `agent connection failed: ssh: connect to host …:
@@ -271,10 +292,13 @@ test remain hard acceptance gates.
   `FICLONE` when the filesystem supports it and byte-copied otherwise; both paths keep the same
   temp/mode/fsync/rename and monotonic-mtime rules. A replica never hardlinks a blob, so writing the
   replica cannot alter the store.
-- Store GC is manual/controller-triggered (`store.gc`), not automatic. The default grace age keeps a
-  useful warm cache; tests override `minAgeMs`.
-- `stat.json` is another file per replica; a missing baseline on a legacy replica is captured once
-  instead of hashing every claim. Hashing is never part of the steady-state claim/exec path.
+- Store GC is explicitly triggered (`fleet_gc`/`fleet gc`/`store.gc`), not automatic. It works on a
+  fresh connection by workspace id. The default grace age keeps a useful warm cache; tests override
+  `minAgeMs`.
+- `stat.json` is another file per replica. A missing or stale baseline is compared against the
+  committed manifest, real drift is repaired, and a missing managed path is recorded as missing
+  rather than turning capture into an error. Hashing is never part of the steady-state
+  claim/exec path.
 - The workspace-level `state_label` vocabulary stays `ABSENT/UNMANAGED/READY` for compatibility;
   per-replica `SYNCING/STALE` live in `replica.list` rather than the old status fields.
 
@@ -305,6 +329,17 @@ test remain hard acceptance gates.
 - GC, status and scratch transfers: `test/unit/status.test.js`, `test/unit/cli.test.js`,
   `test/unit/plugin.test.js` and `test/v1/pool.test.js` cover duration parsing, dry-run defaults,
   pool summaries, status shape, and claim-less scratch upload/download.
+- Replica addressing and never-idle execution: `test/v1/pool.test.js` covers two replicas with a
+  stale c0, `REPLICA_REQUIRED`, old-agent reads, a background job's replica id, no empty derived
+  replica, CLI affinity and the claim-probe race.
+- Legacy state and store repair: `test/v1/legacy-state.test.js` uses the old agent binary for
+  deleted-file repair, stale stat baselines, adopt, old adopted workspace, unpublished background
+  snapshot and managed-scratch migration.
+- Fresh store connections: `test/v1/pin-lifecycle.test.js` covers fresh GC/unpin and real pin removal
+  on queued cancel, shutdown, retry deadline and a sync=never requeue.
+- Supervisor compatibility: `test/unit/health.test.js`, `test/unit/supervisor.test.js` and
+  `test/unit/supervised.test.js` cover protocol-1 locks/discovery, live foreign jobs and cancel
+  during a start attempt. `agent/src/stat.rs` and `agent/src/sync.rs` cover baseline/store repair.
 - Transport diagnostics: `test/unit/client.test.js` fails initialize with stderr and asserts the
   sanitized text in `INVALID_FRAME`.
 - Manual/phase-2 gate: two connections claim different replicas of one workspace and sync/exec

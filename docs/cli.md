@@ -12,9 +12,9 @@ fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--pl
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
 fleet exec --host <alias> [--cwd PATH] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>
-fleet fetch --host <alias> --dest <dir> [--overwrite] [--scratch] -- <path>
+fleet fetch --host <alias> --dest <dir> [--replica N] [--overwrite] [--scratch] -- <path>
 fleet upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]
-fleet download <remote-path> --host <alias> --dest <local-path> [--scratch] [--overwrite]
+fleet download <remote-path> --host <alias> --dest <local-path> [--replica N] [--scratch] [--overwrite]
 fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]
 ```
 
@@ -46,8 +46,12 @@ the global registry when no default is set.
 `fleet run` is the normal agent path. It synchronizes the workspace first (default `--sync auto`),
 then executes. `--sync plan` only plans and exits 6 without running a command when the replica would
 change; `--sync never` is the low-level escape hatch when the caller knows the replica is current.
-The OpenCode tool `fleet_run` has the same semantics and returns a structured result, including the
-sync summary. `fleet exec` remains the raw no-sync variant.
+A never run claims an existing replica only (`createDerived:false`), using owner affinity then most
+recent use, so it cannot land in a fresh empty derived tree; replica 0 still serves an adopted or
+never-synced workspace. The run and exec text output includes `replica N`, and `--json` includes
+`replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `fleet_run` has the same
+semantics and returns a structured result, including the sync summary. `fleet exec` remains the raw
+no-sync variant and also claims existing replicas only.
 
 `fleet run --host auto --tag linux -- cargo test` selects the first configured host carrying every
 requested tag. The selection is an agent decision; there is no UI sync switch.
@@ -57,7 +61,10 @@ OpenCode plugin keys scratch by session instead. It has no source and no sync; `
 `fetch`, `status` and `hosts` accept it. Uploads always land in scratch. A download with
 `--scratch` reads that space; without it, the project replica is used. Transfers handle one regular
 file, verify a SHA-256 digest, stream without loading the file into memory and refuse to overwrite
-unless `--overwrite` is given.
+unless `--overwrite` is given. A download or fetch from a workspace with more than one replica
+requires `--replica N`; the text output names the replica. With exactly one replica the id may be
+omitted. Old agents have only replica 0. `fetch --scratch` reads the same unmanaged scratch space
+as upload/exec, including migration of old managed scratch state.
 
 Flag values are fail-closed: `--apply=false` is an error, not a fallback to auto, `--plan-token`
 needs a token, `fleet sync` rejects `--sync`/positionals, duplicate flags are refused, and `--sync`

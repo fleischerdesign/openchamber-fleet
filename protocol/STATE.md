@@ -34,8 +34,11 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   `workspace.probe` report replica 0 for compatibility; each replica carries its own generation and
   manifest.
 - `workspace.open {unmanaged:true}` creates the root `0700` if absent but no state directory,
-  `state.json`, manifest or journal. It returns `UNMANAGED`. If `state.json` exists it is
-  `WORKSPACE_MANAGED`. Managed open of the same root is `WORKSPACE_UNMANAGED` unless adopted.
+  `state.json`, manifest or journal. It returns `UNMANAGED`. Managed open of the same root is
+  `WORKSPACE_UNMANAGED` unless adopted. A managed scratch id (`scratch-` prefix) with the same root
+  and an idle state is converted once: the state directory is renamed to
+  `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed. Other ids stay
+  `WORKSPACE_MANAGED`.
 - Scratch (`UNMANAGED`) has no claim: `transfer.put` and `exec.start` without a claim work against
   it. `replica.claim`, `store.*` and sync refuse it.
 
@@ -96,6 +99,8 @@ Crash windows:
 | apply started | resume forward |
 | state/manifest written, before journal clear | resume forward (idempotent) |
 | journal cleared | committed; a later verify uses the recorded stat cache |
+| stat cache belongs to another generation | discard, compare against the manifest, repair, recapture |
+| stat cache JSON corrupt | `STORE_CORRUPT` (do not guess) |
 
 ## Claim
 
@@ -109,7 +114,8 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
 - A contended replica is skipped, never waited for.
 - Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (idle
-  eviction at the cap) → `REPLICA_POOL_EXHAUSTED`.
+  eviction at the cap; only when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`.
+  `createDerived:false` never creates an empty derived fallback.
 - Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
   to replica 0, or no usable alternative after selection/creation/eviction returns
   `RECOVERY_REQUIRED` with `data:{replicaId:0}`. `workspace.lease` still claims replica 0 and
@@ -128,7 +134,11 @@ pin:      absent ──pin──▶ present ──unpin/expiry──▶ absent
 ```
 
 - A sync transaction holds `store.lock` `LOCK_SH` from `sync.begin` through commit/abort. A no-op
-  `sync.begin` takes no store lock and creates no transaction.
+  `sync.begin` takes no store lock and creates no transaction; it is only eligible when every
+  referenced store blob exists.
+- `store.pin`, `store.unpin` and `store.gc` address the workspace by id and do not require
+  `workspace.open` on the connection. They require `state.json` (otherwise `WORKSPACE_UNKNOWN`).
+- A pin requires a published manifest. Unpin is `{workspaceId, pinId}` and removes real pin state.
 - GC takes `LOCK_EX | LOCK_NB`: if any transaction holds the shared lock, GC returns
   `skipped:true, reason`. It never waits.
 - References are every replica manifest, every journal (including stale), every pin and every
@@ -152,10 +162,15 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
 
 - `BEGIN` records the journal header with `baseGeneration`, owning claim and replica **before** any
   file is touched. A transaction on one replica never blocks a transaction on another.
-- Modes: `noop` returns without a journal; `known` seeds entries from the store and skips
-  `sync.entries`; `entries` streams as before.
+- Modes: `noop` returns without a journal only when the store has every referenced blob and
+  verification is clean; `known` seeds entries from the store and skips `sync.entries`; `entries`
+  streams as before.
+- `sync.plan.needed` includes every desired file blob missing from the store, even for an unchanged
+  path, so a legacy/adopted tree completes the store without a content change. The controller
+  uploads `needed` even when `changes` is empty.
 - `commit` requires the owning claim and the exact `planDigest`; a mismatch is `PLAN_MISMATCH` and
-  leaves the transaction open for inspection.
+  leaves the transaction open for inspection. An empty-change commit verifies before `APPLYING`;
+  a verification failure clears the journal instead of wedging the replica.
 - `ABORTED` removes the journal; content-addressed blobs already received are retained for a later
   transaction (GC handles them).
 - A commit publishes the store manifest, then writes `manifest.json`, `stat.json` and `state.json`,

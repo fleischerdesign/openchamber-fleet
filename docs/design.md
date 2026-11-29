@@ -125,7 +125,14 @@ in-memory preview for `mode=plan`.
 - Entry-level atomicity (temp file, fsync, rename) is guaranteed; whole-tree atomicity is not. The
   per-replica generation precondition is how a caller asks for a coherent snapshot.
 - Drift verification lstats managed paths against `stat.json` before a no-op sync or an exec under a
-  claim and repairs from the store. It never hashes file content on every claim.
+  claim and repairs from the store. It never hashes file content on every claim. A missing path is
+  recorded as missing; a cache from another generation is compared against the manifest, repaired,
+  and only then recaptured. Corrupt cache JSON stays `STORE_CORRUPT`.
+- `sync.plan` adds every desired file blob missing from the store to `needed`, even for unchanged
+  paths. The controller uploads `needed` even when `changes` is empty. That is how an adopted or
+  old-agent workspace completes the store, and why a no-op `sync.begin` requires every blob to be
+  present before taking its shortcut. An empty-change commit verifies before `applying`; a failed
+  verification clears the journal instead of wedging replica 0.
 - `sync.previewBegin` accepts an optional `replicaId` (default 0) and previews that replica's
   committed manifest. A missing derived replica is `REPLICA_UNKNOWN`; a stale journal is
   `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest. Preview is read-only
@@ -178,7 +185,14 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
 - Scratch is registered with `workspace.open {unmanaged:true}`: the root is created private if
   absent but no state directory, manifest or journal exists. `transfer.put`, `transfer.get` and a
   claim-less `exec.start` work there; managed workspaces always require a claim. Scratch upload and
-  download use the same unmanaged registration; an old agent keeps the managed open.
+  download use the same unmanaged registration; an old agent keeps the managed open. Old managed
+  scratch state with the same root and an idle state is migrated once by renaming the state
+  directory to `<id>.managed-legacy` and removing its `state.json` marker; non-scratch ids stay
+  managed.
+- A read names a replica. `fleet_download`/`fleet_fetch` and the CLI resolve an explicit id, or the
+  only replica; more than one is `REPLICA_REQUIRED` with the list. Job and run results carry
+  `replicaId`. A pool read never gates on replica 0 being `READY`: read-only open plus digest
+  verification handle a stale c0 or a mid-sync target.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob.
@@ -206,7 +220,10 @@ Background preparation for `fleet_run` with `background:true` uses one connectio
 `workspace.open → replica.claim(hostPolicy) → sync under the claim → store.pin(committed manifest)
 → replica.release`. The order commit → pin → release is mandatory; there is no window where the
 prepared manifest is unprotected after the claim is gone. A plan returns before a job is created and
-pins nothing; an old agent keeps the unpinned path. The pin TTL is
+pins nothing; an old agent keeps the unpinned path. A `sync:"never"` background job instead reads
+the current replica list (owner affinity, then MRU) and pins that committed manifest without a
+claim or mutation; an unpublished legacy manifest fails preparation with `STORE_CORRUPT` telling
+the caller to sync once. The pin TTL is
 `min(7d, max(24h, effectiveTimeout + 1h))`, so a supervisor crash is covered until expiry. A pin
 failure fails preparation instead of starting an unprotected job. If the supervisor is unavailable
 or throws, the controller unpins before the in-process fallback (which claims immediately itself).
@@ -217,7 +234,9 @@ expected manifest to `startExecCommand`, which acquires a claim (preferring the 
 materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
-the job outcome.
+the job outcome. A protocol-1 supervisor is structurally recognised but gets no new work: the
+plugin runs in-process and releases the pin, and a live foreign supervisor's jobs are never
+grace-interrupted. A dead protocol-1 lock is cleared and replaced by protocol 2.
 
 Only `REPLICA_POOL_EXHAUSTED` keeps the job queued: its request, pending entry and pin stay, and it
 retries after 1 s, 2 s, 4 s … capped at 30 s. The window ends 10 minutes after `requestedAt`, when

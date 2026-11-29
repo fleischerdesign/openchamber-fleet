@@ -86,6 +86,15 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-17 | Scratch upload/download use the unmanaged open and a claim-less exec; managed transfers keep the managed path | `test/v1/pool.test.js` |
 | CTL-18 | A path excluded but present locally stays out of every remote replica by design; a command must not require it | `docs/config.md` (policy statement) |
 | CTL-19 | GC defaults to a dry run, accepts a duration grace age, reports pool status additively and never fails status when `replica.list` fails | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
+| CTL-20 | A read names one replica; no id with more than one replica is `REPLICA_REQUIRED`, a stale replica 0 never blocks a healthy replica, and old agents read replica 0 | `test/v1/pool.test.js` |
+| CTL-21 | `sync:"never"` and foreground exec never create an empty derived replica; a background never job pins the current published snapshot or fails preparation | `test/v1/pool.test.js`, `test/v1/pin-lifecycle.test.js`, `test/v1/legacy-state.test.js` |
+| CTL-22 | A missing file or stale stat baseline repairs from the store without an applying journal; adopt and old-agent state publish a complete store; unique blobs are uploaded even when no path changes | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` tests, `agent/src/sync.rs` tests |
+| CTL-23 | `store.pin`/`unpin`/`gc` work on a fresh connection and unpin real pins on cancel, shutdown and retry deadline | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` tests |
+| CTL-24 | Old managed scratch state converts once for the same scratch id/root; non-scratch state stays managed; CLI `fetch --scratch` works | `test/v1/legacy-state.test.js`, `agent/src/session.rs` tests, `test/unit/cli.test.js` |
+| CTL-25 | A live protocol-1 supervisor is left in place and gets no new work; a dead one is replaced by protocol 2; its jobs are not interrupted | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
+| CTL-26 | Cancellation during a start attempt wins over exhaustion; the job becomes cancelled and the pin is released | `test/unit/supervisor.test.js` |
+| CTL-27 | Materialization sends the preparing sync policy, so excluded previously managed paths are not deleted | `test/unit/operations.test.js`, `test/unit/background.test.js` |
+| CTL-28 | A failed claim release stays unreleased and is retried; a failed release does not mask the operation; the CLI owner is stable and a probe does not make a free replica look busy | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 
 ## Context, transfers and read-only operations
 

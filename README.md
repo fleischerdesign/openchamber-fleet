@@ -73,7 +73,8 @@ fleet download report.json --host workstation --dest ./report.json --scratch
 `fleet run` synchronizes first (default `--sync auto`), then executes. `fleet exec` is the low-level
 variant when the replica is intentionally current. `--scratch` selects a private per-session remote
 space without a source tree or manifest. Uploads go only into scratch; downloads can read scratch or
-the replica. The agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
+one named replica (`--replica N`/`replicaId`); with several replicas and no id the read is refused
+with `REPLICA_REQUIRED` instead of guessing replica 0. The agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
 `fleet_upload`, `fleet_download`, `fleet_hosts`, `fleet_status`, `fleet_jobs`, `fleet_job_status`,
 `fleet_job_cancel`, `fleet_recover` and `fleet_gc`.
 

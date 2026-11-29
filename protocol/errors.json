@@ -28,7 +28,7 @@
     {
       "code": "WORKSPACE_UNKNOWN",
       "retryable": false,
-      "meaning": "workspaceId was not opened on this agent"
+      "meaning": "workspaceId was not opened or has no managed state on this agent"
     },
     {
       "code": "WORKSPACE_BUSY",
@@ -114,6 +114,11 @@
       "code": "REPLICA_POOL_EXHAUSTED",
       "retryable": true,
       "meaning": "every replica is claimed or the pool policy allows no new replica; inspect holders"
+    },
+    {
+      "code": "REPLICA_REQUIRED",
+      "retryable": false,
+      "meaning": "more than one replica exists and the read did not name one (controller-side)"
     },
     {
       "code": "REPLICA_UNKNOWN",

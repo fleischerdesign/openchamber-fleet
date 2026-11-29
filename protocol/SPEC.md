@@ -71,7 +71,7 @@ Identifiers are strings.
 | `replica.release` | C→A | release a replica claim (idempotent) |
 | `replica.list` | C→A | read-only replica pool and store statistics |
 | `store.pin` | C→A | protect a published manifest from GC |
-| `store.unpin` | C→A | release a manifest pin |
+| `store.unpin` | C→A | release a manifest pin (`workspaceId`, `pinId`) |
 | `store.gc` | C→A | collect unreferenced blobs and manifests |
 | `sync.begin` | C→A | open a transaction |
 | `sync.entries` | C→A | stream the desired manifest |
@@ -155,11 +155,17 @@ Rules:
 - `unmanaged: true` registers a scratch root: it validates the id and root guard, creates the root
   `0700` if absent, and creates **no** state directory, `state.json`, manifest or journal. The
   result is the normal open shape with `generation:0`, the empty manifest digest, `recovery:false`,
-  `absent:false` and `state:"UNMANAGED"`. If `state.json` already exists it returns
-  `WORKSPACE_MANAGED`; it never strips management. `unmanaged` and `readOnly` are mutually
-  exclusive. Managed open of such a root still reports `WORKSPACE_UNMANAGED` unless adopted.
-  `transfer.put` and a claim-less `exec.start` work against it; `replica.claim`, `store.*` and
-  `sync.*` refuse it as unmanaged.
+  `absent:false` and `state:"UNMANAGED"`. `unmanaged` and `readOnly` are mutually exclusive.
+  Managed open of such a root still reports `WORKSPACE_UNMANAGED` unless adopted.
+  `transfer.put`, `transfer.get` and a claim-less `exec.start` work against it; `replica.claim`,
+  `store.*` and `sync.*` refuse it as unmanaged.
+- A scratch id (`scratch-` prefix) may have been created as managed state by an older
+  controller/agent. `unmanaged: true` may convert it once when the recorded root matches and the
+  state has no journal and no held claim (including derived replicas): the state directory is renamed to
+  `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed so it is no
+  longer a workspace registration. Any other managed id, a different root, or a busy scratch state
+  is `WORKSPACE_MANAGED`/`WORKSPACE_BUSY`; management is never silently stripped for a non-scratch
+  id.
 - A process-wide registry lock serializes root reservation and state creation. One real root MUST
   NOT be bound to two workspace ids or overlap a nested root; a conflict is
   `WORKSPACE_ROOT_CONFLICT`. Corrupt existing state files fail the reservation instead of being
@@ -203,7 +209,8 @@ journal and exclusive claim:
   files only; excluded canonical paths are not copied.
 
 `replica.claim {workspaceId, operationId, owner?, prefer?, desiredManifestDigest?, maxReplicas?,
-idleMs?, verify?}` → `{claimId, replicaId, root, generation, manifestDigest, created, verified}`.
+idleMs?, verify?, createDerived?}` → `{claimId, replicaId, root, generation, manifestDigest,
+created, verified}`. `createDerived` defaults to `true`.
 
 Selection order:
 
@@ -211,8 +218,14 @@ Selection order:
 2. a free replica whose `lastOwner == owner` (session affinity, warm build cache);
 3. a free replica whose manifest digest equals `desiredManifestDigest`;
 4. the most recently used free replica;
-5. create a new replica below `maxReplicas` (evicting idle derived replicas first when at the cap);
+5. create a new replica below `maxReplicas` (evicting idle derived replicas first when at the cap;
+   skipped when `createDerived:false`);
 6. `REPLICA_POOL_EXHAUSTED` with `data:{holders:[{replicaId,owner,operationId,since}],maxReplicas}`.
+
+`createDerived:false` restricts selection to replicas that already exist. A never-synced managed
+workspace still has replica 0, so an execution may use its adopted/empty root; a derived replica is
+never created as an empty fallback. When every existing replica is held the error is
+`REPLICA_POOL_EXHAUSTED` with holders, not `REPLICA_REQUIRED`.
 
 - The claim is `flock(LOCK_EX | LOCK_NB)` on the replica's claim file, bound to the connection. A
   contended replica is skipped; the agent never waits for another agent's sync or run.
@@ -262,17 +275,26 @@ The workspace store lives beside replica 0's state:
   manifest re-verifies both its stored digest and the digest over its entries. A missing or corrupt
   manifest is treated as unknown and falls back to streaming entries, never trusted.
 - `store.pin {workspaceId, manifestDigest, ttlMs}` → `{pinId, expiresAt}` (`ttlMs` defaults to
-  24 h); `store.unpin {pinId}` → `{released}`. Pins persist across an agent restart; expired pins
-  are ignored and cleaned.
+  24 h). The manifest MUST already be published; `MANIFEST_MISMATCH` otherwise. `store.unpin
+  {workspaceId, pinId}` → `{released}`. Pins persist across an agent restart; expired pins are
+  ignored and cleaned.
 - `store.gc {workspaceId, dryRun?, minAgeMs?}` → `{deletedBlobs, deletedBytes, deletedManifests,
   skipped, reason?}`. References are every replica manifest, every journal (any phase, including
   stale), every pin, and every transaction seeded from the store. Only unreferenced files older
   than the grace age (default 7 days, tests may pass `minAgeMs`) are deleted. GC takes the exclusive
   store lock non-blocking and returns `skipped:true` while a sync transaction holds the shared lock.
+- `store.pin`, `store.unpin` and `store.gc` resolve the state by `workspaceId` and do **not**
+  require `workspace.open` on the calling connection. They require `state.json`; an unknown id or
+  unmanaged scratch state is `WORKSPACE_UNKNOWN`. They keep the store lock then registry lock
+  order. This lets the connection running a job unpin its own manifest.
 - Replica 0's legacy manifest is backfilled into the store when it is opened, if all blobs exist.
 
 `replica.claim` requires an opened, managed workspace. `artifact.open` and `transfer.get` accept an
-optional `replicaId` and resolve the path in that replica; without it they use replica 0.
+optional `replicaId` and resolve the path in that replica; absent or `0` means replica 0 and an
+unknown id is `REPLICA_UNKNOWN`. The controller resolves an ambiguous pool before calling: an
+explicit id, or the only replica; more than one without an id is controller-side
+`REPLICA_REQUIRED` with the replica list. A read never gates on replica 0 being `READY` when a
+named healthy replica exists.
 
 ### 6.3.2 Legacy lease compatibility
 
@@ -346,8 +368,10 @@ Policy per transaction:
 
    Modes:
    - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
-     applied policy, and verification is clean. No journal and no transaction are created;
-     `txnId` is absent. The result carries `generation` and `manifestDigest`.
+     applied policy, every referenced store blob exists, and verification is clean. A missing store
+     blob skips this shortcut so the transaction can upload and repair the store. No journal and no
+     transaction are created; `txnId` is absent. The result carries `generation` and
+     `manifestDigest`.
    - `known`: the desired digest names a published store manifest. The transaction is seeded with
      that manifest's entries and `txnId` is returned. The controller MUST skip `sync.entries` and
      use the normal `sync.plan`/`sync.commit` path; no second apply engine exists. Sending entries
@@ -360,9 +384,12 @@ Policy per transaction:
 2. `sync.entries {txnId, entries, more, claimId?}` — zero or more pages of at most 5000 entries.
    `claimId` is accepted as an alias for the owning claim and is checked when present.
 3. `sync.plan {txnId, claimId?}` → `{planDigest, changes:<count>, needed:<count>}`. The agent
-   computes the diff against the replica's last committed manifest. Lists are paged (a 200k-file
-   plan would not fit in a bounded control frame): `sync.planPage {txnId, kind:"changes"|"needed",
-   offset, limit}` → `{items, more}` with `limit` capped at 5000.
+   computes the diff against the replica's last committed manifest. `needed` includes every file
+   entry in the desired manifest whose blob is absent from the store, including unchanged entries:
+   this is how an adopted or legacy tree completes its store. A controller MUST upload `needed`
+   even when `changes` is zero. Lists are paged (a 200k-file plan would not fit in a bounded
+   control frame): `sync.planPage {txnId, kind:"changes"|"needed", offset, limit}` → `{items,
+   more}` with `limit` capped at 5000.
 4. For every needed blob: `blob.put {txnId, digest, size, claimId?}` → `{streamId}`; DATA frames;
    the agent verifies the digest and size and stores it in the workspace's content-addressed store.
    A mismatch is `BLOB_CORRUPT`; the transaction is aborted.
@@ -372,6 +399,10 @@ Policy per transaction:
    differences, so the agent never adopts a manifest it did not apply.)
 6. `sync.abort {txnId, claimId|leaseId}` discards a journal that has not started applying and
    leaves the previous generation intact. An applying transaction needs `sync.recover`.
+   A commit whose plan has no changes verifies and repairs the tree before writing the `applying`
+   record. If verification fails it clears the planned journal; an existing no-op `applying`
+   journal is cleared on the same failure. Missing managed files are `BLOB_MISSING`/`STORE_CORRUPT`
+   with an actionable message, never an `INTERNAL` wedge.
 
 A transaction holds the store's shared lock from `begin` through commit/abort, so GC cannot remove
 a blob it may still reference. `sync.begin` refuses while the same claim has a transaction or a
@@ -473,8 +504,10 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 Before returning `noop` from `sync.begin`, and at `exec.start` under a claim (unless a sync already
 committed under that claim), the agent lstats every managed path and compares it with `stat.json`.
 A mismatch is drift: the path is repaired from the store as the apply engine does. A missing blob
-for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A legacy
-replica without a stat cache has a baseline captured once instead of hashing every claim. `claim`
+for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A missing
+managed path is recorded as missing. A missing or stale baseline is compared against the committed
+manifest (missing paths, types, sizes, modes and link targets), real drift is repaired from the
+store, and only then is a new baseline written; corrupt cache JSON is `STORE_CORRUPT`. `claim`
 verifies only when `verify:true`; the point of use always verifies so a sync that follows does not
 pay twice.
 

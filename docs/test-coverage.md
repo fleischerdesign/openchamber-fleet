@@ -42,6 +42,15 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Reflink-or-copy: bytes, mode, distinct inode, blob integrity, monotonic mtime | SYNC-24 | `agent/src/sync.rs` tests |
 | Transport stderr in an initialize failure | PROTO-08 | `test/unit/client.test.js` |
 | GC duration parsing, dry-run default, CLI flags, pool summary and status shape | CTL-19 | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
+| Replica addressing, ambiguous read, stale replica 0, old agent | CTL-20 | `test/v1/pool.test.js` |
+| Never-idle derived creation, background never pin/publication | CTL-21 | `test/v1/pool.test.js`, `test/v1/pin-lifecycle.test.js`, `test/v1/legacy-state.test.js` |
+| Baseline recovery, store completion, adopt and old-agent upgrade | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
+| Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` |
+| Scratch state migration and CLI scratch fetch | CTL-24 | `test/v1/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
+| Supervisor protocol-1 lock/discovery coexistence | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
+| Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
+| Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
+| Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |

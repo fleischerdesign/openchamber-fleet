@@ -173,8 +173,10 @@ a private remote directory per session, not a replica:
 
 It has no source tree and no normal sync lifecycle. On a replica-pool agent it is registered with
 `workspace.open {unmanaged:true}`, so it has no state directory, manifest or journal; an old agent
-keeps the previous managed empty-workspace registration. Upload a file into scratch, run a command
-there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
+keeps the previous managed empty-workspace registration. If an old controller created managed state
+for the same `scratch-` id and root, the first unmanaged open converts it once by renaming the state
+directory to `<id>.managed-legacy` and removing its `state.json` marker. A non-scratch id is never
+converted. Upload a file into scratch, run a command there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
 such as `/tmp`; scratch is the safe default working directory, not a sandbox. The agent's
 `transfer.put` is a root-relative file write; "uploads only into scratch" is enforced by the CLI and
 plugin, not by a separate agent identity. Scratch persists until its directory and agent state are
@@ -189,7 +191,9 @@ fleet download result.json --host workstation --dest ./result.json --scratch
 Transfers are limited to one regular file. Directories, symlinks, devices, FIFOs and sockets are
 refused. Each transfer verifies a SHA-256 digest, writes atomically, does not overwrite by default,
 and streams in bounded memory. Uploads are accepted only for scratch; downloads can read scratch or
-an existing replica. A transfer into a replica root is outside the sync manifest and therefore not
+an existing replica. A workspace read names one replica: pass `replicaId`/`--replica`, or let the
+controller use the only replica. With more than one replica and no id the read is refused with
+`REPLICA_REQUIRED` and the replica list instead of silently reading replica 0. A transfer into a replica root is outside the sync manifest and therefore not
 tracked by the next workspace sync.
 
 The workspace's `status`, `sync plan`, `sync inspect`/recovery inspection and `fetch` paths are
