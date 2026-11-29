@@ -35,7 +35,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Background preparation order and pin failure | CTL-13 | `test/unit/background.test.js` |
 | Pin TTL, unpin after start/failure/cancel/shutdown, supervisor fallback unpin | CTL-14 | `test/unit/background.test.js`, `test/unit/supervisor.test.js` |
 | Exhaustion backoff, 10-minute window, cancel during backoff, no retry for other errors | CTL-15 | `test/unit/supervisor.test.js` |
-| GC references, pins, journals, shared lock | CTL-16 | `agent/src/store.rs` tests |
+| GC references, pins, journals, shared lock | CTL-16 | `agent/src/store.rs` tests, `test/v1/pool.test.js` |
 | Scratch upload/download through the unmanaged open | CTL-17 | `test/v1/pool.test.js` |
 | Host pool policy defaults, caps, rejection and legacy inheritance | HOST-12 | `test/unit/config.test.js` |
 | Host pool policy reaches `replica.claim` and the supervisor request | HOST-12 | `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
