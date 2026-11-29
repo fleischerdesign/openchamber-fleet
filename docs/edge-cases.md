@@ -65,10 +65,18 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 
 | ID | Statement | Test |
 |---|---|---|
-| CTL-01 | The manifest digest matches the agent's encoding | planned (parity fixture) |
+| CTL-01 | The manifest digest sorts entries by path bytes exactly like the agent | `test/unit/workspace.test.js`, `test/v1/pool.test.js` |
 | CTL-02 | The controller scans the source, never the replica | `test/v1/protocol.test.js` |
 | CTL-03 | SSH argv is fixed and the agent path is validated | planned (unit) |
-| CTL-04 | Sync, exec and fetch work against the real agent | `test/v1/protocol.test.js` |
+| CTL-04 | Sync, exec and fetch work against the real agent | `test/v1/protocol.test.js`, `test/v1/pool.test.js` |
+| CTL-05 | One claim is held across sync and execution; a supplied claim is never opened, claimed or released by sync | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-06 | Two sessions sync and execute concurrently in one workspace without waiting | `test/v1/pool.test.js` |
+| CTL-07 | Claim affinity reuses the same owner's replica; preview targets the affinity replica | `test/v1/pool.test.js` |
+| CTL-08 | The plan token binds desired state, survives a different replica and is invalidated by source/policy changes | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-09 | `sync.begin` noop/known/entries modes skip work correctly | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-10 | Unmanaged scratch executes without a claim; managed exec still needs one | `test/v1/pool.test.js` |
+| CTL-11 | An old agent keeps the legacy lease sync+exec path | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| CTL-12 | Pool exhaustion is not retried and exposes `details.holders` | `test/v1/pool.test.js` |
 
 ## Context, transfers and read-only operations
 

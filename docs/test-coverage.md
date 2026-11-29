@@ -26,7 +26,16 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Disconnect cancels the process group | EXEC-07 | `test/v1/protocol.test.js`, `agent/src/exec.rs` |
 | Credit-controlled streams | EXEC-06 | `session.rs` pump tests |
 | Artifact stream and digest | ART-01, ART-02 | `session.rs`, `test/v1/protocol.test.js` |
-| Controller end-to-end | CTL-02, CTL-04 | `test/v1/protocol.test.js` |
+| Controller end-to-end | CTL-02, CTL-04 | `test/v1/protocol.test.js`, `test/v1/pool.test.js` |
+| Manifest digest path-byte order | CTL-01 | `test/unit/workspace.test.js`, `test/v1/pool.test.js` |
+| One claim across sync+exec, supplied-claim lifecycle | CTL-05 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| True concurrency across two sessions | CTL-06 | `test/v1/pool.test.js` |
+| Affinity and preview target | CTL-07 | `test/v1/pool.test.js` |
+| Desired-state plan token and invalidation | CTL-08 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
+| Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| Pool exhaustion holders, no retry | CTL-12 | `test/v1/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
 | Plugin surface | — | `test/unit/plugin.test.js` |
@@ -93,7 +102,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | WS-06 | Need a permission test |
 | SYNC-09 | Two controllers mutating one replica (claim contention covers the selection side) |
 | EXEC-05, EXEC-08 | Environment isolation test, crash-unknown |
-| ART-03, CTL-01, CTL-03 | Artifact refusals, digest parity fixture, SSH argv unit test |
+| ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
 
 ## Rule

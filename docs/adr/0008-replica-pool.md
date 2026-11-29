@@ -146,6 +146,39 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `WORKSPACE_MANAGED`; errors may carry structured `data` (holders, replicaId, expected/actual).
   Old clients ignore extra fields.
 
+## Controller lifecycle
+
+- **Claim ownership.** The controller opens a managed workspace, then acquires one `replica.claim`.
+  The owner is the affinity key: `session:<sessionID>` for the plugin, `cli:<pid>@<hostname>` for the
+  CLI, `supervisor:<instance>` as a fallback for supervisor-originated work. `release()` is
+  idempotent, swallows errors and fires once.
+- **One claim across sync and exec.** `runWorkspace` opens once, acquires one claim and passes the
+  same claim to `syncWorkspace` and `startExecCommand`. The claim is released after the job reaches
+  terminal, or when sync, `beforeExec` or exec throws. A supplied claim is owned by the caller;
+  sync/exec never open, acquire or release it. `syncWorkspace` without a claim is the standalone
+  path: it opens, claims and releases in `finally`.
+- **Plan token.** The token is `fleet-plan-v2:` + SHA-256 of canonical
+  `{workspaceId, hostIdentity, root, excludes: sorted unique, desiredManifestDigest}`. The desired
+  digest is the controller's sorted-path manifest digest, not the agent base. The token is
+  replica-independent and survives a different change list; a changed local source, policy,
+  workspace, host or root invalidates it. An apply rescans and compares it before opening or
+  claiming. Preview target selection uses `replica.list`: free affinity (`lastOwner`), free desired
+  digest, most recently used free, else replica 0. Preview never claims.
+- **Exec without a claim.** A pool-capable agent gets a self-owned claim for a managed workspace
+  (open, claim, optional `ensureReplica`, exec, release after terminal). `ensureReplica` uses
+  `sync.begin` with `claimId` and the desired digest: `noop` is done, `known` plans/commits from the
+  store, `entries` is `STORE_CORRUPT` because no source is available. A supplied claim skips open
+  and release but still runs `ensureReplica` when it is not synced and the expected manifest
+  differs. Scratch is registered with `workspace.open {unmanaged:true}` and executed without a
+  claim.
+- **Legacy fallback.** `workspace.replicas` absent means `workspace.lease`, replica 0, an empty
+  claim manifest, no `claimId`/`desiredManifestDigest` fields and the old lease-per-operation
+  lifecycle. `runWorkspace` keeps the legacy sync-then-exec lease flow; scratch follows the same
+  legacy path because an old agent has no unmanaged open.
+- **Pool exhaustion.** Foreground paths never retry `REPLICA_POOL_EXHAUSTED`; the error retains
+  `retryable` and `details.holders`, and the controller message includes the holder list. Only the
+  legacy `WORKSPACE_BUSY` path keeps the existing retry.
+
 ## Lock graph
 
 ```
@@ -164,12 +197,13 @@ registry.lock  (EX, milliseconds: root reservation, state/meta writes, eviction)
 
 ## Compatibility
 
-The TypeScript controller is not changed in phase 1. It keeps using `workspace.lease`,
-`sync.begin/entries/plan/commit/abort`, `sync.inspect`, `sync.recover`, `exec.start` with
-`leaseId` + `expectedGeneration`, and `workspace.probe/status/open/sync`. The old controller sends
-neither `claimId` nor `desiredManifestDigest`, so it always takes the legacy replica-0 path and
-receives the old `entries` behavior. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'`
-is a hard acceptance gate.
+The phase-2 controller uses `replica.claim` and carries `claimId` through sync and exec. The agent
+contract stays additive: an old controller that sends neither `claimId` nor
+`desiredManifestDigest` still gets the legacy replica-0 lease, `entries` sync and
+`leaseId`/`expectedGeneration` exec. The controller likewise keeps a legacy branch for an old
+agent: `workspace.replicas` absent means `workspace.lease`, replica 0, empty claim manifest and no
+new fields. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'` and the old-agent pool
+test remain hard acceptance gates.
 
 ## Alternatives rejected
 
@@ -215,6 +249,10 @@ is a hard acceptance gate.
 - Controller compatibility: the unchanged `node --test` suite against the new binary, including
   two-controller lease contention, crash/recovery, concurrent root reservation and the full sync and
   exec round trips.
+- Controller lifecycle: `test/v1/pool.test.js` exercises true concurrency, affinity, one claim
+  across sync+exec, exhaustion holders, desired-state plan tokens, noop generation, scratch
+  claim-less execution and the old-agent lease fallback. `test/unit/operations.test.js` covers
+  supplied-claim no-open/no-release and `ensureReplica` noop/known/entries.
 - Manual/phase-2 gate: two connections claim different replicas of one workspace and sync/exec
   concurrently without either blocking; `replica.list` shows FREE/HELD/SYNCING/STALE; GC returns
   `skipped` while a transaction is open.

@@ -79,10 +79,14 @@ no listener, no credential store, no upgrade daemon.
 
 ### Controller (TypeScript, `src/`)
 
-- `v1/frame` and `v1/client`: framing, JSON-RPC, streams, credits.
-- `v1/workspace`: local scan, SHA-256 per file, manifest digest shared with the agent.
-- `v1/operations`: sync, exec, fetch, status.
-- `cli` and `plugin`: two thin adapters.
+- `v1/frame` and `v1/client`: framing, JSON-RPC, streams, credits, structured error details.
+- `v1/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly like
+  the agent.
+- `v1/claim`: `replica.claim` / legacy `workspace.lease` ownership, affinity keys and release.
+- `v1/operations`: sync, exec, fetch, status, replica-pool and store helpers.
+- `run`: one-claim lifecycle across sync and execution, plan-only previews and scratch.
+- `cli`, `plugin`, `jobs` and `supervisor`: thin adapters carrying owner, expected manifest and
+  preferred replica through the lifecycle.
 
 No transport logic outside `v1/transport.ts`; no agent logic in the plugin.
 
@@ -137,6 +141,33 @@ workspace.open ──▶ replica.claim ──▶ sync.begin ──▶ plan/blob.
 The claim is held across sync and execution, so no second agent can enter the same replica. Another
 agent claims a different replica and runs the same flow concurrently.
 
+### Controller flow
+
+1. **Plan.** The controller scans the source and computes `desiredManifestDigest` from entries sorted
+   by path bytes. It asks the agent for `replica.list`, chooses a free affinity replica
+   (`lastOwner === owner`), then a free replica with the desired digest, then the most recently used
+   free replica, else replica 0. `sync.previewBegin` targets that `replicaId`; the preview never
+   claims or provisions.
+2. **Approve.** The plan token is
+   `fleet-plan-v2:` + SHA-256 of canonical
+   `{workspaceId, hostIdentity, root, excludes: sorted-unique, desiredManifestDigest}`. It is
+   replica-independent. An apply rescans and compares it before opening or claiming.
+3. **Claim.** A standalone sync opens the workspace, acquires one claim and releases it in
+   `finally`. A run opens once, acquires one claim, and passes the same claim through sync and
+   execution; the claim is released after the job reaches terminal or on any failure.
+4. **Sync.** `sync.begin` sends `claimId` and `desiredManifestDigest`. `noop` returns no transaction,
+   `known` skips entries and plans/commits from the store, and `entries` streams the manifest.
+   `sync.commit` returns the actual manifest digest, which updates the claim.
+5. **Exec.** `exec.start` sends the same `claimId`, `expectedManifestDigest` and generation. If the
+   claim is not yet marked synced and the expected manifest differs, the controller calls
+   `ensureReplica`: `known` plans/commits from the store, `noop` does nothing, and `entries` is
+   `STORE_CORRUPT` because the controller has no source at that point.
+6. **Scratch.** An unmanaged root is opened with `workspace.open {unmanaged:true}` and executed
+   without a claim. An old agent keeps the legacy lease path.
+
+Pool exhaustion is never retried; the error carries `details.holders`. Old agents fall back to
+`workspace.lease` and the legacy sync/exec wire shape.
+
 ## 7. Execution
 
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
@@ -163,6 +194,12 @@ The agent still spawns per connection. Its new teardown rule is that closing the
 terminates the job's process group, so a dead supervisor cannot leave an orphan on the node. The
 supervisor's own teardown cancels active jobs first; a crash is reported as `interrupted`. The
 design and its failure table are in ADR-0007.
+
+Background requests now carry `owner`, `expectedManifestDigest` and `preferReplica` from the sync
+that prepared them. The supervisor/in-process job path gives them to `startExecCommand`, which
+acquires a claim (preferring the synced replica), materializes the expected manifest with
+`ensureReplica` when needed, and releases the claim after the job is terminal. The supervisor
+protocol is bumped so an old supervisor is ignored and the plugin falls back in-process.
 
 ## 8. Errors and recovery
 
