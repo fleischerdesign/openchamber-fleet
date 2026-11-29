@@ -1,0 +1,201 @@
+# ADR-0008: replica pool and immutable store
+
+**Status:** accepted
+
+## Context
+
+Fleet's node side had one mutable workspace tree per workspace and one workspace-wide `flock` lease.
+Every sync and every execution took that lease. Two sessions targeting the same host and workspace
+therefore serialized: the second waited for the first's sync or run, and a crashed controller left a
+journal that made the workspace `RECOVERY` until someone ran `fleet_recover`.
+
+The product requirement is that multiple sessions can synchronize and execute concurrently without
+`WORKSPACE_BUSY` and without one agent waiting for another agent's sync or run. This ADR replaces the
+single shared tree and workspace-wide lease with:
+
+1. an immutable, content-addressed **store** (blobs + published manifests) per workspace, and
+2. a **pool of independent replicas** per (host, workspace), each with its own root, manifest,
+   generation, journal, stat cache and exclusive claim.
+
+This is one coherent design, not a v1/v2 staging: the store, the claim protocol and the derived
+replica layout land together.
+
+## Why a shared tree cannot be wait-free
+
+A managed path in one tree can hold only one generation at a time. Suppose run R1 is reading
+generation `g` from a path and another agent needs generation `g+1` at the same path. Only three
+outcomes exist:
+
+- the second apply waits for R1 (serialization, the old behavior);
+- the second apply overlaps R1 (the tree mixes g and g+1, violating coherence);
+- the second agent fails (`WORKSPACE_BUSY`, the old failure mode).
+
+There is no fourth outcome because the path names one inode. RCU and MVCC make readers wait-free
+only by publishing a new version beside the old one instead of mutating the old one. Therefore "no
+agent waits for another agent" requires more than one version of the tree. The replica pool is that
+set of published versions. `flock` remains the ownership primitive because the kernel releases it on
+process death; the achievable goal is not "no lock primitive" but "no agent waits for another
+agent". A contended replica is skipped, not queued.
+
+## Decision
+
+### Replicas
+
+- **Replica 0** is the existing configured/adopted root. Its state stays in
+  `<stateRoot>/<workspaceId>/{state.json,manifest.json,journal.json,lease.lock,lease.json,blobs/}`
+  plus additive `stat.json` and `pool.json`. It is never evicted. Its claim lock is the existing
+  `lease.lock`, so an old controller and a new controller contend on the same primitive.
+- **Replicas 1..N-1** are `<root>.fleet/replicas/<id>` (a sibling of the root, never inside it).
+  Their state is `<stateRoot>/<workspaceId>/replicas/<id>/` with `state.json`, `manifest.json`,
+  `journal.json`, `claim.lock`, `claim.json`, `stat.json` and `meta.json`. `<root>.fleet` must not
+  be a symlink; a derived root must not collide with another workspace root or the workspace's own
+  root.
+- Replica ids are `0..maxReplicas-1`; creation picks the lowest free id `>=1`. `maxReplicas`
+  defaults to 4, is capped at 16, and is persisted in `<state>/<ws>/pool.json` with
+  `replicaIdleHours` (default 168). A claim may pass `maxReplicas`/`idleMs`; the last policy is
+  stored so `list`/GC use it.
+- New derived replicas start empty and are materialized from the store. They contain managed files
+  only; excluded canonical paths are not copied.
+
+### Store
+
+- Blobs remain at `<state>/<ws>/blobs/<sha256>` and are shared by all replicas. A blob is created
+  only by a verified temp + fsync + rename and is never modified.
+- Published manifests are `<state>/<ws>/manifests/<digest>.json`. A manifest becomes visible only
+  after every referenced blob exists. Publication is temp + fsync + rename + parent fsync. Loading
+  re-verifies the stored digest and the digest over the entries; missing or corrupt is treated as
+  unknown and the controller streams entries instead.
+- Pins live in `<state>/<ws>/pins/<pinId>.json` with an expiry and survive an agent restart.
+- `store.lock` is held `LOCK_SH` by a sync transaction from begin through commit; GC takes
+  `LOCK_EX | LOCK_NB` and returns `skipped` when busy. References are every replica manifest, every
+  journal (including stale), every pin and every transaction seeded from the store. Only
+  unreferenced files older than the grace age (default 7 days) are deleted.
+- Replica 0's legacy manifest is backfilled into the store when opened if every blob exists.
+
+### Claims and liveness
+
+- A claim is `flock(LOCK_EX | LOCK_NB)` on the replica's claim file, bound to the connection.
+  Contention selects another free replica, creates one, or returns `REPLICA_POOL_EXHAUSTED` with
+  the holders. It never waits.
+- Selection order: `prefer`; `lastOwner == owner` affinity; matching manifest digest; most recently
+  used; create below the cap (evicting idle derived replicas first); failure.
+- `lastOwner`, `lastUsedAt`, `operationId` and `claim.json` are advisory; the flock is authority.
+- A claim covers sync and exec together; there is no handoff and no second lease. Release is
+  idempotent and refused while the claim owns a transaction or a running job.
+- Liveness is journal + claim: journal + free = `STALE` (replica 0: `RECOVERY`, manual recovery);
+  journal + held = `SYNCING`; no journal = `FREE`/`HELD`. A journal alone is never RECOVERY.
+- Replica 0 with a stale journal returns `RECOVERY_REQUIRED`. Derived replicas heal under the new
+  claim: discard a journal before `applying`, resume an `applying` journal forward, wipe a
+  never-committed materialization; a failed heal wipes and starts empty.
+- Eviction renames the root to `<root>.fleet/trash/<id>-<timestamp>` before deleting, so no claimer
+  observes a half-deleted replica. Only free, idle, Fleet-created replicas `k>=1` are candidates.
+
+Replica/claim state:
+
+```
+FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
+  ^              |                     |
+  |              | release/close       | crash (claim released)
+  |              v                     v
+  +------------- FREE <--------------- STALE (derived heals on next claim; c0 needs fleet_recover)
+```
+
+### Coherence and drift
+
+- `exec.start` under a claim requires the claim, no journal, `manifestDigest ==
+  expectedManifestDigest` when given, `generation == expectedGeneration` when given, and a clean
+  verification unless a sync already committed under that claim.
+- At apply time the agent records `stat.json` for every managed non-directory entry
+  `{ino, size, mtimeNs, ctimeNs}` (and the link target for a symlink). Directories are not recorded:
+  their mtime changes with children.
+- Verification is O(managed paths) of `lstat` calls and never hashes. A mismatch is repaired from
+  the store. A missing blob is `BLOB_MISSING`/`STORE_CORRUPT`, never silently accepted.
+- `replica.claim` verifies only when `verify:true`; the point of use (`exec.start` / noop
+  `sync.begin`) verifies so a sync that follows does not pay twice.
+- The agent never copies controller mtimes. File replacements move mtime forward per replica, even
+  if the system clock steps backwards, so make-style freshness is not invalidated.
+
+### Protocol (additive, minor 1.2, capability `workspace.replicas@1`)
+
+- `replica.claim`, `replica.release`, `replica.list`.
+- `store.pin`, `store.unpin`, `store.gc`.
+- `sync.begin` returns `noop` / `known` / `entries`; `claimId` aliases `leaseId` on all transaction
+  operations and `exec.start`.
+- `exec.start` and no-op sync verify; legacy lease keeps the old behavior.
+- `artifact.open` and `transfer.get` accept optional `replicaId`.
+- `workspace.lease` is a claim of replica 0 on `lease.lock`, returning `leaseId` and `claimId` with
+  the same value; `workspace.release` and `workspace.sync` keep working.
+- New codes `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`, `MANIFEST_MISMATCH`, `STORE_CORRUPT`; errors
+  may carry structured `data` (holders, replicaId, expected/actual). Old clients ignore extra
+  fields.
+
+## Lock graph
+
+```
+registry.lock  (EX, milliseconds: root reservation, state/meta writes, eviction)
+      │
+      ├── pool claim lock (EX|NB, per replica, held for sync+exec; kernel-released)
+      │        └── store.lock (SH from sync.begin through commit; EX|NB in GC)
+      │
+      └── store.lock (SH for pin/unpin; EX|NB for GC; same order store → registry)
+```
+
+- No operation takes the registry lock while waiting for a claim lock held by another process.
+- Store lock is always acquired before the registry lock; GC never waits for a transaction.
+- A claim lock is never acquired while holding the store lock or the registry lock for longer than
+  the creation/eviction critical section.
+
+## Compatibility
+
+The TypeScript controller is not changed in phase 1. It keeps using `workspace.lease`,
+`sync.begin/entries/plan/commit/abort`, `sync.inspect`, `sync.recover`, `exec.start` with
+`leaseId` + `expectedGeneration`, and `workspace.probe/status/open/sync`. The old controller sends
+neither `claimId` nor `desiredManifestDigest`, so it always takes the legacy replica-0 path and
+receives the old `entries` behavior. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'`
+is a hard acceptance gate.
+
+## Alternatives rejected
+
+- **A queue in front of the workspace lease:** still waits. The requirement is no waiting between
+  agents, not fair waiting.
+- **Copy-on-write snapshots of one tree with a global registry:** the apply still writes into one
+  namespace; a reader can be given a snapshot only if the writer publishes a new root. Once the
+  writer publishes roots, that *is* the replica pool, with more hidden mechanism.
+- **Per-workspace RW locks with reader counting:** readers are wait-free only while no writer needs
+  the same path. A second writer still blocks, and mixed generations reappear.
+- **rsync or overlayfs per connection:** a second contract for file semantics (excludes, ownership,
+  crash recovery) and no agent-side generation/manifest. The agent already owns both.
+- **A remote daemon or listener:** the agent stays a per-connection process. Claims are filesystem
+  flocks, not credentials.
+
+## Consequences
+
+- Disk use grows with the pool: N roots plus the shared blobs. Bounded by `maxReplicas` and idle
+  eviction; derived replicas contain managed files only.
+- A stale replica 0 blocks new claims for the workspace with `RECOVERY_REQUIRED` until manual
+  `fleet_recover`. This is deliberate in phase 1: the old controller remains the only sync path and
+  needs that signal, and a crashed c0 journal should not silently fork into fresh replicas. Phase 2
+  may relax it, since the lock and store already allow derived replicas to proceed; that would be a
+  protocol decision, not an agent accident.
+- New replicas pay a first materialization: the store manifest is read locally, its blobs are
+  applied to the new root, and a commit publishes the generation. There is no reflink optimization
+  in phase 1; file bodies are copied from the store with the same temp/fsync/rename path. A later
+  change may add reflink/copy-on-write with the same interface and a tested fallback.
+- Store GC is manual/controller-triggered (`store.gc`), not automatic. The default grace age keeps a
+  useful warm cache; tests override `minAgeMs`.
+- `stat.json` is another file per replica; a missing baseline on a legacy replica is captured once
+  instead of hashing every claim. Hashing is never part of the steady-state claim/exec path.
+- The workspace-level `state_label` vocabulary stays `ABSENT/UNMANAGED/READY` for compatibility;
+  per-replica `SYNCING/STALE` live in `replica.list` rather than the old status fields.
+
+## Testing
+
+- Rust: claim contention and affinity, exhaustion holders, stale c0 vs derived heal, eviction,
+  legacy lease mapping, read-only list, liveness labels, noop/known/entries, store
+  publish/load/corrupt fallback, GC references and lock skipping, backfill, drift repair, stat cache.
+- Controller compatibility: the unchanged `node --test` suite against the new binary, including
+  two-controller lease contention, crash/recovery, concurrent root reservation and the full sync and
+  exec round trips.
+- Manual/phase-2 gate: two connections claim different replicas of one workspace and sync/exec
+  concurrently without either blocking; `replica.list` shows FREE/HELD/SYNCING/STALE; GC returns
+  `skipped` while a transaction is open.

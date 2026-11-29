@@ -68,13 +68,28 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Boolean false is an opt-out, not consent | CLI-04 | `test/unit/cli.test.js` |
 | Ownership is rechecked before the remote start | HOST-11 | `src/v1/operations.ts`, `src/supervisor/core.ts` |
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
+| Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
+| Stale replica 0 vs healable derived replica | POOL-04 | `agent/src/pool.rs` tests |
+| Eviction of idle derived replicas only | POOL-05 | `agent/src/pool.rs` tests |
+| Legacy lease maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
+| Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |
+| Pool policy persistence | POOL-08 | `agent/src/pool.rs` test |
+| Manifest publish/load/corrupt fallback | STORE-01 | `agent/src/store.rs` tests |
+| GC references, pins, journals, shared lock | STORE-02…STORE-04 | `agent/src/store.rs` tests |
+| Legacy manifest backfill | STORE-05 | `agent/src/store.rs` test |
+| Begin modes: noop, known, entries | SYNC-19 | `agent/src/session.rs` test |
+| Drift detection and repair, stat cache | SYNC-20, SYNC-21 | `agent/src/pool.rs`, `agent/src/stat.rs` tests |
+| Monotonic apply mtimes | SYNC-22 | `agent/src/pool.rs` test |
+| Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
+| Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
+| Old controller against the replica-pool agent | compatibility gate | `test/v1/*.test.js` with `FLEET_AGENT_BIN` |
 
 ## Planned (the failure suite)
 
 | IDs | Why not yet |
 |---|---|
-| WS-02, WS-05, WS-06 | Need a spawn-kill harness for the journal and a permission test |
-| SYNC-09 | Two controllers mutating one workspace |
+| WS-02, WS-06 | Need an adopt-refusal test and a permission test |
+| SYNC-09 | Two controllers mutating one replica (claim contention covers the selection side) |
 | EXEC-05, EXEC-08 | Environment isolation test, crash-unknown |
 | ART-03, CTL-01, CTL-03 | Artifact refusals, digest parity fixture, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |

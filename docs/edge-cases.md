@@ -20,9 +20,9 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 |---|---|---|
 | WS-01 | The root guard refuses `/`, system directories, the home and short paths | `workspace::resolve_root` (unit) |
 | WS-02 | An existing unmanaged root is refused without `adopt` | planned |
-| WS-03 | A second lease is `WORKSPACE_BUSY`; the kernel releases a dead lease | planned (two-process test) |
+| WS-03 | A second lease/claim is `WORKSPACE_BUSY` or selects another replica; the kernel releases a dead claim | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
 | WS-04 | Generation mismatch is refused at `begin` and `exec.start` | `sync::tests::generation_mismatch_is_refused` |
-| WS-05 | A journal makes the workspace `RECOVERY` and blocks leases | planned |
+| WS-05 | A journal with a free claim is STALE/RECOVERY; a held journal is SYNCING and does not block derived replicas | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
 | WS-06 | Workspace state is `0700`, files `0600` | planned |
 
 ## Synchronization
@@ -37,7 +37,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SYNC-06 | A blob is verified against its digest before commit | `sync::tests` (planned corrupt case) |
 | SYNC-07 | A commit with a wrong plan digest is `PLAN_MISMATCH` | planned |
 | SYNC-08 | A crash during apply leaves `RECOVERY`, never a marked generation | `test/v1/failure.test.js` |
-| SYNC-09 | Two controllers cannot mutate one workspace | planned (two-process test) |
+| SYNC-09 | Two controllers cannot mutate one replica; different replicas proceed in parallel | `agent/src/pool.rs` claim contention tests, `test/v1/failure.test.js` |
 | SYNC-10 | Symlinks are recreated, never followed | planned (agent test) |
 
 ## Execution
@@ -128,6 +128,32 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | JOB-05 | Closing the agent session kills the remote process group | `test/v1/protocol.test.js` |
 | JOB-06 | Without the service the plugin falls back to the runtime-bound path | `test/unit/supervised.test.js` |
 | JOB-07 | The spool is `0700`/`0600` and carries no environment in job records | `test/unit/job-store.test.js` |
+
+## Replica pool, claims and store
+
+| ID | Statement | Test |
+|---|---|---|
+| POOL-01 | A contended replica is skipped for another free replica; no claim waits | `pool::tests::contention_moves_to_another_replica_and_affinity_reuses_it` |
+| POOL-02 | Exhaustion returns `REPLICA_POOL_EXHAUSTED` with holders and maxReplicas | `pool::tests::exhaustion_reports_holders`, `session::tests::replica_pool_exhaustion_has_structured_holders` |
+| POOL-03 | A free replica last used by the same owner is reused before MRU order | `pool::tests::contention_moves_to_another_replica_and_affinity_reuses_it` |
+| POOL-04 | A stale replica 0 requires manual recovery; a stale derived replica heals on claim | `pool::tests::stale_replica_zero_requires_recovery_but_derived_replica_heals` |
+| POOL-05 | Eviction removes only free, idle, Fleet-created replicas `k>=1` | `pool::tests::eviction_only_removes_idle_derived_replicas` |
+| POOL-06 | `workspace.lease` maps to replica 0 on `lease.lock` and returns a claimId | `pool::tests::legacy_claim_maps_to_replica_zero`, `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| POOL-07 | `replica.list` is read-only and reports FREE/HELD/SYNCING/STALE | `pool::tests::list_is_read_only_and_reports_syncing_stale` |
+| POOL-08 | Pool policy (`maxReplicas`, idle) round-trips through `pool.json` | `pool::tests::materialized_pool_policy_round_trips` |
+| POOL-09 | A claim covers sync plus exec and rejects a second concurrent job | `session::tests::replica_pool_wire_modes_and_legacy_lease`, `test/v1/protocol.test.js` EXEC-09 |
+| STORE-01 | A manifest is published only with all blobs and is verified on load; corrupt/missing falls back | `store::tests::published_manifest_loads_and_corrupt_is_ignored` |
+| STORE-02 | GC protects replica manifests, journals and pins; deletes only old unreferenced files | `store::tests::gc_protects_referenced_blobs_and_manifests`, `store::tests::gc_protects_journals_and_pins` |
+| STORE-03 | GC skips while a sync holds the shared store lock | `store::tests::gc_skips_while_a_sync_holds_the_shared_lock` |
+| STORE-04 | Dry-run reports without deleting; grace age is overridable | `store::tests::dry_run_reports_without_deleting` |
+| STORE-05 | Replica 0's legacy manifest is backfilled only when every blob exists | `store::tests::backfill_requires_every_blob` |
+| SYNC-19 | `sync.begin` returns `noop`, `known` or `entries` and seeds known transactions | `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| SYNC-20 | Drift is detected by lstat and repaired from the store without hashing | `pool::tests::verify_repairs_drifted_file_from_store`, `stat::tests` |
+| SYNC-21 | The stat cache records no directory mtimes and is strict about ctime/ino/size | `stat::tests::capture_and_verify_detects_changes` |
+| WS-14 | A journal with a held claim is SYNCING; the same journal with a free claim is STALE/RECOVERY | `pool::tests::list_is_read_only_and_reports_syncing_stale`, `test/v1/failure.test.js` |
+| SYNC-22 | Apply never copies controller mtimes and a repaired file's mtime stays above the previous watermark | `pool::tests::repair_keeps_mtime_monotonic` |
+| EXEC-10 | `exec.start` under a claim checks the manifest and verifies the replica; legacy lease keeps old behavior | `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| XFR-08 | `artifact.open`/`transfer.get` resolve an optional `replicaId`; an unknown id is `REPLICA_UNKNOWN` | `session::tests::replica_pool_wire_modes_and_legacy_lease` (artifact), shared root resolver for transfer |
 
 ## Recovery, failure, performance
 

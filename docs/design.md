@@ -14,26 +14,48 @@ workspace, run one command, bring back what it produced.
 ## 2. Model
 
 ```
-canonical workspace (controller)  ──sync──▶  replica (node)  ──exec──▶  artifacts
+canonical workspace (controller)
+        │ sync (desired manifest + blobs)
+        ▼
+node store: blobs/<sha256>, manifests/<digest>       (immutable, content-addressed)
+        │ materialize / update
+        ▼
+replica pool:  c0 (configured root)   c1 .. cN (<root>.fleet/replicas/<id>)
+        │ claim + exec
+        ▼
+artifacts
 ```
 
-- The canonical tree is the only writer; the replica is derived state.
-- The node owns the truth about its replica: lease, generation, manifest, journal, blob store.
+- The canonical tree is the only writer; every replica is derived state.
+- The node owns the truth about its replicas: claim, generation, manifest, journal and the shared
+  content-addressed store.
 - The controller owns planning, the manifest it wants, and the local artifacts.
+- Multiple connections can sync and execute concurrently on different replicas of the same
+  workspace. There is no workspace-wide lease and no queue behind another agent's sync or run.
 
 This split is the central decision. A controller-side lease cannot fence a second controller; a
-node-side generation cannot be forged by a stale controller.
+node-side generation cannot be forged by a stale controller. A single shared tree cannot be
+wait-free: one path can hold only one version at a time. Readers are wait-free only when a new
+version is published beside the old one (RCU/MVCC), so the node publishes per-replica roots and
+lets `flock` choose one.
 
 ## 3. Invariants
 
 | # | Invariant | Where it is enforced |
 |---|---|---|
 | I1 | One writer, canonical → replica | no reverse path exists |
-| I2 | Work runs only at the expected generation | `exec.start.expectedGeneration` |
-| I3 | One mutation or execution per workspace | node lease (`flock`) |
+| I2 | Work runs only at the expected generation | `exec.start.expectedGeneration`, per replica |
+| S1 | Immutable store | blob created by verified rename, never modified; manifest published after every blob; GC only unreferenced and old |
+| S2 | One claim per replica | `flock(LOCK_EX \| LOCK_NB)` on the replica claim; contention selects, never waits |
+| S3 | Coherent runs | `exec.start` needs the claim, no journal, matching manifest and a clean verify |
+| S4 | No foreign writes | Fleet writes to replica r only under claim(r) |
+| S5 | One canonical writer | no reverse path exists |
+| S6 | Bounded eviction | only Fleet-created, free, idle replicas `k>=1`; replica 0 is never evicted |
+| S7 | State from liveness | journal+free = STALE, journal+held = SYNCING; a journal alone is not RECOVERY |
+| S8 | Apply-time mtimes | the agent never copies controller mtimes; mtimes only increase per replica |
 | I4 | Excluded/preserved paths are never deleted | compiled policy at plan and commit |
 | I5 | Unmanaged files are never deleted | managed set from the last committed manifest |
-| I6 | A crash leaves the previous generation or `RECOVERY` | journal written before apply |
+| I6 | A crash leaves the previous generation or a journaled apply | journal written before apply |
 | I7 | Commands do not inherit the caller's environment | `env_clear` + fixed base + declared vars |
 | I8 | Streams are bounded and credit-controlled | 8 MiB spool, credit accounting |
 | I9 | Unknown outcomes are reported, never guessed | `JobState::Unknown`, `OPERATION_UNKNOWN` |
@@ -43,9 +65,12 @@ node-side generation cannot be forged by a stale controller.
 ### Agent (Rust, `agent/`)
 
 - `frame`: length-prefixed framing, size limits, seq validation.
-- `session`: handshake, dispatch, stream pump, stdio loop.
-- `workspace`: registry, state directory, generation, `flock` lease.
-- `sync`: manifest diff, blob store, journal, apply, commit, abort.
+- `session`: handshake, dispatch, claim/txn binding, stream pump, stdio loop.
+- `workspace`: workspace registry, replica layout, root guard, liveness classification.
+- `pool`: replica selection, `flock` claims, healing, eviction, pool policy.
+- `store`: blobs, published manifests, pins, store lock, GC, backfill.
+- `stat`: per-replica stat cache and O(managed paths) drift comparison.
+- `sync`: manifest diff, journal, apply, commit, abort, verification and repair.
 - `exec`: argv spawn in a new session, process-group termination, buffered streams.
 - `model`: entries, digest, policy matcher, job states.
 
@@ -75,21 +100,43 @@ installed binary per node. That is the trade: one contract instead of three.
 
 ## 6. Synchronization
 
-`begin → entries → plan → blob.put → commit` (§7 of the spec), with a separate in-memory preview
-for `mode=plan`.
+`claim → begin → (entries|known|noop) → plan → blob.put → commit` on one replica, with a separate
+in-memory preview for `mode=plan`.
 
-- The controller sends its desired manifest; the agent diffs it against the last committed one.
-- A preview never writes a journal. It works against an absent replica, so the first plan is
-  available before anything is provisioned.
-- Missing blobs are content-addressed and verified on receipt.
-- Commit applies a journal in place under the lease and only then writes generation + manifest.
-- A crash during apply leaves `RECOVERY`; `sync.inspect` shows the transaction, `sync.abort` works
-  before apply, and completing forward is the recovery for an interrupted apply.
+- The controller claims a replica, then sends its desired manifest. The agent diffs it against the
+  replica's last committed manifest. A different replica runs the same flow in parallel.
+- `begin` has three modes: `noop` when the replica already carries the desired digest and policy and
+  verifies clean; `known` when the store has the desired manifest (seeded, no entries streamed);
+  `entries` otherwise. Old controllers always get `entries`.
+- Missing blobs are content-addressed, verified on receipt and published by rename. A transaction
+  holds the store shared lock from begin through commit so GC cannot remove what it references.
+- Commit applies a journal in place under the claim, publishes the manifest, records the stat cache
+  and only then writes generation + manifest. A crash during apply leaves `applying`; completing
+  forward is the recovery. `sync.inspect` classifies by journal + claim, not by journal alone.
+- Replica 0 uses the legacy state paths and lease; derived replicas use `<root>.fleet/replicas/<id>`
+  and `<state>/<ws>/replicas/<id>`. New replicas start empty and materialize from the store.
 - Entry-level atomicity (temp file, fsync, rename) is guaranteed; whole-tree atomicity is not. The
-  generation precondition is how a caller asks for a coherent snapshot.
+  per-replica generation precondition is how a caller asks for a coherent snapshot.
+- Drift verification lstats managed paths against `stat.json` before a no-op sync or an exec under a
+  claim and repairs from the store. It never hashes file content on every claim.
+
+Run flow:
+
+```
+workspace.open ──▶ replica.claim ──▶ sync.begin ──▶ plan/blob.put/commit (or noop)
+                                             │
+                                             └──▶ exec.start(claimId) ──▶ artifact.open/transfer.get(replicaId)
+                                                                       │
+                                                                       └──▶ replica.release
+```
+
+The claim is held across sync and execution, so no second agent can enter the same replica. Another
+agent claims a different replica and runs the same flow concurrently.
 
 ## 7. Execution
 
+- Execution runs under a claim on one replica; a second replica runs the same command in parallel
+  without waiting for a workspace-wide lease.
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.
@@ -114,7 +161,9 @@ design and its failure table are in ADR-0007.
 
 Stable codes (`protocol/errors.json`) and a `retryable` hint. Mutations are not replayed
 automatically; an unknown outcome is inspected first. The controller's `sync` wraps a transaction in
-`abort` on failure, and the agent refuses a new lease while a journal exists.
+`abort` on failure. The agent refuses new claims for the workspace while replica 0's journal is
+stale, but a live journal on a held replica is `SYNCING`, never a recovery instruction. Derived replicas heal
+under a new claim; the old controller and manual `fleet_recover` keep working on replica 0.
 
 ## 9. Non-goals for v1
 
@@ -124,6 +173,9 @@ capabilities, added with their own modules and tools.
 
 ## 10. Open work
 
-The failure-injection suite and the live fleet/OpenChamber proof are the remaining gate. The
-protocol deliberately makes those tests possible: every phase boundary is observable, every state
-is reported, and every unknown is named.
+Phase 1 (this change) freezes the agent-side store, replica pool, claims and protocol additions while
+the TypeScript controller keeps using replica 0. Phase 2 teaches the controller to claim replicas,
+sync with `known`/`noop`, pass `expectedManifestDigest`, pin manifests and run GC. The
+failure-injection suite and the live fleet/OpenChamber proof remain the gate. The protocol
+deliberately makes those tests possible: every phase boundary is observable, every state is
+reported, and every unknown is named.

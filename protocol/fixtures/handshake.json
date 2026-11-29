@@ -1,6 +1,6 @@
 {
   "name": "handshake",
-  "spec": "SPEC.md §5",
+  "spec": "SPEC.md \u00a75",
   "cases": [
     {
       "name": "happy-path",
@@ -11,9 +11,21 @@
             "id": "1",
             "method": "session.initialize",
             "params": {
-              "protocol": { "major": 1, "minor": 1 },
-              "client": { "name": "fleet", "version": "0.2.0", "instance": "test" },
-              "capabilities": ["workspace.sync@1", "exec@1", "artifact@1"]
+              "protocol": {
+                "major": 1,
+                "minor": 2
+              },
+              "client": {
+                "name": "fleet",
+                "version": "0.2.0",
+                "instance": "test"
+              },
+              "capabilities": [
+                "workspace.sync@1",
+                "exec@1",
+                "artifact@1",
+                "workspace.replicas@1"
+              ]
             }
           }
         },
@@ -22,10 +34,27 @@
             "jsonrpc": "2.0",
             "id": "1",
             "result": {
-              "protocol": { "major": 1, "minor": 1 },
-              "agent": { "os": "string", "arch": "string", "installationId": "string", "version": "string" },
-              "capabilities": { "workspace.sync": 1, "exec": 1, "artifact": 1 },
-              "limits": { "maxControl": "number", "maxData": "number", "maxStreams": "number" }
+              "protocol": {
+                "major": 1,
+                "minor": 2
+              },
+              "agent": {
+                "os": "string",
+                "arch": "string",
+                "installationId": "string",
+                "version": "string"
+              },
+              "capabilities": {
+                "workspace.sync": 1,
+                "exec": 1,
+                "artifact": 1,
+                "workspace.replicas": 1
+              },
+              "limits": {
+                "maxControl": "number",
+                "maxData": "number",
+                "maxStreams": "number"
+              }
             }
           }
         }
@@ -39,14 +68,25 @@
             "jsonrpc": "2.0",
             "id": "2",
             "method": "session.initialize",
-            "params": { "protocol": { "major": 2, "minor": 0 }, "client": { "name": "fleet" } }
+            "params": {
+              "protocol": {
+                "major": 2,
+                "minor": 0
+              },
+              "client": {
+                "name": "fleet"
+              }
+            }
           }
         },
         {
           "expect": {
             "jsonrpc": "2.0",
             "id": "2",
-            "error": { "code": "UNSUPPORTED_PROTOCOL", "retryable": false }
+            "error": {
+              "code": "UNSUPPORTED_PROTOCOL",
+              "retryable": false
+            }
           },
           "thenClose": true
         }
@@ -55,12 +95,22 @@
     {
       "name": "method-before-handshake",
       "frames": [
-        { "send": { "jsonrpc": "2.0", "id": "3", "method": "workspace.status", "params": {} } },
+        {
+          "send": {
+            "jsonrpc": "2.0",
+            "id": "3",
+            "method": "workspace.status",
+            "params": {}
+          }
+        },
         {
           "expect": {
             "jsonrpc": "2.0",
             "id": "3",
-            "error": { "code": "NOT_INITIALIZED", "retryable": false }
+            "error": {
+              "code": "NOT_INITIALIZED",
+              "retryable": false
+            }
           }
         }
       ]
