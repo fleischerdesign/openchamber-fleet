@@ -129,6 +129,11 @@
       "code": "STORE_CORRUPT",
       "retryable": false,
       "meaning": "the content-addressed store is inconsistent (manifest digest, missing object)"
+    },
+    {
+      "code": "WORKSPACE_MANAGED",
+      "retryable": false,
+      "meaning": "workspace already has managed state and cannot be registered as unmanaged"
     }
   ]
 }

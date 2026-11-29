@@ -119,6 +119,10 @@ in-memory preview for `mode=plan`.
   per-replica generation precondition is how a caller asks for a coherent snapshot.
 - Drift verification lstats managed paths against `stat.json` before a no-op sync or an exec under a
   claim and repairs from the store. It never hashes file content on every claim.
+- `sync.previewBegin` accepts an optional `replicaId` (default 0) and previews that replica's
+  committed manifest. A missing derived replica is `REPLICA_UNKNOWN`; a stale journal is
+  `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest. Preview is read-only
+  and never creates a root, state directory, journal or manifest.
 
 Run flow:
 
@@ -137,6 +141,9 @@ agent claims a different replica and runs the same flow concurrently.
 
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
   without waiting for a workspace-wide lease.
+- Scratch is registered with `workspace.open {unmanaged:true}`: the root is created private if
+  absent but no state directory, manifest or journal exists. `transfer.put` and a claim-less
+  `exec.start` work there; managed workspaces always require a claim.
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.

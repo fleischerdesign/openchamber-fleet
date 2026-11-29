@@ -142,7 +142,7 @@ struct ActiveTxn {
 
 struct PreviewTxn {
     record: TxnRecord,
-    workspace: crate::workspace::Workspace,
+    replica: Replica,
 }
 
 pub struct Session {
@@ -369,6 +369,14 @@ impl Session {
             .get("readOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let unmanaged = request
+            .params
+            .get("unmanaged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if read_only && unmanaged {
+            return usage_error(request, "readOnly and unmanaged are mutually exclusive");
+        }
         let expected_root = request.params.get("expectedRoot").and_then(Value::as_str);
         let expected_manifest = request
             .params
@@ -378,6 +386,9 @@ impl Session {
         let opened = if read_only {
             // A reader must never create a state directory, a root or a manifest.
             workspace::preview_workspace(id, root)
+        } else if unmanaged {
+            // Scratch has no managed tree and therefore no state, journal or manifest.
+            workspace::open_unmanaged(id, root)
         } else {
             workspace::open_workspace(
                 id,
@@ -472,6 +483,14 @@ impl Session {
                 "WORKSPACE_BUSY",
                 "workspace already has a lease on this connection",
                 true,
+            ));
+        }
+        if !workspace.state.join("state.json").exists() {
+            return Action::Reply(rpc::error(
+                &request.id,
+                "WORKSPACE_UNMANAGED",
+                "workspace has no managed state",
+                false,
             ));
         }
         let journal = workspace::journal_exists(&workspace.state);
@@ -1086,6 +1105,13 @@ impl Session {
         let Some(root) = request.params.get("root").and_then(Value::as_str) else {
             return usage_error(request, "root is required");
         };
+        let replica_id = match request.params.get("replicaId") {
+            Some(value) => match value.as_u64() {
+                Some(id) => id,
+                None => return usage_error(request, "replicaId must be an integer"),
+            },
+            None => 0,
+        };
         let policy: Policy = match request.params.get("policy") {
             Some(value) => match serde_json::from_value(value.clone()) {
                 Ok(policy) => policy,
@@ -1093,29 +1119,48 @@ impl Session {
             },
             None => Policy::default(),
         };
-        let workspace = match workspace::preview_workspace(workspace_id, root) {
-            Ok(workspace) => workspace,
-            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        let (replica, state) = if replica_id == 0 {
+            let workspace = match workspace::preview_workspace(workspace_id, root) {
+                Ok(workspace) => workspace,
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            };
+            if workspace.recovery.is_some() {
+                return Action::Reply(rpc::error(
+                    &request.id,
+                    "RECOVERY_REQUIRED",
+                    "workspace has an unfinished transaction; inspect it with fleet recover",
+                    true,
+                ));
+            }
+            let state = workspace.state_label;
+            (workspace.replica0(), state)
+        } else {
+            match workspace::preview_replica(workspace_id, root, replica_id) {
+                Ok(replica) => (replica, "READY"),
+                Err(error) => {
+                    if let Some(message) = error.strip_prefix("RECOVERY_REQUIRED ") {
+                        return Action::Reply(rpc::error_data(
+                            &request.id,
+                            "RECOVERY_REQUIRED",
+                            message,
+                            true,
+                            json!({"replicaId": replica_id}),
+                        ));
+                    }
+                    return Action::Reply(error_response(&request.id, &error));
+                }
+            }
         };
-        if workspace.recovery.is_some() {
-            return Action::Reply(rpc::error(
-                &request.id,
-                "RECOVERY_REQUIRED",
-                "workspace has an unfinished transaction; inspect it with fleet recover",
-                true,
-            ));
-        }
-        let state = workspace.state_label;
         let txn_id = format!("txn-{}", identity_fragment());
         let record = TxnRecord {
             txn_id: txn_id.clone(),
-            workspace: workspace.id.clone(),
-            base_generation: workspace.generation,
+            workspace: workspace_id.to_string(),
+            base_generation: replica.generation,
             phase: "entries".into(),
             policy,
             lease_id: String::new(),
             claim_id: String::new(),
-            replica_id: 0,
+            replica_id: replica.id,
             source_manifest: None,
             entries: Vec::new(),
             seen: std::collections::HashSet::new(),
@@ -1127,19 +1172,20 @@ impl Session {
                 .map(|value| value.as_millis() as u64)
                 .unwrap_or(0),
         };
-        let generation = workspace.generation;
-        let workspace_root = workspace.root.to_string_lossy().to_string();
-        let manifest_digest = workspace.manifest.digest.clone();
+        let generation = replica.generation;
+        let replica_root = replica.root.to_string_lossy().to_string();
+        let manifest_digest = replica.manifest.digest.clone();
         self.previews
-            .insert(txn_id.clone(), PreviewTxn { record, workspace });
+            .insert(txn_id.clone(), PreviewTxn { record, replica });
         Action::Reply(rpc::response(
             &request.id,
             json!({
                 "txnId": txn_id,
                 "generation": generation,
                 "state": state,
-                "root": workspace_root,
+                "root": replica_root,
                 "manifestDigest": manifest_digest,
+                "replicaId": replica_id,
             }),
         ))
     }
@@ -1162,8 +1208,7 @@ impl Session {
         let Some(preview) = self.previews.get_mut(txn_id) else {
             return Action::Reply(rpc::error(&request.id, "OPERATION_UNKNOWN", txn_id, false));
         };
-        let replica = preview.workspace.replica0();
-        match sync::add_entries(&mut preview.record, entries, &replica) {
+        match sync::add_entries(&mut preview.record, entries, &preview.replica) {
             Ok(()) => Action::Reply(rpc::response(&request.id, json!({"accepted": true}))),
             Err(error) => Action::Reply(error_response(&request.id, &error)),
         }
@@ -1176,8 +1221,7 @@ impl Session {
         let Some(preview) = self.previews.get_mut(txn_id) else {
             return Action::Reply(rpc::error(&request.id, "OPERATION_UNKNOWN", txn_id, false));
         };
-        let replica = preview.workspace.replica0();
-        match sync::compute(&mut preview.record, &replica) {
+        match sync::compute(&mut preview.record, &preview.replica) {
             Ok(result) => Action::Reply(rpc::response(
                 &request.id,
                 json!({
@@ -2579,6 +2623,7 @@ fn error_response(id: &Value, message: &str) -> String {
         "REPLICA_UNKNOWN",
         "MANIFEST_MISMATCH",
         "STORE_CORRUPT",
+        "WORKSPACE_MANAGED",
     ];
     if known.contains(&candidate) {
         rpc::error(
@@ -2680,6 +2725,8 @@ mod tests {
     use super::*;
     use crate::model::sha256_hex;
     use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     fn reply(session: &mut Session, text: &str) -> Value {
         match session.handle(text) {
@@ -2756,7 +2803,13 @@ mod tests {
         reply(session, &value.to_string())
     }
 
-    fn pool_workspace(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn pool_workspace(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        workspace::TestStateRootGuard,
+    ) {
         let base = std::env::temp_dir().join(format!(
             "fleet-agent-pool-session-{}-{}",
             name,
@@ -2767,8 +2820,8 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&state).unwrap();
-        std::env::set_var("FLEET_AGENT_STATE_DIR", &state);
-        (root, state)
+        let guard = workspace::set_test_state_root(state.clone());
+        (root, state, guard)
     }
 
     fn commit_file(
@@ -2834,7 +2887,7 @@ mod tests {
 
     #[test]
     fn replica_pool_wire_modes_and_legacy_lease() {
-        let (root, _state) = pool_workspace("wire");
+        let (root, _state, _env) = pool_workspace("wire");
         let mut session = Session::new().unwrap();
         init(&mut session);
         let opened = call(
@@ -3074,9 +3127,302 @@ mod tests {
         assert_eq!(gc["result"]["skipped"], false, "{gc}");
     }
 
+    fn sorted_names(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn preview_can_target_a_derived_replica() {
+        let (root, state_root, _env) = pool_workspace("preview-a-replica");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"preview-replica","root":root.to_string_lossy(),"adopt":true}}),
+        );
+
+        let lease = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.lease","params":{
+                "workspaceId":"preview-replica","operationId":"seed","ttlMs":60000}}),
+        );
+        let lease_id = lease["result"]["leaseId"].as_str().unwrap().to_string();
+        let (_, c0_digest) = commit_file(
+            &mut session,
+            "preview-replica",
+            &lease_id,
+            0,
+            "a.txt",
+            b"c0 payload",
+        );
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"lr","method":"workspace.release","params":{
+                "leaseId":lease_id}}),
+        );
+
+        // Hold c0 so the second claim creates a derived replica, then commit a different
+        // manifest there.
+        let c0 = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c0","method":"replica.claim","params":{
+                "workspaceId":"preview-replica","operationId":"c0","prefer":0}}),
+        );
+        let c0_claim = c0["result"]["claimId"].as_str().unwrap().to_string();
+        let c1 = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{
+                "workspaceId":"preview-replica","operationId":"c1"}}),
+        );
+        assert_eq!(c1["result"]["replicaId"], 1, "{c1}");
+        let c1_claim = c1["result"]["claimId"].as_str().unwrap().to_string();
+        let c1_root = c1["result"]["root"].as_str().unwrap().to_string();
+        let (c1_generation, c1_digest) = commit_file(
+            &mut session,
+            "preview-replica",
+            &c1_claim,
+            0,
+            "b.txt",
+            b"c1 payload",
+        );
+        assert_ne!(c0_digest, c1_digest);
+
+        // A held sync on the derived replica does not block previewing its last committed
+        // manifest.
+        let held_txn = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"hb","method":"sync.begin","params":{
+                "workspaceId":"preview-replica","claimId":c1_claim,
+                "baseGeneration":c1_generation,"policy":{}}}),
+        );
+        let held_txn_id = held_txn["result"]["txnId"].as_str().unwrap().to_string();
+        let held_preview = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"hp","method":"sync.previewBegin","params":{
+                "workspaceId":"preview-replica","root":root.to_string_lossy(),
+                "replicaId":1,"policy":{}}}),
+        );
+        assert_eq!(held_preview["result"]["manifestDigest"], c1_digest);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"hpe","method":"sync.previewEnd","params":{
+                "txnId":held_preview["result"]["txnId"]}}),
+        );
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ha","method":"sync.abort","params":{
+                "txnId":held_txn_id,"claimId":c1_claim}}),
+        );
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c1r","method":"replica.release","params":{
+                "claimId":c1_claim}}),
+        );
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c0r","method":"replica.release","params":{
+                "claimId":c0_claim}}),
+        );
+
+        let replica_state = state_root
+            .join("preview-replica")
+            .join("replicas")
+            .join("1");
+        let state_before = sorted_names(&replica_state);
+        let root_before = sorted_names(Path::new(&c1_root));
+
+        let preview = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pv","method":"sync.previewBegin","params":{
+                "workspaceId":"preview-replica","root":root.to_string_lossy(),
+                "replicaId":1,"policy":{}}}),
+        );
+        assert_eq!(preview["result"]["replicaId"], 1, "{preview}");
+        assert_eq!(preview["result"]["generation"], 1, "{preview}");
+        assert_eq!(preview["result"]["state"], "READY");
+        assert_eq!(preview["result"]["manifestDigest"], c1_digest);
+        assert_eq!(preview["result"]["root"], c1_root);
+        let txn = preview["result"]["txnId"].as_str().unwrap().to_string();
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"sync.previewEntries","params":{
+                "txnId":txn,"entries":[]}}),
+        );
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pp","method":"sync.previewPlan","params":{
+                "txnId":txn}}),
+        );
+        assert_eq!(plan["result"]["changes"], 1, "{plan}");
+        let page = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pg","method":"sync.previewPage","params":{
+                "txnId":txn,"kind":"changes","offset":0,"limit":100}}),
+        );
+        assert_eq!(page["result"]["items"][0]["path"], "b.txt", "{page}");
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pend","method":"sync.previewEnd","params":{
+                "txnId":txn}}),
+        );
+
+        assert_eq!(sorted_names(&replica_state), state_before);
+        assert_eq!(sorted_names(Path::new(&c1_root)), root_before);
+
+        let unknown = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p99","method":"sync.previewBegin","params":{
+                "workspaceId":"preview-replica","root":root.to_string_lossy(),
+                "replicaId":99,"policy":{}}}),
+        );
+        assert_eq!(unknown["error"]["code"], "REPLICA_UNKNOWN", "{unknown}");
+        assert!(!state_root
+            .join("preview-replica")
+            .join("replicas")
+            .join("99")
+            .exists());
+    }
+
+    #[test]
+    fn unmanaged_scratch_open_and_exec_without_claim() {
+        let (base_root, state_root, _env) = pool_workspace("unmanaged-scratch");
+        let base = base_root.parent().unwrap().to_path_buf();
+        let scratch = base.join("scratch");
+        let scratch_state = state_root.join("scratch");
+        assert!(!scratch.exists());
+        assert!(!scratch_state.exists());
+
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"scratch","root":scratch.to_string_lossy(),"unmanaged":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        assert_eq!(opened["result"]["state"], "UNMANAGED");
+        assert_eq!(opened["result"]["absent"], false);
+        assert_eq!(opened["result"]["generation"], 0);
+        assert_eq!(
+            opened["result"]["manifestDigest"],
+            crate::model::Manifest::empty().digest
+        );
+        assert_eq!(opened["result"]["recovery"], false);
+        assert!(scratch.exists());
+        assert_eq!(
+            fs::metadata(&scratch).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(
+            !scratch_state.exists(),
+            "unmanaged open must not create state"
+        );
+
+        // transfer.put works without managed state.
+        let content = b"scratch payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"tp","method":"transfer.put","params":{
+                "workspaceId":"scratch","path":"input.txt","size":content.len(),
+                "digest":digest,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+        let mut frame_bytes = Vec::new();
+        frame_bytes.extend_from_slice(&stream.to_be_bytes());
+        frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+        frame_bytes.extend_from_slice(content);
+        assert!(session.handle_data(&frame_bytes).is_none());
+        let end = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"te","method":"stream.end","params":{
+                "streamId":stream}}),
+        );
+        assert!(end.get("result").is_some(), "{end}");
+        assert_eq!(fs::read(scratch.join("input.txt")).unwrap(), content);
+
+        // A managed open of the same root still reports it as unmanaged.
+        let managed_error = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"mo","method":"workspace.open","params":{
+                "workspaceId":"scratch-managed","root":scratch.to_string_lossy()}}),
+        );
+        assert_eq!(
+            managed_error["error"]["code"], "WORKSPACE_UNMANAGED",
+            "{managed_error}"
+        );
+
+        // exec.start without a claim runs in the unmanaged scratch root.
+        let exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":"scratch","argv":["sh","-c","cat input.txt"]}}),
+        );
+        assert!(exec.get("result").is_some(), "{exec}");
+        let stdout = exec["result"]["stdoutStream"].as_u64().unwrap() as u32;
+        let stderr = exec["result"]["stderrStream"].as_u64().unwrap() as u32;
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"sc","method":"stream.credit","params":{
+                "streamId":stdout,"bytes":1048576}}),
+        );
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ec","method":"stream.credit","params":{
+                "streamId":stderr,"bytes":1048576}}),
+        );
+        let mut output = Vec::new();
+        for _ in 0..200 {
+            session.pump(&mut output).unwrap();
+            if session.out_streams.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let streams = read_data_frames(&output);
+        assert_eq!(
+            streams.get(&stdout).map(|value| value.as_slice()),
+            Some(&b"scratch payload"[..])
+        );
+
+        // A managed workspace still refuses exec without a claim.
+        let managed_root = base.join("managed");
+        let managed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"workspace.open","params":{
+                "workspaceId":"managed","root":managed_root.to_string_lossy()}}),
+        );
+        assert!(managed.get("result").is_some(), "{managed}");
+        let managed_exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"mx","method":"exec.start","params":{
+                "workspaceId":"managed","argv":["true"]}}),
+        );
+        assert_eq!(
+            managed_exec["error"]["code"], "LEASE_UNKNOWN",
+            "{managed_exec}"
+        );
+        let managed_unmanaged = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"mu","method":"workspace.open","params":{
+                "workspaceId":"managed","root":managed_root.to_string_lossy(),
+                "unmanaged":true}}),
+        );
+        assert_eq!(
+            managed_unmanaged["error"]["code"], "WORKSPACE_MANAGED",
+            "{managed_unmanaged}"
+        );
+    }
+
     #[test]
     fn replica_pool_exhaustion_has_structured_holders() {
-        let (root, _state) = pool_workspace("exhausted");
+        let (root, _state, _env) = pool_workspace("exhausted");
         let mut session = Session::new().unwrap();
         init(&mut session);
         call(

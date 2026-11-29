@@ -601,7 +601,40 @@ pub fn assert_replica_root_available(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only per-thread state root. The test harness may reuse a worker thread for several
+/// tests, so the guard restores the previous value on drop instead of leaking it.
+#[cfg(test)]
+pub struct TestStateRootGuard {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl Drop for TestStateRootGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        TEST_STATE_ROOT.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+#[cfg(test)]
+pub fn set_test_state_root(path: PathBuf) -> TestStateRootGuard {
+    let previous = TEST_STATE_ROOT.with(|cell| cell.replace(Some(path)));
+    TestStateRootGuard { previous }
+}
+
 pub fn state_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = TEST_STATE_ROOT.with(|cell| cell.borrow().clone()) {
+        return root;
+    }
     if let Some(value) = std::env::var_os("FLEET_AGENT_STATE_DIR") {
         return PathBuf::from(value);
     }
@@ -812,7 +845,7 @@ pub fn open_workspace(
 
     if exists && !adopt {
         return Err(format!(
-            "{} exists and is not managed; pass adopt=true to take it over",
+            "WORKSPACE_UNMANAGED {} exists and is not managed; pass adopt=true to take it over",
             root.display()
         ));
     }
@@ -920,6 +953,71 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
         recovery,
         state_label,
     })
+}
+
+/// Register an existing or absent root as an unmanaged scratch workspace. No state directory,
+/// `state.json`, manifest or journal is created; the root itself is created private if absent.
+pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
+    validate_workspace_id(id)?;
+    let _lock = registry_lock()?;
+    let root = resolve_root(root_input)?;
+    assert_root_unowned(id, &root)?;
+    let state = state_root().join(id);
+    if state.join("state.json").exists() {
+        return Err(format!(
+            "WORKSPACE_MANAGED workspace {id} is already managed; refusing to make it unmanaged"
+        ));
+    }
+    match fs::symlink_metadata(&root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(format!(
+                "WORKSPACE_ROOT_CONFLICT root {} exists and is not a directory",
+                root.display()
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&root).map_err(io_message)?;
+            set_mode(&root, 0o700)?;
+        }
+        Err(error) => return Err(io_message(error)),
+    }
+    Ok(Workspace {
+        id: id.to_string(),
+        root,
+        state,
+        generation: 0,
+        manifest: Manifest::empty(),
+        recovery: None,
+        state_label: "UNMANAGED",
+    })
+}
+
+/// Load a derived replica for a read-only preview. Never creates a root, state directory,
+/// manifest or journal. A stale journal is RECOVERY; a held journal is a live sync and does not
+/// block reading the last committed manifest.
+pub fn preview_replica(id: &str, root_input: &str, replica_id: u64) -> Result<Replica, String> {
+    if replica_id == 0 {
+        return Err("INVALID_REQUEST preview_replica requires a derived replica id".into());
+    }
+    validate_workspace_id(id)?;
+    let _lock = registry_lock()?;
+    let root = resolve_root(root_input)?;
+    assert_root_unowned(id, &root)?;
+    let state = state_root().join(id);
+    let state_dir = replica_state(&state, replica_id);
+    if !state_dir.exists() {
+        return Err(format!(
+            "REPLICA_UNKNOWN replica {replica_id} does not exist for workspace {id}"
+        ));
+    }
+    let replica = Replica::load(id, replica_id, replica_root(&root, replica_id), state_dir)?;
+    if recovery_for(&replica.state, &replica.claim_lock()) {
+        return Err(format!(
+            "RECOVERY_REQUIRED replica {replica_id} has a stale journal; run fleet recover"
+        ));
+    }
+    Ok(replica)
 }
 
 /// Take an exclusive claim lock. `flock` is released by the kernel when the process dies.

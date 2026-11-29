@@ -80,6 +80,8 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Begin modes: noop, known, entries | SYNC-19 | `agent/src/session.rs` test |
 | Drift detection and repair, stat cache | SYNC-20, SYNC-21 | `agent/src/pool.rs`, `agent/src/stat.rs` tests |
 | Monotonic apply mtimes | SYNC-22 | `agent/src/pool.rs` test |
+| Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
+| Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
 | Old controller against the replica-pool agent | compatibility gate | `test/v1/*.test.js` with `FLEET_AGENT_BIN` |
@@ -88,7 +90,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 
 | IDs | Why not yet |
 |---|---|
-| WS-02, WS-06 | Need an adopt-refusal test and a permission test |
+| WS-06 | Need a permission test |
 | SYNC-09 | Two controllers mutating one replica (claim contention covers the selection side) |
 | EXEC-05, EXEC-08 | Environment isolation test, crash-unknown |
 | ART-03, CTL-01, CTL-03 | Artifact refusals, digest parity fixture, SSH argv unit test |

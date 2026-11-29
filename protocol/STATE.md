@@ -22,7 +22,9 @@ owner overwrites or removes them.
 ## Workspace
 
 ```
-UNMANAGED ──open──▶ READY
+ABSENT ──open unmanaged──▶ UNMANAGED (root only; no state, journal or manifest)
+UNMANAGED ──open/adopt──▶ READY
+UNMANAGED ──open unmanaged──▶ UNMANAGED
 ABSENT ──preview──▶ ABSENT (no state, no journal)
 ```
 
@@ -31,6 +33,28 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - A workspace has no generation of its own. `workspace.open`, `workspace.status` and
   `workspace.probe` report replica 0 for compatibility; each replica carries its own generation and
   manifest.
+- `workspace.open {unmanaged:true}` creates the root `0700` if absent but no state directory,
+  `state.json`, manifest or journal. It returns `UNMANAGED`. If `state.json` exists it is
+  `WORKSPACE_MANAGED`. Managed open of the same root is `WORKSPACE_UNMANAGED` unless adopted.
+- Scratch (`UNMANAGED`) has no claim: `transfer.put` and `exec.start` without a claim work against
+  it. `replica.claim`, `store.*` and sync refuse it.
+
+## Preview
+
+`sync.previewBegin` reads one replica's committed snapshot and writes nothing:
+
+```
+previewBegin(replicaId=0) ──▶ c0 manifest (ABSENT/READY), stale journal => RECOVERY_REQUIRED
+previewBegin(replicaId=k) ──▶ ck committed manifest (empty if never committed)
+                                  missing replica => REPLICA_UNKNOWN
+                                  stale journal  => RECOVERY_REQUIRED
+                                  held journal   => last committed manifest
+```
+
+- `sync.previewEntries`, `sync.previewPlan` and `sync.previewPage` compute against the selected
+  replica. `previewEnd` discards the in-memory transaction.
+- A held sync does not block the last committed manifest; a free journal is stale.
+- No root, state directory, journal, manifest or generation is created by a preview.
 
 ## Replica
 

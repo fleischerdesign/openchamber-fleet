@@ -119,6 +119,14 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `sync.begin`) verifies so a sync that follows does not pay twice.
 - The agent never copies controller mtimes. File replacements move mtime forward per replica, even
   if the system clock steps backwards, so make-style freshness is not invalidated.
+- A read-only preview targets an explicit replica. Replica 0 keeps the existing preview behavior;
+  `replicaId >= 1` requires an existing derived replica and reads its committed manifest. A stale
+  journal is `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest. A preview
+  never creates a root, state directory, journal or manifest.
+- Scratch is registered with `workspace.open {unmanaged:true}`: the root exists (created private if
+  absent) but there is no state directory, manifest or journal. It is `UNMANAGED`, runs
+  `transfer.put` and a claim-less `exec.start`, and refuses `replica.claim`, `store.*` and sync.
+  `unmanaged` never strips an existing managed workspace (`WORKSPACE_MANAGED`).
 
 ### Protocol (additive, minor 1.2, capability `workspace.replicas@1`)
 
@@ -127,12 +135,16 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
 - `sync.begin` returns `noop` / `known` / `entries`; `claimId` aliases `leaseId` on all transaction
   operations and `exec.start`.
 - `exec.start` and no-op sync verify; legacy lease keeps the old behavior.
-- `artifact.open` and `transfer.get` accept optional `replicaId`.
+- `artifact.open`, `transfer.get` and `sync.previewBegin` accept optional `replicaId`; preview
+  results carry the selected `replicaId` additively.
+- `workspace.open {unmanaged:true}` registers a scratch root with no managed state; managed open of
+  it still reports `WORKSPACE_UNMANAGED`, and unmanaged open of a managed workspace reports
+  `WORKSPACE_MANAGED`.
 - `workspace.lease` is a claim of replica 0 on `lease.lock`, returning `leaseId` and `claimId` with
   the same value; `workspace.release` and `workspace.sync` keep working.
-- New codes `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`, `MANIFEST_MISMATCH`, `STORE_CORRUPT`; errors
-  may carry structured `data` (holders, replicaId, expected/actual). Old clients ignore extra
-  fields.
+- New codes `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`, `MANIFEST_MISMATCH`, `STORE_CORRUPT`,
+  `WORKSPACE_MANAGED`; errors may carry structured `data` (holders, replicaId, expected/actual).
+  Old clients ignore extra fields.
 
 ## Lock graph
 
@@ -198,7 +210,8 @@ is a hard acceptance gate.
 - Rust: claim contention and affinity, exhaustion holders, stale c0 skipped for derived replicas,
   explicit `prefer:0`/`maxReplicas:1` recovery, legacy lease recovery, stale derived heal, eviction,
   legacy lease mapping, read-only list, liveness labels, noop/known/entries, store
-  publish/load/corrupt fallback, GC references and lock skipping, backfill, drift repair, stat cache.
+  publish/load/corrupt fallback, GC references and lock skipping, backfill, drift repair, stat cache,
+  replica-targeted read-only preview, and unmanaged scratch registration/exec without a claim.
 - Controller compatibility: the unchanged `node --test` suite against the new binary, including
   two-controller lease contention, crash/recovery, concurrent root reservation and the full sync and
   exec round trips.

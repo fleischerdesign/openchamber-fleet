@@ -19,7 +19,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | ID | Statement | Test |
 |---|---|---|
 | WS-01 | The root guard refuses `/`, system directories, the home and short paths | `workspace::resolve_root` (unit) |
-| WS-02 | An existing unmanaged root is refused without `adopt` | planned |
+| WS-02 | An existing unmanaged root is refused with `WORKSPACE_UNMANAGED` without `adopt` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
 | WS-03 | A second lease/claim is `WORKSPACE_BUSY` or selects another replica; the kernel releases a dead claim | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
 | WS-04 | Generation mismatch is refused at `begin` and `exec.start` | `sync::tests::generation_mismatch_is_refused` |
 | WS-05 | A journal with a free claim is STALE/RECOVERY; a held journal is SYNCING and does not block derived replicas | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
@@ -154,6 +154,8 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SYNC-21 | The stat cache records no directory mtimes and is strict about ctime/ino/size | `stat::tests::capture_and_verify_detects_changes` |
 | WS-14 | A journal with a held claim is SYNCING; the same journal with a free claim is STALE/RECOVERY | `pool::tests::list_is_read_only_and_reports_syncing_stale`, `test/v1/failure.test.js` |
 | SYNC-22 | Apply never copies controller mtimes and a repaired file's mtime stays above the previous watermark | `pool::tests::repair_keeps_mtime_monotonic` |
+| SYNC-23 | `sync.previewBegin.replicaId` previews the selected replica's committed manifest; missing derived replica is `REPLICA_UNKNOWN`; preview writes nothing | `session::tests::preview_can_target_a_derived_replica` |
+| WS-15 | `workspace.open {unmanaged:true}` creates only a private root with no state/manifest/journal; transfer and claim-less exec work there; managed open is `WORKSPACE_UNMANAGED`; unmanaged open of a managed workspace is `WORKSPACE_MANAGED` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
 | EXEC-10 | `exec.start` under a claim checks the manifest and verifies the replica; legacy lease keeps old behavior | `session::tests::replica_pool_wire_modes_and_legacy_lease` |
 | XFR-08 | `artifact.open`/`transfer.get` resolve an optional `replicaId`; an unknown id is `REPLICA_UNKNOWN` | `session::tests::replica_pool_wire_modes_and_legacy_lease` (artifact), shared root resolver for transfer |
 

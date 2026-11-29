@@ -139,7 +139,7 @@ Rules:
 
 ### 6.1 Registration
 
-`workspace.open {workspaceId, root, adopt?, readOnly?, expectedRoot?, expectedManifestDigest?, expectedState?}`
+`workspace.open {workspaceId, root, adopt?, readOnly?, unmanaged?, expectedRoot?, expectedManifestDigest?, expectedState?}`
 
 - `workspaceId` matches `^[a-z0-9][a-z0-9._-]*$`.
 - `root` MUST pass the root guard: not `/`, not a system directory, not the user's home, at least
@@ -149,8 +149,17 @@ Rules:
   and job records. Derived replica state is below `<stateRoot>/<workspaceId>/replicas/<id>/`. The
   state directory MUST be `0700`.
 - `workspace.open` on an unknown root creates it `0700`. On a root that exists but is not managed,
-  it refuses unless `adopt: true` is passed. `readOnly: true` loads a snapshot and never creates a
-  root, state directory or manifest; an absent workspace is returned with generation 0.
+  it refuses with `WORKSPACE_UNMANAGED` unless `adopt: true` is passed. `readOnly: true` loads a
+  snapshot and never creates a root, state directory or manifest; an absent workspace is returned
+  with generation 0.
+- `unmanaged: true` registers a scratch root: it validates the id and root guard, creates the root
+  `0700` if absent, and creates **no** state directory, `state.json`, manifest or journal. The
+  result is the normal open shape with `generation:0`, the empty manifest digest, `recovery:false`,
+  `absent:false` and `state:"UNMANAGED"`. If `state.json` already exists it returns
+  `WORKSPACE_MANAGED`; it never strips management. `unmanaged` and `readOnly` are mutually
+  exclusive. Managed open of such a root still reports `WORKSPACE_UNMANAGED` unless adopted.
+  `transfer.put` and a claim-less `exec.start` work against it; `replica.claim`, `store.*` and
+  `sync.*` refuse it as unmanaged.
 - A process-wide registry lock serializes root reservation and state creation. One real root MUST
   NOT be bound to two workspace ids or overlap a nested root; a conflict is
   `WORKSPACE_ROOT_CONFLICT`. Corrupt existing state files fail the reservation instead of being
@@ -370,14 +379,21 @@ running job; transactions on other replicas proceed in parallel.
 
 #### Read-only preview
 
-`sync.previewBegin {workspaceId, root, policy}` → `{txnId, generation, state, root, manifestDigest}`
-loads the current
-manifest without opening or creating the workspace. `sync.previewEntries` and `sync.previewPlan`
-mirror the transaction steps but keep the result in memory. `sync.previewEnd` discards it. No
-journal, blob, root or generation is written. A preview works for an absent replica; an unmanaged
-root and a stale replica-0 journal (free claim) are refused, while a live (held) sync on replica 0
-does not block it. The controller uses this for `mode=plan` and for checking a plan approval before
-provisioning.
+`sync.previewBegin {workspaceId, root, replicaId?, policy}` →
+`{txnId, generation, state, root, manifestDigest, replicaId}` loads the selected replica's current
+manifest without opening or creating it. `replicaId` defaults to 0. `sync.previewEntries`,
+`sync.previewPlan` and `sync.previewPage` all compute against that replica. `sync.previewEnd`
+discards the preview. No journal, blob, root, state directory or generation is written.
+
+- Replica 0 keeps the existing preview behavior, including an absent root and refusal of an
+  unmanaged root or a stale replica-0 journal (free claim). A held sync on replica 0 does not block
+  reading the last committed manifest.
+- For `replicaId >= 1`, the derived replica must exist, else `REPLICA_UNKNOWN`. Its committed
+  `state.json`/`manifest.json` are loaded read-only; a replica that exists but has never committed
+  previews as generation 0 with the empty manifest. A stale journal (free claim) is
+  `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest.
+- Preview targets are explicit: the controller previews the affinity replica it intends to claim.
+  The result is advisory and never reserves the replica.
 
 ### 7.5 Filesystem hazards
 
@@ -475,7 +491,8 @@ cwd?, env?, timeoutMs?, output?}`
 - The legacy `leaseId` path keeps the previous behavior: it is a claim of replica 0, checks the
   journal and `expectedGeneration`, and does not add a manifest precondition.
 - An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
-  claim. This is the only exception; a managed workspace always requires one.
+  claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
+  manifest. This is the only exception; a managed workspace always requires one.
 - One claim cannot run two jobs concurrently (`WORKSPACE_BUSY`); another replica runs in parallel.
 - `env` replaces the base environment except `HOME`, `PATH`, `LANG=C.UTF-8`, `TZ=UTC`. `PATH` is the
   agent process PATH (node-local); declared entries may override any of them.
@@ -523,6 +540,7 @@ Every error response uses a stable code, a human message and optional details:
 
 Codes: `INVALID_FRAME`, `INVALID_REQUEST`, `NOT_INITIALIZED`, `UNSUPPORTED_PROTOCOL`,
 `UNSUPPORTED_CAPABILITY`, `WORKSPACE_UNKNOWN`, `WORKSPACE_BUSY`, `WORKSPACE_UNMANAGED`,
+`WORKSPACE_MANAGED`,
 `WORKSPACE_ROOT_CONFLICT`, `RECOVERY_REQUIRED`, `GENERATION_MISMATCH`, `LEASE_UNKNOWN`,
 `LEASE_MISMATCH`, `LEASE_EXPIRED`, `PATH_UNSAFE`, `UNSUPPORTED_METADATA`, `PLAN_MISMATCH`,
 `BLOB_MISSING`, `BLOB_CORRUPT`, `DISK_FULL`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`,
