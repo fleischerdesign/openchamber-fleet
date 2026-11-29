@@ -507,7 +507,7 @@ export async function syncWorkspace(client, matcher, options) {
  * Materialize a claim's desired manifest from the agent's store without a source tree.
  * This is the same plan/commit engine used by sync, not a second apply path.
  */
-export async function ensureReplica(client, claim, desiredManifestDigest) {
+export async function ensureReplica(client, claim, desiredManifestDigest, policy = { excludes: [], preserve: [], deleteManaged: true }) {
     if (claim.legacy) {
         throw new AgentError('INVALID_REQUEST', 'ensureReplica requires a replica-pool claim');
     }
@@ -517,6 +517,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest) {
             claimId: claim.id,
             baseGeneration: claim.generation,
             desiredManifestDigest,
+            policy,
         }));
         const mode = begin.mode ?? 'entries';
         if (mode === 'noop') {
@@ -662,6 +663,9 @@ export async function startExecCommand(client, options) {
                     ...(options.expectedManifestDigest === undefined ? {} : { desiredManifestDigest: options.expectedManifestDigest }),
                     ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
                     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+                    // Without a prepared manifest a new derived replica would be an empty tree, never the
+                    // caller's workspace. Only a prepared expected manifest may create one.
+                    createDerived: options.createDerived ?? options.expectedManifestDigest !== undefined,
                     operationId: operationId(),
                     signal: options.signal,
                 });
@@ -674,7 +678,7 @@ export async function startExecCommand(client, options) {
             && !activeClaim.synced
             && options.expectedManifestDigest !== undefined
             && options.expectedManifestDigest !== activeClaim.manifestDigest) {
-            await ensureReplica(client, activeClaim, options.expectedManifestDigest);
+            await ensureReplica(client, activeClaim, options.expectedManifestDigest, options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true });
         }
         if (options.assertOwnership !== undefined && !options.assertOwnership()) {
             throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
@@ -782,6 +786,10 @@ export async function startExecCommand(client, options) {
                     startedAt: record.startedAt,
                     endedAt: record.endedAt,
                     ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),
+                    ...(activeClaim === undefined ? {} : { generation: activeClaim.generation }),
+                    ...(activeClaim === undefined || activeClaim.manifestDigest === ''
+                        ? {}
+                        : { manifestDigest: activeClaim.manifestDigest }),
                 };
             }
             catch (error) {
@@ -971,6 +979,47 @@ export async function uploadFile(client, options) {
         fs.closeSync(fd);
     }
 }
+/**
+ * Resolve which replica a read addresses. An explicit id wins. Without one, a pool agent reads
+ * only when exactly one replica exists; more than one is `REPLICA_REQUIRED` with the list. An old
+ * agent has only replica 0.
+ */
+export async function resolveReadReplica(client, workspaceId, root, replicaId, signal) {
+    if (replicaId !== undefined && (!Number.isInteger(replicaId) || replicaId < 0)) {
+        throw new AgentError('INVALID_REQUEST', `replicaId must be a non-negative integer, got ${String(replicaId)}`);
+    }
+    if (!supportsReplicaPool(client)) {
+        if (replicaId !== undefined && replicaId !== 0) {
+            throw new AgentError('REPLICA_UNKNOWN', `this agent has only replica 0, not replica ${replicaId}`);
+        }
+        return 0;
+    }
+    // An explicit id still needs the workspace registered on this connection; open read-only is
+    // non-provisioning and does not gate on replica 0 being READY.
+    const probe = await probeWorkspace(client, workspaceId, root, signal);
+    if (probe.state === 'ABSENT' || probe.state === 'UNMANAGED') {
+        throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
+            state: probe.state,
+        });
+    }
+    await openWorkspaceReadOnly(client, workspaceId, root, signal);
+    if (replicaId !== undefined)
+        return replicaId;
+    const pool = await poolStatus(client, workspaceId, root, signal);
+    if (pool === null)
+        return 0;
+    if (pool.replicas.length === 1)
+        return pool.replicas[0].replicaId;
+    const summaries = pool.replicas.map((replica) => ({
+        replicaId: replica.replicaId,
+        state: replica.state,
+        lastUsedAt: replica.lastUsedAt,
+        manifestDigest: replica.manifestDigest,
+    }));
+    throw new AgentError('REPLICA_REQUIRED', `workspace ${workspaceId} has ${pool.replicas.length} replicas; pass a replica id (${summaries
+        .map((replica) => replica.replicaId)
+        .join(', ')})`, false, { replicas: summaries });
+}
 export async function downloadFile(client, options) {
     throwIfAborted(options.signal);
     requireCapability(client, 'transfer');
@@ -993,11 +1042,22 @@ export async function downloadFile(client, options) {
         throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
     }
     const unmanaged = options.unmanaged === true && supportsReplicaPool(client);
-    const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
-    if (!unmanaged && probe.state !== 'READY') {
-        throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
-            state: probe.state,
-        });
+    let replicaId;
+    if (unmanaged) {
+        // Scratch has no managed replica and no readiness gate.
+    }
+    else if (supportsReplicaPool(client)) {
+        // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
+        replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
+    }
+    else {
+        const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
+        if (probe.state !== 'READY') {
+            throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
+                state: probe.state,
+            });
+        }
+        replicaId = 0;
     }
     if (options.expectedParentDev !== undefined
         && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
@@ -1006,7 +1066,7 @@ export async function downloadFile(client, options) {
     if (unmanaged) {
         await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
     }
-    else {
+    else if (!supportsReplicaPool(client)) {
         await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
     }
     const parent = path.dirname(target);
@@ -1015,6 +1075,7 @@ export async function downloadFile(client, options) {
     const opened = (await client.request('transfer.get', {
         workspaceId: options.workspaceId,
         path: options.path,
+        ...(replicaId === undefined ? {} : { replicaId }),
     }));
     throwIfAborted(options.signal);
     await report(options.onProgress, { phase: 'downloading', bytes: 0, digest: opened.digest });
@@ -1062,7 +1123,7 @@ export async function downloadFile(client, options) {
             fs.unlinkSync(temporary);
         }
         await report(options.onProgress, { phase: 'done', bytes: size, digest });
-        return { bytes: size, digest, file: target };
+        return { bytes: size, digest, file: target, ...(replicaId === undefined ? {} : { replicaId }) };
     }
     finally {
         try {
@@ -1126,6 +1187,8 @@ export async function fetchArtifact(client, options) {
         dest: target,
         expectedTarget: target,
         overwrite: options.overwrite === true,
+        ...(options.replicaId === undefined ? {} : { replicaId: options.replicaId }),
+        ...(options.unmanaged === undefined ? {} : { unmanaged: options.unmanaged }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         ...(options.onProgress === undefined
             ? {}
@@ -1142,7 +1205,12 @@ export async function fetchArtifact(client, options) {
                 },
             }),
     });
-    return { file: result.file, bytes: result.bytes, digest: result.digest };
+    return {
+        file: result.file,
+        bytes: result.bytes,
+        digest: result.digest,
+        ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
+    };
 }
 export async function localDigest(file) {
     return sha256File(file);

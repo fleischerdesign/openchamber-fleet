@@ -1,8 +1,8 @@
 /** The plugin half of detached jobs: write requests, read records, notify, cancel. */
 import { JobStore } from '../jobs/store.js';
-import { readHealthySupervisor } from '../jobs/health.js';
+import { readHealthySupervisor, readLiveSupervisor } from '../jobs/health.js';
 import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
-import { DEFAULT_POLL_MS, RECONCILE_GRACE_MS, isTerminal, jobKey, newJobId, } from '../jobs/protocol.js';
+import { DEFAULT_POLL_MS, RECONCILE_GRACE_MS, SUPERVISOR_PROTOCOL, isTerminal, jobKey, newJobId, } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
 import { isStoredJob, markNotified, notificationID, notifyJob, storageKey } from './notify.js';
 function delay(ms) {
@@ -58,6 +58,11 @@ export class SupervisedJobRegistry {
     async start(input) {
         if (!input.sessionID)
             throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
+        const live = this.live();
+        if (live !== null && live.protocol !== SUPERVISOR_PROTOCOL) {
+            console.warn(`[openchamber-fleet] supervisor protocol ${live.protocol} is running; using the in-process job path`);
+            return null;
+        }
         if (!(await this.available(this.startupWait())))
             return null;
         const jobId = newJobId();
@@ -90,6 +95,7 @@ export class SupervisedJobRegistry {
             ...(input.preferReplica === undefined ? {} : { preferReplica: input.preferReplica }),
             ...(input.maxReplicas === undefined ? {} : { maxReplicas: input.maxReplicas }),
             ...(input.idleMs === undefined ? {} : { idleMs: input.idleMs }),
+            ...(input.syncPolicy === undefined ? {} : { syncPolicy: input.syncPolicy }),
             ...(input.pinId === undefined ? {} : { pinId: input.pinId }),
             ...(input.pinExpiresAt === undefined ? {} : { pinExpiresAt: input.pinExpiresAt }),
             agentPath: input.agentPath,
@@ -278,7 +284,10 @@ export class SupervisedJobRegistry {
             return;
         this.ticking = true;
         try {
-            const healthy = this.present();
+            const live = this.live();
+            const healthy = live !== null
+                && live.protocol === SUPERVISOR_PROTOCOL
+                && live.draining !== true;
             let jobs;
             try {
                 jobs = this.store.listJobs();
@@ -300,7 +309,7 @@ export class SupervisedJobRegistry {
                     catch (error) {
                         this.checkedSessions.add(record.sessionID);
                         if (isMissingSession(error)) {
-                            if (healthy) {
+                            if (live !== null) {
                                 try {
                                     this.store.writeCancel(record.jobId);
                                 }
@@ -352,7 +361,8 @@ export class SupervisedJobRegistry {
                     continue;
                 }
                 this.watching.add(record.jobId);
-                if (healthy) {
+                if (healthy || live !== null) {
+                    // A live foreign supervisor owns its jobs; never grace-interrupt them.
                     this.unhealthySince.delete(record.jobId);
                     continue;
                 }
@@ -436,10 +446,18 @@ export class SupervisedJobRegistry {
     }
     present() {
         try {
-            return readHealthySupervisor(this.store, this.now()) !== null;
+            return readLiveSupervisor(this.store, this.now()) !== null;
         }
         catch {
             return false;
+        }
+    }
+    live() {
+        try {
+            return readLiveSupervisor(this.store, this.now());
+        }
+        catch {
+            return null;
         }
     }
     /** A draining supervisor accepts no new jobs, even though it is alive. */
@@ -477,6 +495,9 @@ export class SupervisedJobRegistry {
             state: record.state,
             supervised: true,
             ...(record.remoteJobId === undefined ? {} : { remoteJobId: record.remoteJobId }),
+            ...(record.replicaId === undefined ? {} : { replicaId: record.replicaId }),
+            ...(record.generation === undefined ? {} : { generation: record.generation }),
+            ...(record.manifestDigest === undefined ? {} : { manifestDigest: record.manifestDigest }),
             exitCode: record.exitCode ?? null,
             signal: record.signal ?? null,
             notificationID: notificationID(key),

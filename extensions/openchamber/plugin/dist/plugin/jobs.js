@@ -91,6 +91,7 @@ export class FleetJobRegistry {
                 ...(input.preferReplica === undefined ? {} : { preferReplica: input.preferReplica }),
                 ...(input.maxReplicas === undefined ? {} : { maxReplicas: input.maxReplicas }),
                 ...(input.idleMs === undefined ? {} : { idleMs: input.idleMs }),
+                ...(input.syncPolicy === undefined ? {} : { syncPolicy: input.syncPolicy }),
                 ...(input.target === 'scratch' ? { unmanaged: true } : {}),
                 signal: startup.signal,
                 onProgress: input.onProgress,
@@ -241,6 +242,12 @@ export class FleetJobRegistry {
             return;
         active.finished = true;
         active.record.state = result.state;
+        if (result.replicaId !== undefined)
+            active.record.replicaId = result.replicaId;
+        if (result.generation !== undefined)
+            active.record.generation = result.generation;
+        if (result.manifestDigest !== undefined)
+            active.record.manifestDigest = result.manifestDigest;
         active.record.exitCode = result.exitCode;
         active.record.signal = result.signal;
         active.record.endedAt = result.endedAt ?? Date.now();

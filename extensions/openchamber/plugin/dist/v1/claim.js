@@ -8,9 +8,9 @@ export function supportsReplicaPool(client) {
     // controllers that inspect the requested capability list as well.
     return capabilities['workspace.replicas@1'] === 1 || capabilities['workspace.replicas'] === 1;
 }
-/** Stable affinity key for CLI and other non-plugin callers. */
+/** Stable affinity key for CLI and other non-plugin callers; operation ids distinguish runs. */
 export function processOwner(prefix = 'cli') {
-    return `${prefix}:${process.pid}@${os.hostname()}`;
+    return `${prefix}@${os.hostname()}`;
 }
 class Claim {
     client;
@@ -24,6 +24,7 @@ class Claim {
     legacy;
     synced = false;
     released = false;
+    releasing;
     constructor(client, value) {
         this.client = client;
         this.id = value.id;
@@ -43,20 +44,29 @@ class Claim {
     async release() {
         if (this.released)
             return;
-        this.released = true;
-        // The claim is released explicitly on a best-effort basis; connection close
-        // remains the authority if the agent has already gone away.
-        try {
-            if (this.legacy) {
-                await this.client.request('workspace.release', { leaseId: this.id });
+        if (this.releasing !== undefined)
+            return this.releasing;
+        this.releasing = (async () => {
+            try {
+                if (this.legacy) {
+                    await this.client.request('workspace.release', { leaseId: this.id });
+                }
+                else {
+                    await this.client.request('replica.release', { claimId: this.id });
+                }
+                this.released = true;
             }
-            else {
-                await this.client.request('replica.release', { claimId: this.id });
+            catch (error) {
+                // A failed release is not a released claim. Leave it to connection close and make the
+                // cause visible without masking the operation that was already in flight.
+                const reason = error instanceof Error ? error.message : String(error);
+                console.warn(`[openchamber-fleet] claim ${this.id} was not released: ${reason}`);
             }
-        }
-        catch {
-            // A release is idempotent and must never mask the operation's outcome.
-        }
+            finally {
+                this.releasing = undefined;
+            }
+        })();
+        return this.releasing;
     }
 }
 function throwIfAborted(signal) {
@@ -108,6 +118,7 @@ export async function acquireClaim(client, options) {
             ...(options.desiredManifestDigest === undefined ? {} : { desiredManifestDigest: options.desiredManifestDigest }),
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+            ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
         }));
         const claim = new Claim(client, {
             id: result.claimId,

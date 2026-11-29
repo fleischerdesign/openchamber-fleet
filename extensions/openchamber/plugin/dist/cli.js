@@ -447,6 +447,15 @@ function timeoutMsOf(flags) {
     const timeout = flags.get('timeout');
     return typeof timeout === 'string' ? Number(timeout) * 1000 : undefined;
 }
+function replicaIdOf(flags) {
+    const value = flags.get('replica');
+    if (value === undefined)
+        return undefined;
+    if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+        throw new FleetError('usage', '--replica needs a non-negative integer');
+    }
+    return Number(value);
+}
 async function cmdRun(parsed) {
     const planFlag = parsed.flags.get('plan');
     const applyFlag = parsed.flags.get('apply');
@@ -504,7 +513,7 @@ async function cmdRun(parsed) {
                 owner: processOwner(),
                 ...hostPolicy(host),
                 unmanaged: true,
-            }).then((exec) => ({ state: exec.state, sync: null, exec }))
+            }).then((exec) => ({ state: exec.state, sync: null, exec, replicaId: exec.replicaId }))
             : await runWorkspace(client, config, host, {
                 argv,
                 cwd: typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined,
@@ -521,6 +530,7 @@ async function cmdRun(parsed) {
                 state: result.state,
                 sync: result.sync,
                 jobId: result.exec?.jobId ?? null,
+                replicaId: result.replicaId ?? result.exec?.replicaId ?? null,
                 exitCode: result.exec?.exitCode ?? null,
                 signal: result.exec?.signal ?? null,
             }, null, 2)}\n`);
@@ -536,6 +546,8 @@ async function cmdRun(parsed) {
         else if (result.exec) {
             process.stdout.write(result.exec.stdout);
             process.stderr.write(result.exec.stderr);
+            if (result.replicaId !== undefined)
+                process.stderr.write(`replica ${result.replicaId}\n`);
         }
         if (result.state === 'sync-required') {
             process.exitCode = 6;
@@ -600,8 +612,17 @@ async function cmdExec(parsed) {
         });
         process.stdout.write(result.stdout);
         process.stderr.write(result.stderr);
+        if (result.replicaId !== undefined)
+            process.stderr.write(`replica ${result.replicaId}\n`);
         if (flagSet(parsed.flags, 'json')) {
-            process.stdout.write(JSON.stringify({ jobId: result.jobId, state: result.state, exitCode: result.exitCode }, null, 2) + '\n');
+            process.stdout.write(JSON.stringify({
+                jobId: result.jobId,
+                replicaId: result.replicaId ?? null,
+                generation: result.generation ?? null,
+                manifestDigest: result.manifestDigest ?? null,
+                state: result.state,
+                exitCode: result.exitCode,
+            }, null, 2) + '\n');
         }
         process.exitCode = result.exitCode ?? 1;
     }
@@ -618,6 +639,7 @@ async function cmdFetch(parsed) {
     const artifact = parsed.rest[0] ?? parsed.positional[0];
     if (!artifact)
         throw new FleetError('usage', 'fetch needs an artifact path');
+    const replicaId = replicaIdOf(parsed.flags);
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
         const result = await downloadFile(client, {
@@ -626,8 +648,10 @@ async function cmdFetch(parsed) {
             path: artifact,
             dest: path.join(dest, path.basename(artifact)),
             overwrite: flagSet(parsed.flags, 'overwrite'),
+            unmanaged: flagSet(parsed.flags, 'scratch'),
+            ...(replicaId === undefined ? {} : { replicaId }),
         });
-        process.stdout.write(`fetched ${result.file} (${result.bytes} bytes) ${result.digest}\n`);
+        process.stdout.write(`fetched ${result.file} (${result.bytes} bytes) ${result.digest}${result.replicaId === undefined ? '' : ` from replica ${result.replicaId}`}\n`);
     }
     finally {
         client.close();
@@ -669,6 +693,7 @@ async function cmdDownload(parsed) {
     if (!remote || typeof dest !== 'string') {
         throw new FleetError('usage', 'download needs <remote-path> and --dest <local-path>');
     }
+    const replicaId = replicaIdOf(parsed.flags);
     const config = executionConfigOf(parsed.flags);
     const host = hostOf(config, parsed.flags, 'transfer');
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
@@ -680,8 +705,9 @@ async function cmdDownload(parsed) {
             dest: path.resolve(dest),
             overwrite: flagSet(parsed.flags, 'overwrite'),
             unmanaged: flagSet(parsed.flags, 'scratch'),
+            ...(replicaId === undefined ? {} : { replicaId }),
         });
-        process.stdout.write(`downloaded ${remote} -> ${result.file} (${result.bytes} bytes) ${result.digest}\n`);
+        process.stdout.write(`downloaded ${remote} -> ${result.file} (${result.bytes} bytes) ${result.digest}${result.replicaId === undefined ? '' : ` from replica ${result.replicaId}`}\n`);
     }
     finally {
         client.close();
@@ -705,9 +731,9 @@ function printHelp() {
         '  fleet run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
         '            [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>',
         '  fleet exec --host <alias> [--cwd P] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>',
-        '  fleet fetch --host <alias> --dest <dir> [--overwrite] [--scratch] -- <path>',
+        '  fleet fetch --host <alias> --dest <dir> [--replica N] [--overwrite] [--scratch] -- <path>',
         '  fleet upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]',
-        '  fleet download <remote-path> --host <alias> --dest <local-path> [--scratch] [--overwrite]',
+        '  fleet download <remote-path> --host <alias> --dest <local-path> [--replica N] [--scratch] [--overwrite]',
         '  all commands accept --config-dir <dir>; --scratch uses a private remote-only session space',
         '',
     ].join('\n'));

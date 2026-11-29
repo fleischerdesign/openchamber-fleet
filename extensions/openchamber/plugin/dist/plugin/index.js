@@ -278,7 +278,7 @@ function syncLabelOf(sync) {
         return 'Not synced';
     return sync.changes === 0 ? 'Up to date' : `${sync.changes} change${sync.changes === 1 ? '' : 's'}`;
 }
-function runOutput(config, host, argv, background, state, sync, exec, jobId, supervised = false, target = 'workspace') {
+function runOutput(config, host, argv, background, state, sync, exec, jobId, supervised = false, target = 'workspace', replicaId) {
     const exitCode = exec?.exitCode ?? null;
     const signal = exec?.signal ?? null;
     const nextStep = state === 'sync-required'
@@ -311,6 +311,7 @@ function runOutput(config, host, argv, background, state, sync, exec, jobId, sup
         signal,
         jobId,
         supervised,
+        replicaId: replicaId ?? exec?.replicaId ?? sync?.replicaId ?? null,
         syncLabel: target === 'scratch' ? 'Remote-only' : syncLabelOf(sync),
         syncChanges: sync?.changes ?? 0,
         syncGeneration: sync?.generation ?? null,
@@ -335,6 +336,9 @@ function execOutput(config, host, argv, background, result, supervised = false) 
         modeLabel: background ? (supervised ? 'Background job · detached' : 'Background job') : 'Foreground',
         supervised,
         jobId: result.jobId,
+        replicaId: result.replicaId ?? null,
+        generation: result.generation ?? null,
+        manifestDigest: result.manifestDigest ?? null,
         state: result.state,
         stateLabel: stateLabelOf(result.state),
         exitCode: result.exitCode,
@@ -355,6 +359,9 @@ function storedJobOutput(record) {
         stateLabel: stateLabelOf(record.state),
         runLabel: record.supervised === true ? 'Detached supervisor' : 'OpenCode runtime',
         supervised: record.supervised === true,
+        replicaId: record.replicaId ?? null,
+        generation: record.generation ?? null,
+        manifestDigest: record.manifestDigest ?? null,
         exitCode: record.exitCode ?? null,
         exitLabel: exitLabelOf(record.exitCode ?? null, record.signal ?? null, record.state),
         signal: record.signal ?? null,
@@ -555,6 +562,9 @@ export default {
                     supervised: boolean,
                     modeLabel: string,
                     jobId: string,
+                    replicaId: { type: ['number', 'null'] },
+                    generation: { type: ['number', 'null'] },
+                    manifestDigest: { type: ['string', 'null'] },
                     state: string,
                     stateLabel: string,
                     exitCode: { type: ['number', 'null'] },
@@ -562,7 +572,7 @@ export default {
                     signal: { type: ['number', 'null'] },
                     stdout: string,
                     stderr: string,
-                }, ['workspace', 'target', 'host', 'argv', 'commandLabel', 'background', 'supervised', 'modeLabel', 'jobId', 'state', 'stateLabel', 'exitLabel']),
+                }, ['workspace', 'target', 'host', 'argv', 'commandLabel', 'background', 'supervised', 'modeLabel', 'jobId', 'replicaId', 'state', 'stateLabel', 'exitLabel']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
                     const config = await workspaceOfTarget(ctx, context, targetOf(input));
@@ -623,6 +633,7 @@ export default {
                         timeoutMs: exec.timeoutMs,
                         owner: ownerOf(context),
                         ...hostPolicy(host),
+                        createDerived: false,
                         unmanaged: selected === 'scratch',
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
@@ -668,6 +679,7 @@ export default {
                     exitLabel: string,
                     signal: { type: ['number', 'null'] },
                     jobId: string,
+                    replicaId: { type: ['number', 'null'] },
                     syncLabel: string,
                     syncChanges: { type: 'number' },
                     syncGeneration: { type: ['number', 'null'] },
@@ -678,7 +690,7 @@ export default {
                     stdout: string,
                     stderr: string,
                     nextStep: string,
-                }, ['workspace', 'target', 'host', 'argv', 'commandLabel', 'background', 'supervised', 'modeLabel', 'state', 'stateLabel', 'exitCode', 'exitLabel', 'jobId', 'syncLabel', 'syncChanges', 'syncGeneration', 'syncPlanDigest', 'syncItems', 'syncTruncated', 'stdout', 'stderr', 'nextStep']),
+                }, ['workspace', 'target', 'host', 'argv', 'commandLabel', 'background', 'supervised', 'modeLabel', 'state', 'stateLabel', 'exitCode', 'exitLabel', 'jobId', 'replicaId', 'syncLabel', 'syncChanges', 'syncGeneration', 'syncPlanDigest', 'syncItems', 'syncTruncated', 'stdout', 'stderr', 'nextStep']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
                     const config = await workspaceOfTarget(ctx, context, targetOf(input));
@@ -733,7 +745,7 @@ export default {
                     if (background) {
                         await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes });
                         const prepared = selected === 'scratch'
-                            ? { sync: null, required: false, pin: null }
+                            ? { sync: null, required: false, pin: null, syncPolicy: null }
                             : await withClient(host, context, (client) => prepareBackgroundRun(client, config, host, {
                                 ...common,
                                 argv: exec.argv,
@@ -756,13 +768,14 @@ export default {
                                 : {}),
                             ...(typeof prepared.sync?.replicaId === 'number' ? { preferReplica: prepared.sync.replicaId } : {}),
                             ...(prepared.pin === null ? {} : { pinId: prepared.pin.pinId, pinExpiresAt: prepared.pin.expiresAt }),
+                            ...(prepared.syncPolicy === null ? {} : { syncPolicy: prepared.syncPolicy }),
                             owner: ownerOf(context),
                             ...hostPolicy(host),
                             target: selected,
                             startupSignal: context?.signal,
                             agentPath: agentPath(),
                         });
-                        return jsonResult(runOutput(config, host, exec.argv, true, record.state, prepared.sync, null, record.jobId, record.supervised === true, selected), {
+                        return jsonResult(runOutput(config, host, exec.argv, true, record.state, prepared.sync, null, record.jobId, record.supervised === true, selected, record.replicaId), {
                             host: host.alias,
                             target: selected,
                             jobId: record.jobId,
@@ -855,6 +868,7 @@ export default {
                             target: string,
                             host: string,
                             commandLabel: string,
+                            replicaId: { type: ['number', 'null'] },
                             state: string,
                             stateLabel: string,
                             runLabel: string,
@@ -865,6 +879,7 @@ export default {
                             target: string,
                             host: string,
                             commandLabel: string,
+                            replicaId: { type: ['number', 'null'] },
                             state: string,
                             stateLabel: string,
                             runLabel: string,
@@ -878,6 +893,7 @@ export default {
                         target: record.target ?? 'workspace',
                         host: record.host,
                         commandLabel: commandLabelOf(record.argv),
+                        replicaId: record.replicaId ?? null,
                         state: record.state,
                         stateLabel: stateLabelOf(record.state),
                         runLabel: record.supervised === true ? 'Detached' : 'Runtime',
@@ -895,6 +911,7 @@ export default {
                     target,
                     artifact: string,
                     dest: string,
+                    replicaId: { type: 'number', minimum: 0 },
                     overwrite: boolean,
                 }, ['host', 'artifact', 'dest']),
                 output: output({
@@ -902,6 +919,7 @@ export default {
                     target: string,
                     host: string,
                     artifact: string,
+                    replicaId: { type: ['number', 'null'] },
                     file: string,
                     bytes: { type: 'number' },
                     digest: string,
@@ -957,6 +975,7 @@ export default {
                         path: artifact,
                         dest: target,
                         unmanaged: selected === 'scratch',
+                        ...(typeof input.replicaId === 'number' ? { replicaId: input.replicaId } : {}),
                         expectedTarget: target,
                         ...(targetIdentity.dev === null ? {} : { expectedParentDev: targetIdentity.dev }),
                         ...(targetIdentity.ino === null ? {} : { expectedParentIno: targetIdentity.ino }),
@@ -964,7 +983,15 @@ export default {
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     }));
-                    return jsonResult({ workspace: workspaceLabel(config), target: selected, host: host.alias, artifact, statusLabel: 'Verified', ...result });
+                    return jsonResult({
+                        workspace: workspaceLabel(config),
+                        target: selected,
+                        host: host.alias,
+                        artifact,
+                        replicaId: result.replicaId ?? null,
+                        statusLabel: 'Verified',
+                        ...result,
+                    });
                 },
             });
             tools.add({
@@ -1065,6 +1092,7 @@ export default {
                     target,
                     remotePath: string,
                     localPath: string,
+                    replicaId: { type: 'number', minimum: 0 },
                     overwrite: boolean,
                 }, ['host', 'remotePath', 'localPath']),
                 output: output({
@@ -1072,6 +1100,7 @@ export default {
                     target: string,
                     host: string,
                     source: string,
+                    replicaId: { type: ['number', 'null'] },
                     file: string,
                     bytes: { type: 'number' },
                     digest: string,
@@ -1132,6 +1161,7 @@ export default {
                         path: remotePath,
                         dest: destination,
                         unmanaged: selected === 'scratch',
+                        ...(typeof input.replicaId === 'number' ? { replicaId: input.replicaId } : {}),
                         expectedTarget: destination,
                         ...(targetIdentity.dev === null ? {} : { expectedParentDev: targetIdentity.dev }),
                         ...(targetIdentity.ino === null ? {} : { expectedParentIno: targetIdentity.ino }),
@@ -1144,6 +1174,7 @@ export default {
                         target: selected,
                         host: host.alias,
                         source: remotePath,
+                        replicaId: result.replicaId ?? null,
                         file: result.file,
                         bytes: result.bytes,
                         digest: result.digest,
@@ -1157,13 +1188,15 @@ export default {
                 options: { codemode: false },
                 input: schema({ jobId: string }, ['jobId']),
                 output: output({
-                    workspace: string, target: string, host: string, jobId: string, state: string, stateLabel: string,
+                    workspace: string, target: string, host: string, jobId: string,
+                    replicaId: { type: ['number', 'null'] }, generation: { type: ['number', 'null'] }, manifestDigest: { type: ['string', 'null'] },
+                    state: string, stateLabel: string,
                     runLabel: string, supervised: boolean,
                     exitCode: { type: ['number', 'null'] }, exitLabel: string, signal: { type: ['number', 'null'] },
                     startedAt: { type: 'number' }, endedAt: { type: ['number', 'null'] },
                     stdoutBytes: { type: 'number' }, stderrBytes: { type: 'number' },
                     stdoutTail: string, stderrTail: string, error: { type: ['string', 'null'] },
-                }, ['workspace', 'host', 'jobId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
+                }, ['workspace', 'host', 'jobId', 'replicaId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
                 async execute(input, context) {
                     if (typeof input.jobId !== 'string')
                         throw new AgentError('INVALID_REQUEST', 'jobId is required');
