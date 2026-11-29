@@ -231,9 +231,12 @@ async function refresh(directory: string): Promise<GuestStatusView> {
         dot: state.tone,
         tooltip: state.tooltip,
       });
-      // The host view accepts at most 16 rows. Pool detail is secondary to the
-      // host row, so it is dropped once the view is full.
-      if (result.value.summary.supported && result.value.summary.label !== '' && rows.length < 15) {
+      // The host view accepts at most 16 rows. Reserve one row for every
+      // remaining host (and the truncation note) before adding pool detail.
+      const remainingHosts = aliases.length - index - 1;
+      const limitedNote = aliases.length < Object.keys(config.hosts).length ? 1 : 0;
+      const roomForDetail = rows.length + 1 + remainingHosts + limitedNote <= 16;
+      if (result.value.summary.supported && result.value.summary.label !== '' && roomForDetail) {
         rows.push({
           kind: 'note',
           id: `${alias}:pool`,
