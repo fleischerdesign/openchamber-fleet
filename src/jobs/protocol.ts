@@ -56,6 +56,9 @@ export interface JobRecord {
   readonly cwd?: string;
   state: string;
   remoteJobId?: string;
+  replicaId?: number;
+  generation?: number;
+  manifestDigest?: string;
   startedAt: number;
   updatedAt: number;
   endedAt?: number;
@@ -98,6 +101,12 @@ export interface StartRequest {
   /** Host pool policy for the executing claim. */
   readonly maxReplicas?: number;
   readonly idleMs?: number;
+  /** Policy the preparing sync used; materialization must not delete excluded paths. */
+  readonly syncPolicy?: {
+    readonly excludes: readonly string[];
+    readonly preserve: readonly string[];
+    readonly deleteManaged: boolean;
+  };
   /** Manifest pin from the preparing claim; released after the job starts. */
   readonly pinId?: string;
   readonly pinExpiresAt?: number;
@@ -204,6 +213,13 @@ function isEnv(value: unknown): value is Record<string, string> {
   return Object.entries(value).every(([key, entry]) => key.length > 0 && typeof entry === 'string');
 }
 
+function isSyncPolicy(value: unknown): value is StartRequest['syncPolicy'] {
+  if (!isRecord(value)) return false;
+  return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string')
+    && Array.isArray(value.preserve) && value.preserve.every((entry) => typeof entry === 'string')
+    && typeof value.deleteManaged === 'boolean';
+}
+
 export function isJobRecord(value: unknown): value is JobRecord {
   if (!isRecord(value)) return false;
   return value.version === JOB_RECORD_VERSION
@@ -224,6 +240,9 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && isSupervisor(value.supervisor)
     && (value.cwd === undefined || typeof value.cwd === 'string')
     && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
+    && (value.replicaId === undefined || (isInteger(value.replicaId) && value.replicaId >= 0))
+    && (value.generation === undefined || isInteger(value.generation))
+    && (value.manifestDigest === undefined || isNonEmptyString(value.manifestDigest))
     && (value.endedAt === undefined || isInteger(value.endedAt))
     && (value.exitCode === undefined || value.exitCode === null || isInteger(value.exitCode))
     && (value.signal === undefined || value.signal === null || isInteger(value.signal))
@@ -253,6 +272,7 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && (value.preferReplica === undefined || (isInteger(value.preferReplica) && value.preferReplica >= 0))
     && (value.maxReplicas === undefined || (isInteger(value.maxReplicas) && value.maxReplicas >= 1 && value.maxReplicas <= 16))
     && (value.idleMs === undefined || (isInteger(value.idleMs) && value.idleMs > 0))
+    && (value.syncPolicy === undefined || isSyncPolicy(value.syncPolicy))
     && (value.pinId === undefined || isNonEmptyString(value.pinId))
     && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
     && isNonEmptyString(value.agentPath)
@@ -261,9 +281,15 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && isInteger(value.requestedAt);
 }
 
+function supportedSupervisorProtocol(value: unknown): boolean {
+  // Protocol 1 is structurally readable so a live foreign supervisor can be recognised and left
+  // alone. Only protocol 2 is admitted for new work.
+  return value === 1 || value === SUPERVISOR_PROTOCOL;
+}
+
 export function isSupervisorDiscovery(value: unknown): value is SupervisorDiscovery {
   if (!isRecord(value)) return false;
-  return value.protocol === SUPERVISOR_PROTOCOL
+  return supportedSupervisorProtocol(value.protocol)
     && isNonEmptyString(value.version)
     && isNonEmptyString(value.instance)
     && isInteger(value.pid) && value.pid > 0
@@ -283,7 +309,7 @@ export function isSupervisorDrain(value: unknown): value is SupervisorDrain {
 
 export function isSupervisorLock(value: unknown): value is SupervisorLock {
   if (!isRecord(value)) return false;
-  return value.protocol === SUPERVISOR_PROTOCOL
+  return supportedSupervisorProtocol(value.protocol)
     && isNonEmptyString(value.version)
     && isNonEmptyString(value.instance)
     && isInteger(value.pid) && value.pid > 0

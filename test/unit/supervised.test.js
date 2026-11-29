@@ -7,6 +7,7 @@ import { JobStore } from '../../dist/jobs/store.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { SupervisedJobRegistry } from '../../dist/plugin/supervised.js';
+import { BackgroundJobs } from '../../dist/plugin/background.js';
 
 const roots = [];
 after(() => {
@@ -306,6 +307,56 @@ describe('supervised Fleet jobs', () => {
       'job-ffffffffffffffffffffffff',
     ]);
     assert.deepEqual((await registry.list('ses_other')).map((job) => job.jobId), ['job-eeeeeeeeeeeeeeeeeeeeeeee']);
+    registry.cleanup();
+  });
+});
+
+describe('supervisor protocol coexistence', () => {
+  test('a live protocol-1 supervisor sends new work to the in-process path without leaking a pin', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    const { ctx } = harness(store);
+    const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
+    assert.equal(await supervised.start(startInput(config())), null);
+
+    const calls = [];
+    const client = {
+      request: async (method, params) => {
+        calls.push([method, params]);
+        return { released: true };
+      },
+      close() {},
+    };
+    const background = new BackgroundJobs(ctx, 'fleet-agent', {
+      supervised,
+      inProcess: {
+        start: async () => {
+          calls.push(['inProcess', null]);
+          return { jobId: 'job-in-process', state: 'running' };
+        },
+      },
+      connect: async () => client,
+    });
+    const record = await background.start({ ...startInput(config()), pinId: 'pin-protocol-one' });
+    assert.equal(record.jobId, 'job-in-process');
+    assert.deepEqual(calls.map(([method]) => method), ['store.unpin', 'inProcess']);
+    assert.equal(calls[0][1].pinId, 'pin-protocol-one');
+    supervised.cleanup();
+  });
+
+  test('a live protocol-1 supervisor does not have its jobs marked interrupted', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    const jobId = 'job-ffffffffffffffffffffffff';
+    store.writeJob(record(jobId));
+    const { ctx, notifications } = harness(store);
+    const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20 });
+    await registry.recover();
+    await wait(100);
+    assert.equal(store.readJob(jobId).state, 'running');
+    assert.equal(notifications.length, 0);
     registry.cleanup();
   });
 });

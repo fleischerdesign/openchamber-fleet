@@ -4,7 +4,7 @@ import type { HostConfig, WorkspaceConfig } from '../config.js';
 import { jobKey } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, startExecCommand } from '../v1/operations.js';
-import type { ExecHandle, ExecProgress, ExecResult } from '../v1/operations.js';
+import type { ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../v1/operations.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import type { PluginContext, StoredJob } from './types.js';
 
@@ -32,6 +32,8 @@ export interface StartJobInput {
   preferReplica?: number;
   maxReplicas?: number;
   idleMs?: number;
+  /** Policy the preparing sync used; materialization must not delete excluded paths. */
+  syncPolicy?: SyncPolicy;
   /** Manifest pin from the preparing claim; the detached supervisor releases it after start. */
   pinId?: string;
   pinExpiresAt?: number;
@@ -124,6 +126,7 @@ export class FleetJobRegistry {
         ...(input.preferReplica === undefined ? {} : { preferReplica: input.preferReplica }),
         ...(input.maxReplicas === undefined ? {} : { maxReplicas: input.maxReplicas }),
         ...(input.idleMs === undefined ? {} : { idleMs: input.idleMs }),
+        ...(input.syncPolicy === undefined ? {} : { syncPolicy: input.syncPolicy }),
         ...(input.target === 'scratch' ? { unmanaged: true } : {}),
         signal: startup.signal,
         onProgress: input.onProgress,
@@ -268,6 +271,9 @@ export class FleetJobRegistry {
     if (active.finished) return;
     active.finished = true;
     active.record.state = result.state;
+    if (result.replicaId !== undefined) active.record.replicaId = result.replicaId;
+    if (result.generation !== undefined) active.record.generation = result.generation;
+    if (result.manifestDigest !== undefined) active.record.manifestDigest = result.manifestDigest;
     active.record.exitCode = result.exitCode;
     active.record.signal = result.signal;
     active.record.endedAt = result.endedAt ?? Date.now();

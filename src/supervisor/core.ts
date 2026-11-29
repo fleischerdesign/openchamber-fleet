@@ -314,6 +314,10 @@ export class SupervisorCore {
       this.stopping = true;
       return;
     }
+    if (this.cancelRequested(record.jobId, record.state)) {
+      await this.cancelRequeued(record.jobId, request);
+      return;
+    }
     const now = this.now();
     this.write({ ...record, state: 'starting', updatedAt: now });
     let client: AgentClient | undefined;
@@ -350,6 +354,7 @@ export class SupervisorCore {
         ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
         ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
         ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
+        ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
         ...(record.target === 'scratch' ? { unmanaged: true } : {}),
         assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
         onProgress: progress,
@@ -393,6 +398,11 @@ export class SupervisorCore {
       const current = this.store.readJob(record.jobId);
       const attemptAt = this.now();
       const exhausted = error instanceof AgentError && error.code === 'REPLICA_POOL_EXHAUSTED';
+      if (this.cancelRequested(record.jobId, current?.state)) {
+        await this.cancelRequeued(record.jobId, request);
+        if (client) client.close();
+        return;
+      }
       if (
         exhausted
         && !this.stopping
@@ -444,6 +454,9 @@ export class SupervisorCore {
     this.write({
       ...active.record,
       state: result.state,
+      ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
+      ...(result.generation === undefined ? {} : { generation: result.generation }),
+      ...(result.manifestDigest === undefined ? {} : { manifestDigest: result.manifestDigest }),
       exitCode: result.exitCode,
       signal: result.signal,
       endedAt: now,
@@ -513,6 +526,28 @@ export class SupervisorCore {
     }
   }
 
+  private cancelRequested(jobId: string, state?: string): boolean {
+    return state === 'cancel-requested' || this.store.listCancelIds().includes(jobId);
+  }
+
+  private async cancelRequeued(jobId: string, request: StartRequest): Promise<void> {
+    this.pending.delete(jobId);
+    this.requeue.delete(jobId);
+    this.requeueAttempts.delete(jobId);
+    this.queued = this.queued.filter((entry) => entry !== jobId);
+    const record = this.store.readJob(jobId);
+    if (record !== null && !isTerminal(record.state)) {
+      this.write({
+        ...record,
+        state: 'cancelled',
+        updatedAt: this.now(),
+        endedAt: this.now(),
+      });
+    }
+    this.store.deleteCancel(jobId);
+    await this.releasePin(request);
+  }
+
   /** Move due exhaustion retries back into the start queue; expire the retry window here too. */
   private promoteRequeues(): void {
     if (this.requeue.size === 0) return;
@@ -522,6 +557,10 @@ export class SupervisorCore {
       this.requeue.delete(jobId);
       const request = this.pending.get(jobId);
       if (!request) continue;
+      if (this.cancelRequested(jobId)) {
+        void this.cancelRequeued(jobId, request);
+        continue;
+      }
       if (now - request.requestedAt >= RETRY_WINDOW_MS) {
         void this.failRequeued(jobId, request, state.lastError);
         continue;

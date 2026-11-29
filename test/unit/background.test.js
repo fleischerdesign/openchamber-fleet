@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, test } from 'node:test';
 import { AgentError } from '../../dist/v1/errors.js';
 import { backgroundPinTtlMs, prepareBackgroundRun } from '../../dist/run.js';
+import { scanWorkspace } from '../../dist/v1/workspace.js';
 import { BackgroundJobs } from '../../dist/plugin/background.js';
 
 function poolClient(calls, { pinError } = {}) {
@@ -35,9 +39,11 @@ function poolClient(calls, { pinError } = {}) {
   return client;
 }
 
+const source = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-background-source-'));
+fs.writeFileSync(path.join(source, 'file.txt'), 'background\n');
 const config = {
   name: 'background',
-  dir: '/local/source',
+  dir: source,
   hosts: {},
   excludes: [],
   env: {},
@@ -87,6 +93,8 @@ describe('background preparation', () => {
     const claim = calls.find(([method]) => method === 'replica.claim')[1];
     assert.equal(claim.maxReplicas, 6);
     assert.equal(claim.idleMs, 3_600_000);
+    const desired = await scanWorkspace(source, config.excludeMatcher);
+    assert.equal(claim.desiredManifestDigest, desired.digest);
     const pin = calls.find(([method]) => method === 'store.pin')[1];
     assert.equal(pin.manifestDigest, 'sha256:desired');
     assert.equal(pin.ttlMs, backgroundPinTtlMs(2 * 3_600_000));

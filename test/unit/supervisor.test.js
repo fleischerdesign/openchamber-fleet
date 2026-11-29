@@ -6,6 +6,7 @@ import { after, describe, test } from 'node:test';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { AgentError } from '../../dist/v1/errors.js';
+import { acquireLock } from '../../dist/supervisor/main.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
 
 const roots = [];
@@ -107,6 +108,7 @@ describe('detached supervisor core', () => {
       idleMs: 3_600_000,
       pinId: 'pin-1',
       pinExpiresAt: 5_000_000,
+      syncPolicy: { excludes: ['secret/'], preserve: [], deleteManaged: true },
     }));
     await core.tick();
     await settle();
@@ -116,6 +118,7 @@ describe('detached supervisor core', () => {
     assert.equal(calls.options.preferReplica, 1);
     assert.equal(calls.options.maxReplicas, 6);
     assert.equal(calls.options.idleMs, 3_600_000);
+    assert.deepEqual(calls.options.syncPolicy, { excludes: ['secret/'], preserve: [], deleteManaged: true });
     assert.equal(calls.options.unmanaged, true);
     assert.deepEqual(
       calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
@@ -312,9 +315,10 @@ describe('supervisor pool exhaustion retries', () => {
     });
   }
 
-  function requeueHarness({ failures = 2, error = exhaustion(), pin = true } = {}) {
+  function requeueHarness({ failures = 2, error = exhaustion(), pin = true, cancelOnStart = false } = {}) {
     const store = new JobStore(root());
     store.ensure();
+    const jobId = 'job-aaaaaaaaaaaaaaaaaaaaaaaa';
     let now = 1_000_000;
     const calls = { start: 0, options: null, requests: [], connect: 0 };
     const pending = deferred();
@@ -337,6 +341,7 @@ describe('supervisor pool exhaustion retries', () => {
       start: async (_client, options) => {
         calls.start += 1;
         calls.options = options;
+        if (cancelOnStart && calls.start === 1) store.writeCancel(jobId);
         if (calls.start <= failures) throw error;
         return handle;
       },
@@ -349,7 +354,6 @@ describe('supervisor pool exhaustion retries', () => {
       executor,
       now: () => now,
     });
-    const jobId = 'job-aaaaaaaaaaaaaaaaaaaaaaaa';
     store.createRequest(request(jobId, {
       requestedAt: now,
       pinId: pin ? 'pin-requeue' : undefined,
@@ -457,6 +461,25 @@ describe('supervisor pool exhaustion retries', () => {
     assert.equal(harness.calls.start, 1, 'a cancelled job must not be retried');
   });
 
+  test('cancellation during a start attempt wins over exhaustion', async () => {
+    const harness = requeueHarness({ failures: 99, cancelOnStart: true });
+    await harness.core.tick();
+    await settle();
+    const record = harness.store.readJob(harness.jobId);
+    assert.equal(record.state, 'cancelled');
+    assert.equal(record.requeueCount, undefined);
+    assert.equal(harness.store.listCancelIds().length, 0);
+    assert.equal(harness.calls.start, 1);
+    assert.deepEqual(
+      harness.calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
+      ['pin-requeue'],
+    );
+    harness.advance(30_000);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 1, 'a cancelled job must never be retried');
+  });
+
   test('other agent errors fail immediately and unpin', async () => {
     const harness = requeueHarness({ failures: 1, error: new AgentError('BLOB_MISSING', 'blob is missing') });
     await harness.core.tick();
@@ -470,5 +493,36 @@ describe('supervisor pool exhaustion retries', () => {
       harness.calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
       ['pin-requeue'],
     );
+  });
+});
+
+describe('supervisor protocol coexistence', () => {
+  function lock(protocol, pid) {
+    return {
+      protocol,
+      version: 'test',
+      instance: `instance-${protocol}-${pid}`,
+      pid,
+      startedAt: 1,
+      bootTime: currentBootTime(),
+    };
+  }
+
+  test('a dead protocol-1 lock is cleared and replaced by protocol 2', () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const old = lock(1, 2_147_483_647);
+    assert.equal(store.createLock(old), true);
+    assert.equal(acquireLock(store, lock(2, process.pid), Date.now()), true);
+    assert.equal(store.readLock().protocol, 2);
+  });
+
+  test('a live protocol-1 lock is left in place', () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const old = lock(1, process.pid);
+    assert.equal(store.createLock(old), true);
+    assert.equal(acquireLock(store, lock(2, process.pid), Date.now()), false);
+    assert.equal(store.readLock().protocol, 1);
   });
 });

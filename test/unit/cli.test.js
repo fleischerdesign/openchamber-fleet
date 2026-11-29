@@ -69,6 +69,16 @@ describe('fail-closed command flags', () => {
     assert.match(positional.stderr, /positional/);
   });
 
+  test('download and fetch reject a non-numeric replica before SSH', () => {
+    const { root, configDir } = configured();
+    const download = spawnSync(process.execPath, [cli, 'download', 'remote.txt', '--host', 'mob', '--dest', 'local.txt', '--replica', 'one', '--config-dir', configDir], { cwd: root, encoding: 'utf8' });
+    assert.equal(download.status, 2);
+    assert.match(download.stderr, /--replica needs a non-negative integer/);
+    const fetch = spawnSync(process.execPath, [cli, 'fetch', '--host', 'mob', '--dest', '.', '--replica', '-1', '--config-dir', configDir, '--', 'artifact'], { cwd: root, encoding: 'utf8' });
+    assert.equal(fetch.status, 2);
+    assert.match(fetch.stderr, /--replica needs a non-negative integer/);
+  });
+
   test('run treats --apply=false as invalid instead of falling back to auto', () => {
     const { root, configDir } = configured();
     const result = spawnSync(process.execPath, [cli, 'run', '--host', 'mob', '--apply=false', '--config-dir', configDir, '--', 'true'], { cwd: root, encoding: 'utf8' });
@@ -168,5 +178,45 @@ describe('fleet init', () => {
     assert.equal(fs.existsSync(path.join(root, 'fleet.json')), false);
     assert.equal(fs.existsSync(path.join(configDir, 'hosts.json')), true);
     assert.equal(fs.readdirSync(path.join(configDir, 'workspaces')).length, 1);
+  });
+});
+
+const agentBinary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+
+describe('CLI scratch transfer through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('fetch --scratch reads a freshly uploaded file', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'scratch-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const destination = path.join(root, 'out');
+    fs.mkdirSync(home);
+    fs.mkdirSync(configDir);
+    fs.mkdirSync(stateDir);
+    fs.mkdirSync(destination);
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { local: { ssh: 'u@local', port: 22 } },
+    }));
+    fs.writeFileSync(path.join(root, 'input.txt'), 'scratch through the CLI\n');
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n`);
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const uploaded = spawnSync(process.execPath, [
+      cli, 'upload', 'input.txt', '--host', 'local', '--to', 'input.txt', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8', env });
+    assert.equal(uploaded.status, 0, uploaded.stderr);
+    const fetched = spawnSync(process.execPath, [
+      cli, 'fetch', '--host', 'local', '--dest', destination, '--scratch', '--config-dir', configDir, '--', 'input.txt',
+    ], { cwd: root, encoding: 'utf8', env });
+    assert.equal(fetched.status, 0, fetched.stderr);
+    assert.equal(fs.readFileSync(path.join(destination, 'input.txt'), 'utf8'), 'scratch through the CLI\n');
   });
 });

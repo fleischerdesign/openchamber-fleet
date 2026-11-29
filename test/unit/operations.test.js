@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
-import { acquireClaim } from '../../dist/v1/claim.js';
+import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -380,6 +380,21 @@ describe('ensureReplica', () => {
     assert.equal(active.synced, true);
   });
 
+  test('sends the preparing sync policy with the desired manifest', async () => {
+    const calls = [];
+    const active = claim();
+    const client = {
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:desired' };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const policy = { excludes: ['secret/'], preserve: [], deleteManaged: true };
+    await ensureReplica(client, active, 'sha256:desired', policy);
+    assert.deepEqual(calls[0][1].policy, policy);
+  });
+
   test('known plans and commits from the store', async () => {
     const calls = [];
     const active = claim();
@@ -519,5 +534,55 @@ describe('claim policy', () => {
     assert.equal(params.maxReplicas, 12);
     assert.equal(params.idleMs, 3_600_000);
     await claim.release();
+  });
+});
+
+describe('claim release and owner', () => {
+  function poolClient(releaseError) {
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'replica.claim') {
+          return {
+            claimId: 'claim-release',
+            replicaId: 1,
+            root: '/replica',
+            generation: 1,
+            manifestDigest: 'sha256:m',
+            created: false,
+            verified: false,
+          };
+        }
+        if (method === 'replica.release') {
+          if (releaseError !== undefined) throw releaseError;
+          return { released: true };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    return { calls, client };
+  }
+
+  test('a failed release stays unreleased and is retried on the next call', async () => {
+    const { calls, client } = poolClient(new Error('claim still owns a job'));
+    const claim = await acquireClaim(client, { workspaceId: 'release', root: '/replica' });
+    await claim.release();
+    await claim.release();
+    assert.equal(calls.filter(([method]) => method === 'replica.release').length, 2);
+  });
+
+  test('a successful release is idempotent', async () => {
+    const { calls, client } = poolClient();
+    const claim = await acquireClaim(client, { workspaceId: 'release', root: '/replica' });
+    await claim.release();
+    await claim.release();
+    assert.equal(calls.filter(([method]) => method === 'replica.release').length, 1);
+  });
+
+  test('the CLI owner is stable across invocations', () => {
+    assert.equal(processOwner(), processOwner());
+    assert.match(processOwner(), /^cli@[^:]+$/);
   });
 });

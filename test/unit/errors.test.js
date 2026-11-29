@@ -27,6 +27,7 @@ describe('friendly errors', () => {
 
 test('new agent error codes have stable exit codes', () => {
   assert.equal(exitCodeFor('REPLICA_POOL_EXHAUSTED'), 5);
+  assert.equal(exitCodeFor('REPLICA_REQUIRED'), 6);
   assert.equal(exitCodeFor('REPLICA_UNKNOWN'), 6);
   assert.equal(exitCodeFor('MANIFEST_MISMATCH'), 6);
   assert.equal(exitCodeFor('STORE_CORRUPT'), 6);

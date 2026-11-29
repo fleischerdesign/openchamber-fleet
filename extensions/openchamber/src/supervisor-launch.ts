@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { JobStore } from '../../../src/jobs/store.js';
-import { lockActive, readHealthySupervisor, supervisorVersionDecision } from '../../../src/jobs/health.js';
+import { lockActive, readHealthySupervisor, readLiveSupervisor, supervisorVersionDecision } from '../../../src/jobs/health.js';
 import type { SupervisorDiscovery } from '../../../src/jobs/protocol.js';
 
 export type SupervisorState = 'healthy' | 'started' | 'unavailable' | 'disabled';
@@ -72,6 +72,12 @@ async function ensure(options: EnsureSupervisorOptions): Promise<SupervisorState
   } catch (error) {
     options.log(`supervisor state directory is unusable: ${error instanceof Error ? error.message : String(error)}`);
     return 'unavailable';
+  }
+  const live = readLiveSupervisor(store);
+  if (live !== null && live.protocol !== 2) {
+    // A live protocol-1 supervisor owns the spool. Coexist and do not replace it.
+    options.log(`supervisor ${live.pid} uses protocol ${live.protocol}; leaving it in place`);
+    return 'healthy';
   }
   const healthy = readHealthySupervisor(store);
   const decision = supervisorVersionDecision(healthy, options.version);

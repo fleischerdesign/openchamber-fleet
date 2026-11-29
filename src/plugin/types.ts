@@ -64,6 +64,9 @@ export interface StoredJob {
   state: string;
   supervised?: boolean;
   remoteJobId?: string;
+  replicaId?: number;
+  generation?: number;
+  manifestDigest?: string;
   exitCode?: number | null;
   signal?: number | null;
   notificationID: string;

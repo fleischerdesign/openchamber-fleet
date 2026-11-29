@@ -109,6 +109,8 @@ export function friendlyErrorMessage(error: unknown): string {
         return 'The remote operation state is unknown. Inspect the job or run fleet_recover before continuing.';
       case 'PERMISSION_DENIED':
         return 'The remote agent denied this operation.';
+      case 'REPLICA_REQUIRED':
+        return 'This workspace has more than one replica; pass a replica id to choose one.';
       case 'CANCELLED':
         return 'The operation was cancelled.';
       case 'RESOURCE_EXHAUSTED':

@@ -6,8 +6,10 @@ import { AgentError } from './v1/errors.js';
 import {
   execCommand,
   openWorkspace,
+  openWorkspaceReadOnly,
   openWorkspaceUnmanaged,
   pinManifest,
+  poolStatus,
   syncWorkspace,
 } from './v1/operations.js';
 import type {
@@ -15,10 +17,12 @@ import type {
   ExecProgress,
   ExecResult,
   PinInfo,
+  SyncPolicy,
   SyncProgress,
   SyncSummary,
 } from './v1/operations.js';
 import { acquireClaim, supportsReplicaPool } from './v1/claim.js';
+import { scanWorkspace } from './v1/workspace.js';
 import type { ReplicaClaim } from './v1/claim.js';
 import type { AgentClient } from './v1/client.js';
 
@@ -201,8 +205,10 @@ export function backgroundPinTtlMs(timeoutMs?: number): number {
 export interface PreparedBackgroundRun {
   readonly sync: RunSyncSummary | null;
   readonly required: boolean;
-  /** Present only for a pool agent whose apply/noop committed a manifest. */
+  /** Present only for a pool agent whose prepared manifest was pinned. */
   readonly pin: PinInfo | null;
+  /** Policy for materialization under the supervisor's claim; null when there is no sync. */
+  readonly syncPolicy: SyncPolicy | null;
 }
 
 /**
@@ -210,6 +216,83 @@ export interface PreparedBackgroundRun {
  * The pin closes the window between the preparing claim and the supervisor's own claim. A plan
  * never pins; it cannot start a job.
  */
+async function scanDesiredDigest(config: WorkspaceConfig, options: RunOptions): Promise<string> {
+  const excludes = excludesOf(config, options.excludes);
+  return (await scanWorkspace(config.dir, compileExcludes(excludes))).digest;
+}
+
+function summarizeSnapshot(summary: {
+  replicaId: number;
+  generation: number;
+  manifestDigest: string;
+}): RunSyncSummary {
+  return {
+    mode: 'noop',
+    planDigest: '',
+    planToken: null,
+    changes: 0,
+    changesTruncated: false,
+    needed: 0,
+    generation: summary.generation,
+    manifestDigest: summary.manifestDigest,
+    replicaId: summary.replicaId,
+    items: [],
+  };
+}
+
+async function pinCurrentSnapshot(
+  client: AgentClient,
+  config: WorkspaceConfig,
+  host: HostConfig,
+  options: RunOptions,
+): Promise<PreparedBackgroundRun> {
+  await openWorkspaceReadOnly(client, config.name, host.root, options.signal);
+  const pool = await poolStatus(client, config.name, host.root, options.signal);
+  if (pool === null || pool.replicas.length === 0) {
+    throw new AgentError(
+      'STORE_CORRUPT',
+      'background sync=never needs an existing replica with a published manifest; run a sync once',
+    );
+  }
+  const affinity = options.owner === undefined
+    ? []
+    : pool.replicas.filter((replica) => replica.lastOwner === options.owner);
+  const candidates = affinity.length > 0 ? affinity : pool.replicas;
+  const chosen = candidates.reduce((best, replica) =>
+    replica.lastUsedAt > best.lastUsedAt ? replica : best);
+  if (chosen.manifestDigest === '') {
+    throw new AgentError(
+      'STORE_CORRUPT',
+      `replica ${chosen.replicaId} has no committed manifest; run a sync once`,
+    );
+  }
+  let pin: PinInfo;
+  try {
+    pin = await pinManifest(client, {
+      workspaceId: config.name,
+      manifestDigest: chosen.manifestDigest,
+      ttlMs: backgroundPinTtlMs(options.timeoutMs),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+  } catch (error) {
+    if (error instanceof AgentError && error.code === 'MANIFEST_MISMATCH') {
+      throw new AgentError(
+        'STORE_CORRUPT',
+        `manifest ${chosen.manifestDigest} is not published in the store; run a sync once before a background sync=never job`,
+        false,
+        { replicaId: chosen.replicaId, manifestDigest: chosen.manifestDigest },
+      );
+    }
+    throw error;
+  }
+  return {
+    sync: summarizeSnapshot(chosen),
+    required: false,
+    pin,
+    syncPolicy: { excludes: [], preserve: [], deleteManaged: false },
+  };
+}
+
 export async function prepareBackgroundRun(
   client: AgentClient,
   config: WorkspaceConfig,
@@ -218,12 +301,18 @@ export async function prepareBackgroundRun(
   operations: Pick<RunOperations, 'sync'> = defaultOperations,
 ): Promise<PreparedBackgroundRun> {
   const requested = options.sync ?? 'auto';
-  if (requested === 'never') return { sync: null, required: false, pin: null };
-  if (requested === 'plan' || !supportsReplicaPool(client)) {
+  const poolAgent = supportsReplicaPool(client);
+  if (requested === 'never') {
+    if (!poolAgent) return { sync: null, required: false, pin: null, syncPolicy: null };
+    return pinCurrentSnapshot(client, config, host, options);
+  }
+  if (requested === 'plan' || !poolAgent) {
     const { sync, required } = await syncForRun(client, config, host, options, operations);
-    return { sync, required, pin: null };
+    return { sync, required, pin: null, syncPolicy: null };
   }
 
+  const excludes = excludesOf(config, options.excludes);
+  const desiredManifestDigest = await scanDesiredDigest(config, options);
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -231,6 +320,7 @@ export async function prepareBackgroundRun(
       workspaceId: config.name,
       root: host.root,
       ...(options.owner === undefined ? {} : { owner: options.owner }),
+      desiredManifestDigest,
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       signal: options.signal,
@@ -245,7 +335,12 @@ export async function prepareBackgroundRun(
       ttlMs: backgroundPinTtlMs(options.timeoutMs),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
-    return { sync, required, pin };
+    return {
+      sync,
+      required,
+      pin,
+      syncPolicy: { excludes, preserve: [], deleteManaged: true },
+    };
   } finally {
     await claim?.release();
   }
@@ -340,7 +435,11 @@ export async function runWorkspace(
     }
   }
 
-  // Pool agent: open once and hold one claim across sync and its execution.
+  // Pool agent: open once and hold one claim across sync and its execution. The desired digest is
+  // computed before the claim so manifest matching can select an already-materialized replica.
+  const desiredManifestDigest = requested === 'never'
+    ? undefined
+    : await scanDesiredDigest(config, options);
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -348,6 +447,8 @@ export async function runWorkspace(
       workspaceId: config.name,
       root: host.root,
       ...(options.owner === undefined ? {} : { owner: options.owner }),
+      ...(desiredManifestDigest === undefined ? {} : { desiredManifestDigest }),
+      ...(requested === 'never' ? { createDerived: false } : {}),
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       signal: options.signal,

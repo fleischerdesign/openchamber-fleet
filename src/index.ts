@@ -28,8 +28,8 @@ export type {
 export { FleetError, friendlyErrorMessage } from './errors.js';
 export { hostViews, selectHost } from './hosts.js';
 export type { HostQuery, HostView } from './hosts.js';
-export { runWorkspace, syncForRun } from './run.js';
-export type { RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
+export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
+export type { PreparedBackgroundRun, RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
 export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
 export { AgentClient } from './v1/client.js';
@@ -52,6 +52,7 @@ export {
   pinManifest,
   poolStatus,
   recoverWorkspace,
+  resolveReadReplica,
   startExecCommand,
   status,
   storeGc,
@@ -73,6 +74,7 @@ export type {
   ReplicaPoolInfo,
   StoreGcResult,
   SyncOptions,
+  SyncPolicy,
   SyncProgress,
   SyncSummary,
   WorkspaceInfo,

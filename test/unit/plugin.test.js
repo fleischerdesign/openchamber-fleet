@@ -86,6 +86,14 @@ describe('OpenCode plugin surface', () => {
       for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
         assert.ok(statusTool.output.properties[key], `fleet_status lacks ${key}`);
       }
+      for (const name of ['fleet_download', 'fleet_fetch']) {
+        assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
+        assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
+      }
+      for (const name of ['fleet_exec', 'fleet_run', 'fleet_job_status']) {
+        assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
+      }
+      assert.ok(tool(tools, 'fleet_jobs').output.properties.jobs.items.properties.replicaId);
     } finally {
       await cleanup();
     }

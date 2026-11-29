@@ -4,20 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
-import { acquireClaim, supportsReplicaPool } from '../../dist/v1/claim.js';
+import { acquireClaim, processOwner, supportsReplicaPool } from '../../dist/v1/claim.js';
 import {
   connectProcess,
   downloadFile,
   openWorkspace,
   pinManifest,
   poolStatus,
+  startExecCommand,
+  status,
   storeGc,
   syncWorkspace,
   unpinManifest,
   uploadFile,
 } from '../../dist/v1/operations.js';
 import { scanWorkspace } from '../../dist/v1/workspace.js';
-import { runWorkspace } from '../../dist/run.js';
+import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
+import { FleetJobRegistry } from '../../dist/plugin/jobs.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const oldBinary = process.env.FLEET_AGENT_OLD_BIN;
@@ -443,6 +446,440 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     }
   });
 
+  test('artifact reads are addressed to one replica and never fall back to replica 0', { timeout: 90_000 }, async () => {
+    const workspaceId = 'pool-read-address';
+    const root = rootFor('read-address');
+    const sourceA = sourceTree('read-address-a', { 'payload.txt': 'from replica zero\n' });
+    const sourceB = sourceTree('read-address-b', { 'payload.txt': 'from replica one\n' });
+    const client = await connectProcess(binary);
+    try {
+      const first = await runWorkspace(client, workspaceConfig(workspaceId, sourceA), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:read-a',
+      });
+      assert.equal(first.replicaId, 0);
+
+      const holder = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:read-holder',
+        prefer: 0,
+      });
+      let second;
+      try {
+        second = await runWorkspace(client, workspaceConfig(workspaceId, sourceB), hostFor(root), {
+          argv: ['true'],
+          sync: 'apply',
+          owner: 'session:read-b',
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.ok(second.replicaId >= 1);
+
+      // Leave a journal on replica 0: it is STALE, but a healthy replica 1 must still be readable.
+      const stale = await connectProcess(binary);
+      try {
+        await openWorkspace(stale, workspaceId, root, true);
+        const zero = await acquireClaim(stale, {
+          workspaceId,
+          root,
+          owner: 'session:stale',
+          prefer: 0,
+        });
+        await stale.request('sync.begin', {
+          claimId: zero.id,
+          baseGeneration: zero.generation,
+          policy: { excludes: [], preserve: [], deleteManaged: true },
+          desiredManifestDigest: `sha256:${'0'.repeat(64)}`,
+        });
+      } finally {
+        stale.close();
+      }
+      const listed = await poolStatus(client, workspaceId, root);
+      assert.ok(listed);
+      assert.equal(listed.replicas.find((replica) => replica.replicaId === 0).state, 'STALE');
+
+      const destination = path.join(base, 'read-address.txt');
+      const fresh = await connectProcess(binary);
+      let downloaded;
+      try {
+        downloaded = await downloadFile(fresh, {
+          workspaceId,
+          root,
+          path: 'payload.txt',
+          dest: destination,
+          overwrite: true,
+          replicaId: second.replicaId,
+        });
+      } finally {
+        fresh.close();
+      }
+      assert.equal(fs.readFileSync(destination, 'utf8'), 'from replica one\n');
+      assert.equal(downloaded.replicaId, second.replicaId);
+
+      await assert.rejects(downloadFile(client, {
+        workspaceId,
+        root,
+        path: 'payload.txt',
+        dest: path.join(base, 'read-address-ambiguous.txt'),
+        overwrite: true,
+      }), (error) => {
+        assert.equal(error.code, 'REPLICA_REQUIRED');
+        assert.equal(error.details.replicas.length, 2);
+        assert.match(error.message, /pass a replica id/);
+        return true;
+      });
+
+      const singleId = 'pool-read-single';
+      const singleRoot = rootFor('read-single');
+      const singleSource = sourceTree('read-single', { 'one.txt': 'only replica\n' });
+      await runWorkspace(client, workspaceConfig(singleId, singleSource), hostFor(singleRoot), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:single',
+      });
+      const singleDest = path.join(base, 'read-single.txt');
+      const single = await downloadFile(client, {
+        workspaceId: singleId,
+        root: singleRoot,
+        path: 'one.txt',
+        dest: singleDest,
+        overwrite: true,
+      });
+      assert.equal(single.replicaId, 0);
+      assert.equal(fs.readFileSync(singleDest, 'utf8'), 'only replica\n');
+    } finally {
+      client.close();
+    }
+  });
+
+  test('sync=never claims only existing replicas', { timeout: 90_000 }, async () => {
+    const workspaceId = 'pool-never-no-create';
+    const root = rootFor('never-no-create');
+    const source = sourceTree('never-no-create', { 'file.txt': 'never\n' });
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:never-a',
+      });
+      const holderZero = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:never-zero',
+        prefer: 0,
+      });
+      let second;
+      try {
+        second = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'],
+          sync: 'apply',
+          owner: 'session:never-b',
+        });
+      } finally {
+        await holderZero.release();
+      }
+      const holderZeroAgain = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:never-zero-2',
+        prefer: 0,
+      });
+      const holderOne = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:never-one',
+        prefer: second.replicaId,
+      });
+      try {
+        await assert.rejects(runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'],
+          sync: 'never',
+          owner: 'session:never-blocked',
+          maxReplicas: 2,
+        }), (error) => {
+          assert.equal(error.code, 'REPLICA_POOL_EXHAUSTED');
+          assert.ok(Array.isArray(error.details.holders));
+          return true;
+        });
+        assert.equal(fs.existsSync(path.join(`${root}.fleet/replicas`, '2')), false);
+      } finally {
+        await holderOne.release();
+        await holderZeroAgain.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a background job reports the replica that ran it and that id downloads the result', { timeout: 90_000 }, async () => {
+    const workspaceId = 'pool-job-replica';
+    const root = rootFor('job-replica');
+    const source = sourceTree('job-replica', { 'file.txt': 'job replica\n' });
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:job-a',
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:job-holder',
+        prefer: 0,
+      });
+      let second;
+      try {
+        second = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'],
+          sync: 'apply',
+          owner: 'session:job-b',
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.ok(second.replicaId >= 1);
+
+      const storage = new Map();
+      const ctx = {
+        location: { directory: base },
+        storage: {
+          get: async (key) => storage.get(key),
+          set: async (key, value) => { storage.set(key, value); },
+          remove: async (key) => { storage.delete(key); },
+          scan: async ({ prefix, after }) => ({
+            entries: [...storage]
+              .filter(([key]) => key.startsWith(prefix) && (!after || key > after))
+              .sort(([left], [right]) => left.localeCompare(right))
+              .map(([key, value]) => ({ key, value })),
+          }),
+        },
+        session: { synthetic: async () => ({}) },
+      };
+      const registry = new FleetJobRegistry(ctx, binary, {
+        connect: async () => connectProcess(binary),
+        start: startExecCommand,
+      });
+      try {
+        const record = await registry.start({
+          config: workspaceConfig(workspaceId, source),
+          host: hostFor(root),
+          sessionID: 'ses_job_replica',
+          argv: ['sh', '-c', 'printf job-output > job.txt'],
+          expectedManifestDigest: second.sync.manifestDigest,
+          preferReplica: second.replicaId,
+          syncPolicy: { excludes: [], preserve: [], deleteManaged: true },
+          owner: 'session:job-replica',
+          agentPath: binary,
+        });
+        let completed = record;
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          completed = await registry.status(record.jobId, 'ses_job_replica');
+          if (['succeeded', 'failed', 'cancelled', 'unknown', 'interrupted'].includes(completed.state)) break;
+        }
+        assert.equal(completed.state, 'succeeded', completed.error ?? 'job did not finish');
+        assert.equal(completed.replicaId, second.replicaId);
+
+        const destination = path.join(base, 'job-replica-result.txt');
+        const downloaded = await downloadFile(client, {
+          workspaceId,
+          root,
+          path: 'job.txt',
+          dest: destination,
+          overwrite: true,
+          replicaId: completed.replicaId,
+        });
+        assert.equal(fs.readFileSync(destination, 'utf8'), 'job-output');
+        assert.equal(downloaded.replicaId, second.replicaId);
+      } finally {
+        await registry.cleanup();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a concurrent list/status probe does not make a free replica look busy', { timeout: 90_000 }, async () => {
+    const workspaceId = 'pool-probe-race';
+    const root = rootFor('probe-race');
+    const source = sourceTree('probe-race', { 'file.txt': 'probe\n' });
+    const client = await connectProcess(binary);
+    try {
+      await openWorkspace(client, workspaceId, root);
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        const [claim] = await Promise.all([
+          acquireClaim(client, {
+            workspaceId,
+            root,
+            owner: `session:probe-${attempt}`,
+            maxReplicas: 1,
+          }),
+          poolStatus(client, workspaceId, root),
+          status(client, workspaceId, root),
+        ]);
+        assert.ok(claim, `claim ${attempt} failed under a concurrent probe`);
+        await claim.release();
+      }
+      assert.equal(fs.existsSync(path.join(`${root}.fleet/replicas`, '1')), false);
+      const listed = await poolStatus(client, workspaceId, root);
+      assert.equal(listed.maxReplicas, 1);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a stable CLI owner keeps sequential affinity and still moves when its replica is held', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pool-cli-affinity';
+    const root = rootFor('cli-affinity');
+    const source = sourceTree('cli-affinity', { 'file.txt': 'affinity\n' });
+    const owner = processOwner();
+    const client = await connectProcess(binary);
+    try {
+      const first = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner,
+      });
+      const second = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner,
+      });
+      assert.equal(second.replicaId, first.replicaId);
+
+      const holder = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:held-cli-replica',
+        prefer: first.replicaId,
+      });
+      try {
+        const third = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'],
+          sync: 'apply',
+          owner,
+        });
+        assert.notEqual(third.replicaId, first.replicaId);
+      } finally {
+        await holder.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('background sync=never pins the current snapshot while every replica is held', { timeout: 90_000 }, async () => {
+    const workspaceId = 'pool-never-background';
+    const root = rootFor('never-background');
+    const source = sourceTree('never-background', { 'file.txt': 'pinned snapshot\n' });
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:never-bg-a',
+      });
+      const holdZero = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:never-bg-zero',
+        prefer: 0,
+      });
+      const second = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:never-bg-b',
+      });
+      const holdOne = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:never-bg-one',
+        prefer: second.replicaId,
+      });
+      const prepared = await prepareBackgroundRun(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'never',
+        owner: 'session:never-bg-job',
+        maxReplicas: 2,
+      });
+      try {
+        assert.ok(prepared.pin);
+        assert.ok(prepared.sync);
+        assert.equal(prepared.sync.mode, 'noop');
+        assert.ok(prepared.sync.manifestDigest.startsWith('sha256:'));
+        assert.ok(fs.existsSync(path.join(state, workspaceId, 'pins', `${prepared.pin.pinId}.json`)));
+
+        await holdOne.release();
+        const handle = await startExecCommand(client, {
+          workspaceId,
+          root,
+          argv: ['sh', '-c', 'printf pinned-run\n'],
+          expectedManifestDigest: prepared.sync.manifestDigest,
+          preferReplica: prepared.sync.replicaId,
+          syncPolicy: prepared.syncPolicy,
+          owner: 'session:never-bg-job',
+          maxReplicas: 2,
+        });
+        const result = await handle.result;
+        assert.equal(result.state, 'succeeded');
+        assert.equal(result.manifestDigest, prepared.sync.manifestDigest);
+        assert.equal(result.stdout.toString('utf8'), 'pinned-run');
+      } finally {
+        await unpinManifest(client, { workspaceId, pinId: prepared.pin.pinId });
+        await holdOne.release();
+        await holdZero.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('runWorkspace computes the desired digest before claiming a matching replica', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pool-digest-match';
+    const root = rootFor('digest-match');
+    const sourceA = sourceTree('digest-match-a', { 'a.txt': 'manifest a\n' });
+    const sourceB = sourceTree('digest-match-b', { 'b.txt': 'manifest b\n' });
+    const client = await connectProcess(binary);
+    try {
+      const first = await runWorkspace(client, workspaceConfig(workspaceId, sourceA), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:digest-a',
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:digest-holder',
+        prefer: first.replicaId,
+      });
+      let second;
+      try {
+        second = await runWorkspace(client, workspaceConfig(workspaceId, sourceB), hostFor(root), {
+          argv: ['true'],
+          sync: 'apply',
+          owner: 'session:digest-b',
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.notEqual(second.replicaId, first.replicaId);
+      // Without the pre-claim digest, MRU would pick replica 1. The matching manifest is replica 0.
+      const matching = await runWorkspace(client, workspaceConfig(workspaceId, sourceA), hostFor(root), {
+        argv: ['true'],
+        sync: 'apply',
+        owner: 'session:digest-c',
+      });
+      assert.equal(matching.replicaId, first.replicaId);
+    } finally {
+      client.close();
+    }
+  });
+
   test('a pinned manifest survives store.gc until it is unpinned', { timeout: 60_000 }, async () => {
     const workspaceId = 'pool-pin-gc';
     const root = rootFor('pin-gc');
@@ -479,20 +916,25 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         'manifests',
         `${first.manifestDigest.replace(/^sha256:/, '')}.json`,
       );
-      const protectedRun = await storeGc(client, { workspaceId, dryRun: true, minAgeMs: 0 });
-      assert.equal(protectedRun.skipped, false);
-      assert.equal(fs.existsSync(manifestFile), true);
+      const fresh = await connectProcess(binary);
+      try {
+        const protectedRun = await storeGc(fresh, { workspaceId, dryRun: true, minAgeMs: 0 });
+        assert.equal(protectedRun.skipped, false);
+        assert.equal(fs.existsSync(manifestFile), true);
 
-      assert.equal(await unpinManifest(client, { workspaceId, pinId: pin.pinId }), true);
-      const releasedRun = await storeGc(client, { workspaceId, dryRun: true, minAgeMs: 0 });
-      assert.equal(releasedRun.skipped, false);
-      assert.equal(
-        releasedRun.deletedManifests,
-        protectedRun.deletedManifests + 1,
-        JSON.stringify({ protectedRun, releasedRun }),
-      );
-      await storeGc(client, { workspaceId, dryRun: false, minAgeMs: 0 });
-      assert.equal(fs.existsSync(manifestFile), false);
+        assert.equal(await unpinManifest(fresh, { workspaceId, pinId: pin.pinId }), true);
+        const releasedRun = await storeGc(fresh, { workspaceId, dryRun: true, minAgeMs: 0 });
+        assert.equal(releasedRun.skipped, false);
+        assert.equal(
+          releasedRun.deletedManifests,
+          protectedRun.deletedManifests + 1,
+          JSON.stringify({ protectedRun, releasedRun }),
+        );
+        await storeGc(fresh, { workspaceId, dryRun: false, minAgeMs: 0 });
+        assert.equal(fs.existsSync(manifestFile), false);
+      } finally {
+        fresh.close();
+      }
     } finally {
       client.close();
     }
@@ -506,14 +948,23 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     try {
       assert.equal(supportsReplicaPool(client), false);
       const result = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
-        argv: ['sh', '-c', 'printf old-ok'],
+        argv: ['sh', '-c', 'printf old-ok > old.txt'],
         sync: 'apply',
         owner: 'session:old',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'old-ok');
       assert.ok(result.sync);
       assert.ok(result.replicaId === undefined || result.replicaId === 0);
+      const destination = path.join(base, 'old-download.txt');
+      const downloaded = await downloadFile(client, {
+        workspaceId,
+        root,
+        path: 'old.txt',
+        dest: destination,
+        overwrite: true,
+      });
+      assert.equal(downloaded.replicaId, 0);
+      assert.equal(fs.readFileSync(destination, 'utf8'), 'old-ok');
     } finally {
       client.close();
     }

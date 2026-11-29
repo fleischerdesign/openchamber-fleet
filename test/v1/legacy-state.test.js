@@ -1,0 +1,362 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, describe, test } from 'node:test';
+import { compileExcludes } from '../../dist/config.js';
+import { acquireClaim } from '../../dist/v1/claim.js';
+import {
+  connectProcess,
+  downloadFile,
+  openWorkspace,
+  poolStatus,
+  syncWorkspace,
+  uploadFile,
+} from '../../dist/v1/operations.js';
+import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
+
+const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const oldBinary = process.env.FLEET_AGENT_OLD_BIN;
+const oldAvailable = typeof oldBinary === 'string' && fs.existsSync(oldBinary);
+const available = fs.existsSync(binary);
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-legacy-state-'));
+const state = path.join(base, 'state');
+process.env.FLEET_AGENT_STATE_DIR = state;
+fs.mkdirSync(state, { recursive: true });
+after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+const matcher = compileExcludes([]);
+
+function sourceTree(name, files) {
+  const dir = path.join(base, 'sources', name);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [relative, content] of Object.entries(files)) {
+    const target = path.join(dir, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+  }
+  return dir;
+}
+
+function rootFor(name) {
+  return path.join(base, 'roots', name);
+}
+
+function workspaceConfig(name, dir) {
+  return {
+    name,
+    dir,
+    hosts: {},
+    excludes: [],
+    env: {},
+    shell: 'bash',
+    excludeMatcher: matcher,
+    source: 'file',
+  };
+}
+
+function hostFor(root) {
+  return { alias: 'local', ssh: 'local', port: 0, root };
+}
+
+function stateOf(workspaceId) {
+  return path.join(state, workspaceId);
+}
+
+function generationOf(workspaceId) {
+  return JSON.parse(fs.readFileSync(path.join(stateOf(workspaceId), 'state.json'), 'utf8')).generation;
+}
+
+describe('legacy replica state upgrades', { skip: !available && `agent binary not built at ${binary}` }, () => {
+  test('an old-agent workspace with a deleted managed file repairs from the uploaded blob', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-repair';
+    const root = rootFor('legacy-repair');
+    const source = sourceTree('legacy-repair', { 'a.txt': 'from old state\n' });
+    const old = await connectProcess(oldBinary);
+    try {
+      const oldSync = await syncWorkspace(old, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+        owner: 'session:old',
+      });
+      assert.ok(oldSync.generation >= 1);
+    } finally {
+      old.close();
+    }
+    const generation = generationOf(workspaceId);
+    fs.rmSync(path.join(root, 'a.txt'));
+
+    const fresh = await connectProcess(binary);
+    try {
+      const repaired = await syncWorkspace(fresh, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+        owner: 'session:new',
+      });
+      assert.equal(repaired.generation, generation, 'a store repair must not bump the generation');
+      assert.equal(fs.readFileSync(path.join(root, 'a.txt'), 'utf8'), 'from old state\n');
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'journal.json')), false);
+      const executed = await runWorkspace(fresh, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['cat', 'a.txt'],
+        sync: 'never',
+        owner: 'session:new',
+      });
+      assert.equal(executed.state, 'succeeded');
+      assert.equal(executed.exec.stdout.toString('utf8'), 'from old state\n');
+    } finally {
+      fresh.close();
+    }
+  });
+
+  test('a mismatched stat baseline recovers instead of reporting STORE_CORRUPT', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-stat';
+    const root = rootFor('legacy-stat');
+    const source = sourceTree('legacy-stat', { 'a.txt': 'stat baseline\n' });
+    const old = await connectProcess(oldBinary);
+    try {
+      await syncWorkspace(old, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+      });
+    } finally {
+      old.close();
+    }
+    const statFile = path.join(stateOf(workspaceId), 'stat.json');
+    fs.writeFileSync(statFile, JSON.stringify({
+      generation: 999,
+      manifestDigest: `sha256:${'1'.repeat(64)}`,
+      entries: [],
+    }));
+    fs.rmSync(path.join(root, 'a.txt'));
+
+    const fresh = await connectProcess(binary);
+    try {
+      const repaired = await syncWorkspace(fresh, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+      });
+      assert.equal(repaired.generation, generationOf(workspaceId));
+      assert.equal(fs.readFileSync(path.join(root, 'a.txt'), 'utf8'), 'stat baseline\n');
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'journal.json')), false);
+    } finally {
+      fresh.close();
+    }
+  });
+
+  test('adopt publishes an identical file and materializes a derived replica', { timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-adopt';
+    const root = rootFor('legacy-adopt');
+    const source = sourceTree('legacy-adopt', {
+      'same.txt': 'identical\n',
+      'new.txt': 'new file\n',
+    });
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'same.txt'), 'identical\n');
+    const client = await connectProcess(binary);
+    try {
+      const adopted = await syncWorkspace(client, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+        owner: 'session:adopt',
+      });
+      assert.ok(adopted.generation >= 1);
+      await openWorkspace(client, workspaceId, root, true);
+      const listed = await poolStatus(client, workspaceId, root);
+      assert.ok(listed);
+      assert.ok(listed.store.manifests >= 1, JSON.stringify(listed.store));
+
+      const holder = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:holder',
+        prefer: 0,
+      });
+      try {
+        const derived = await syncWorkspace(client, matcher, {
+          mode: 'apply',
+          workspaceId,
+          source,
+          root,
+          excludes: [],
+          owner: 'session:derived',
+        });
+        assert.ok(derived.replicaId >= 1);
+        const derivedRoot = `${root}.fleet/replicas/${derived.replicaId}`;
+        assert.equal(fs.readFileSync(path.join(derivedRoot, 'same.txt'), 'utf8'), 'identical\n');
+        assert.equal(fs.readFileSync(path.join(derivedRoot, 'new.txt'), 'utf8'), 'new file\n');
+      } finally {
+        await holder.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('an old adopted workspace publishes its manifest on the first new sync', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-adopt-old';
+    const root = rootFor('legacy-adopt-old');
+    const source = sourceTree('legacy-adopt-old', { 'a.txt': 'old adopt\n' });
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'a.txt'), 'old adopt\n');
+    const old = await connectProcess(oldBinary);
+    try {
+      await syncWorkspace(old, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+      });
+    } finally {
+      old.close();
+    }
+
+    const fresh = await connectProcess(binary);
+    try {
+      const synced = await syncWorkspace(fresh, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+      });
+      await openWorkspace(fresh, workspaceId, root, true);
+      const listed = await poolStatus(fresh, workspaceId, root);
+      assert.ok(listed);
+      assert.ok(listed.store.manifests >= 1, JSON.stringify(listed.store));
+
+      const holder = await acquireClaim(fresh, {
+        workspaceId,
+        root,
+        owner: 'session:holder',
+        prefer: 0,
+      });
+      try {
+        const derived = await syncWorkspace(fresh, matcher, {
+          mode: 'apply',
+          workspaceId,
+          source,
+          root,
+          excludes: [],
+          owner: 'session:derived',
+        });
+        assert.ok(derived.replicaId >= 1);
+        assert.equal(fs.readFileSync(path.join(`${root}.fleet/replicas/${derived.replicaId}`, 'a.txt'), 'utf8'), 'old adopt\n');
+      } finally {
+        await holder.release();
+      }
+    } finally {
+      fresh.close();
+    }
+  });
+
+  test('background sync=never refuses a legacy unpublished manifest', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-unpublished';
+    const root = rootFor('legacy-unpublished');
+    const source = sourceTree('legacy-unpublished', { 'a.txt': 'unpublished\n' });
+    const old = await connectProcess(oldBinary);
+    try {
+      await syncWorkspace(old, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        adopt: true,
+      });
+    } finally {
+      old.close();
+    }
+    const fresh = await connectProcess(binary);
+    try {
+      await assert.rejects(prepareBackgroundRun(fresh, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'],
+        sync: 'never',
+        owner: 'session:background',
+      }), (error) => {
+        assert.equal(error.code, 'STORE_CORRUPT');
+        assert.match(error.message, /run a sync once/);
+        return true;
+      });
+    } finally {
+      fresh.close();
+    }
+  });
+
+  test('old scratch state migrates once for a scratch id', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'scratch-legacy-state';
+    const root = rootFor('scratch-legacy-state');
+    const old = await connectProcess(oldBinary);
+    const first = path.join(base, 'scratch-old.txt');
+    fs.writeFileSync(first, 'old scratch\n');
+    try {
+      await uploadFile(old, {
+        workspaceId,
+        root,
+        path: 'old.txt',
+        source: first,
+      });
+    } finally {
+      old.close();
+    }
+    assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'state.json')), true);
+
+    const fresh = await connectProcess(binary);
+    const second = path.join(base, 'scratch-new.txt');
+    fs.writeFileSync(second, 'new scratch\n');
+    try {
+      await uploadFile(fresh, {
+        workspaceId,
+        root,
+        path: 'new.txt',
+        source: second,
+        unmanaged: true,
+      });
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'state.json')), false);
+      assert.equal(fs.existsSync(path.join(state, `${workspaceId}.managed-legacy`)), true);
+      assert.equal(fs.existsSync(path.join(state, `${workspaceId}.managed-legacy`, 'state.json')), false);
+      const read = await runWorkspace(fresh, workspaceConfig(workspaceId, base), hostFor(root), {
+        argv: ['sh', '-c', 'cat old.txt new.txt'],
+        sync: 'auto',
+        unmanaged: true,
+      });
+      assert.equal(read.state, 'succeeded');
+      assert.equal(read.exec.stdout.toString('utf8'), 'old scratch\nnew scratch\n');
+      const destination = path.join(base, 'scratch-download.txt');
+      const downloaded = await downloadFile(fresh, {
+        workspaceId,
+        root,
+        path: 'new.txt',
+        dest: destination,
+        unmanaged: true,
+        overwrite: true,
+      });
+      assert.equal(fs.readFileSync(destination, 'utf8'), 'new scratch\n');
+      assert.equal(downloaded.replicaId, undefined);
+    } finally {
+      fresh.close();
+    }
+  });
+});
