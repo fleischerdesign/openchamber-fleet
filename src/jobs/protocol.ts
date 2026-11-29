@@ -66,6 +66,12 @@ export interface JobRecord {
   stdoutTail: string;
   stderrTail: string;
   error?: string;
+  /** Manifest pin held by the preparing controller until the supervisor starts the job. */
+  pinId?: string;
+  pinExpiresAt?: number;
+  /** Exhaustion retries while the job waits for a free replica. */
+  requeueCount?: number;
+  lastAttemptAt?: number;
   readonly supervisor: JobSupervisor;
 }
 
@@ -89,6 +95,12 @@ export interface StartRequest {
   readonly owner?: string;
   /** Replica the caller synchronized against. */
   readonly preferReplica?: number;
+  /** Host pool policy for the executing claim. */
+  readonly maxReplicas?: number;
+  readonly idleMs?: number;
+  /** Manifest pin from the preparing claim; released after the job starts. */
+  readonly pinId?: string;
+  readonly pinExpiresAt?: number;
   readonly agentPath: string;
   readonly sshPath?: string;
   readonly sshEnv?: Record<string, string>;
@@ -215,7 +227,11 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && (value.endedAt === undefined || isInteger(value.endedAt))
     && (value.exitCode === undefined || value.exitCode === null || isInteger(value.exitCode))
     && (value.signal === undefined || value.signal === null || isInteger(value.signal))
-    && (value.error === undefined || typeof value.error === 'string');
+    && (value.error === undefined || typeof value.error === 'string')
+    && (value.pinId === undefined || isNonEmptyString(value.pinId))
+    && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
+    && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
+    && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt));
 }
 
 export function isStartRequest(value: unknown): value is StartRequest {
@@ -235,6 +251,10 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && (value.expectedManifestDigest === undefined || isNonEmptyString(value.expectedManifestDigest))
     && (value.owner === undefined || isNonEmptyString(value.owner))
     && (value.preferReplica === undefined || (isInteger(value.preferReplica) && value.preferReplica >= 0))
+    && (value.maxReplicas === undefined || (isInteger(value.maxReplicas) && value.maxReplicas >= 1 && value.maxReplicas <= 16))
+    && (value.idleMs === undefined || (isInteger(value.idleMs) && value.idleMs > 0))
+    && (value.pinId === undefined || isNonEmptyString(value.pinId))
+    && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
     && isNonEmptyString(value.agentPath)
     && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
     && (value.sshEnv === undefined || isEnv(value.sshEnv))

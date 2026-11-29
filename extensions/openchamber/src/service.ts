@@ -21,12 +21,15 @@ import {
   writeRuntimePointer,
   writeServiceHeartbeat,
 } from '../../../src/jobs/paths.js';
-import { replicaState } from '../../../src/status.js';
+import { poolSummary, replicaState } from '../../../src/status.js';
 import { AgentError } from '../../../src/v1/errors.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
+import { supportsReplicaPool } from '../../../src/v1/claim.js';
 import {
   connectSsh,
   inspectRecovery,
+  openWorkspaceReadOnly,
+  poolStatus,
   status,
   syncWorkspace,
 } from '../../../src/v1/operations.js';
@@ -196,7 +199,22 @@ async function refresh(directory: string): Promise<GuestStatusView> {
     const host = config.hosts[alias]!;
     const client = await connectSsh(host, { agentPath: agentPath() });
     try {
-      return { alias, info: await status(client, config.name, host.root) };
+      const info = await status(client, config.name, host.root);
+      const supported = supportsReplicaPool(client);
+      let pool = null;
+      if (supported) {
+        try {
+          await openWorkspaceReadOnly(client, config.name, host.root);
+        } catch {
+          // Status remains useful without pool detail.
+        }
+        try {
+          pool = await poolStatus(client, config.name, host.root);
+        } catch {
+          // A replica.list failure must not turn the host row into an error.
+        }
+      }
+      return { alias, info, summary: poolSummary({ supported, pool }) };
     } finally {
       client.close();
     }
@@ -213,6 +231,16 @@ async function refresh(directory: string): Promise<GuestStatusView> {
         dot: state.tone,
         tooltip: state.tooltip,
       });
+      // The host view accepts at most 16 rows. Pool detail is secondary to the
+      // host row, so it is dropped once the view is full.
+      if (result.value.summary.supported && result.value.summary.label !== '' && rows.length < 15) {
+        rows.push({
+          kind: 'note',
+          id: `${alias}:pool`,
+          text: result.value.summary.label,
+          tone: 'muted',
+        });
+      }
     } else {
       const fields = errorFields(result.reason);
       rows.push({

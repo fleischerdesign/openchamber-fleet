@@ -58,13 +58,14 @@ function tool(tools, name) {
 const context = { sessionID: 'ses_test', agent: 'build', messageID: 'msg_test', id: 'call_test' };
 
 describe('OpenCode plugin surface', () => {
-  test('registers the twelve V2 tools with input and output schemas', async () => {
+  test('registers the thirteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
         'fleet_download',
         'fleet_exec',
         'fleet_fetch',
+        'fleet_gc',
         'fleet_hosts',
         'fleet_job_cancel',
         'fleet_job_status',
@@ -80,6 +81,10 @@ describe('OpenCode plugin surface', () => {
         assert.equal(entry.input.additionalProperties, false);
         assert.equal(entry.output.type, 'object');
         assert.equal(typeof entry.execute, 'function');
+      }
+      const statusTool = tool(tools, 'fleet_status');
+      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
+        assert.ok(statusTool.output.properties[key], `fleet_status lacks ${key}`);
       }
     } finally {
       await cleanup();
@@ -223,6 +228,20 @@ describe('OpenCode plugin surface', () => {
       assert.equal(descriptor.root, '~/.cache/openchamber-fleet/plugin-tests');
       assert.equal(descriptor.mode, 'apply');
       assert.equal(descriptor.planToken, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('gc is a dry run unless it is explicitly applied', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(tool(tools, 'fleet_gc').execute({ host: 'node' }, context));
+      assert.equal(permissions[0].action, 'fleet.gc');
+      assert.equal(permissions[0].metadata.dryRun, true);
+      await assert.rejects(tool(tools, 'fleet_gc').execute({ host: 'node', dryRun: false, minAge: '1h' }, context));
+      assert.equal(permissions[1].metadata.dryRun, false);
+      assert.equal(permissions[1].metadata.minAgeMs, 3_600_000);
     } finally {
       await cleanup();
     }

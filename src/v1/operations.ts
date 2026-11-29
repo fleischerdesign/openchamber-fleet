@@ -210,6 +210,9 @@ export interface SyncOptions {
   readonly planToken?: string;
   /** SSH target plus port; binds an approval to the machine. */
   readonly hostIdentity?: string;
+  /** Pool policy for a self-owned claim; a supplied claim already carries one. */
+  readonly maxReplicas?: number;
+  readonly idleMs?: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: SyncProgress) => void | Promise<void>;
 }
@@ -538,6 +541,8 @@ export async function syncWorkspace(
       ...(options.owner === undefined ? {} : { owner: options.owner }),
       operationId: operationId(),
       desiredManifestDigest,
+      ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+      ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       signal: options.signal,
     });
     ownClaim = true;
@@ -912,6 +917,9 @@ export interface ExecOptions {
   readonly owner?: string;
   /** Preferred replica for a self-owned claim (for example the replica just synced). */
   readonly preferReplica?: number;
+  /** Pool policy for a self-owned claim. */
+  readonly maxReplicas?: number;
+  readonly idleMs?: number;
   /** Generation the caller synchronized against; the agent refuses another one. */
   readonly expectedGeneration?: number;
   /** A caller that owns a local lifecycle can refuse the final remote start. */
@@ -984,6 +992,8 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
           ...(options.owner === undefined ? {} : { owner: options.owner }),
           ...(options.preferReplica === undefined ? {} : { prefer: options.preferReplica }),
           ...(options.expectedManifestDigest === undefined ? {} : { desiredManifestDigest: options.expectedManifestDigest }),
+          ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+          ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
           operationId: operationId(),
           signal: options.signal,
         });
@@ -1174,6 +1184,8 @@ export interface UploadOptions {
   readonly expectedDev?: number;
   readonly expectedIno?: number;
   readonly overwrite?: boolean;
+  /** Register the root as unmanaged scratch instead of opening managed state. */
+  readonly unmanaged?: boolean;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: TransferProgress) => void | Promise<void>;
 }
@@ -1184,6 +1196,8 @@ export interface DownloadOptions {
   readonly path: string;
   readonly dest: string;
   readonly overwrite?: boolean;
+  /** Read from unmanaged scratch instead of a managed replica. */
+  readonly unmanaged?: boolean;
   /** Path approved by the permission layer; a later change is refused. */
   readonly expectedTarget?: string;
   readonly expectedParentDev?: number;
@@ -1310,9 +1324,13 @@ export async function uploadFile(client: AgentClient, options: UploadOptions): P
     const digest = await sha256Fd(fd);
     throwIfAborted(options.signal);
     await report(options.onProgress, { phase: 'opening', bytes: 0 });
-    // An upload is a write: scratch has no sync lifecycle, so the agent must
-    // create its root and state before the first file lands.
-    await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
+    // An upload is a write: scratch has no sync lifecycle and no managed state.
+    // Pool agents register it unmanaged; old agents keep the managed-open path.
+    if (options.unmanaged === true && supportsReplicaPool(client)) {
+      await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
+    } else {
+      await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
+    }
     const put = (await client.request('transfer.put', {
       workspaceId: options.workspaceId,
       path: options.path,
@@ -1353,8 +1371,9 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
   if (fs.existsSync(target) && options.overwrite !== true) {
     throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
   }
+  const unmanaged = options.unmanaged === true && supportsReplicaPool(client);
   const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
-  if (probe.state !== 'READY') {
+  if (!unmanaged && probe.state !== 'READY') {
     throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
       state: probe.state,
     });
@@ -1363,7 +1382,11 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
     && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
     throw new AgentError('PATH_UNSAFE', `download parent changed after permission check: ${parentPath}`);
   }
-  await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
+  if (unmanaged) {
+    await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
+  } else {
+    await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
+  }
   const parent = path.dirname(target);
   const temporary = path.join(
     parent,

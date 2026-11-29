@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
+import { AgentError } from '../../dist/v1/errors.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
 
 const roots = [];
@@ -63,8 +64,15 @@ function record(jobId, overrides = {}) {
 }
 
 function fakeExecutor(jobId, pending) {
-  const calls = { connect: 0, start: 0, cancel: 0, close: 0, clientClose: 0, options: null };
-  const client = { close: () => { calls.clientClose += 1; } };
+  const calls = { connect: 0, start: 0, cancel: 0, close: 0, clientClose: 0, options: null, requests: [] };
+  const client = {
+    request: async (method, params) => {
+      calls.requests.push([method, params]);
+      if (method === 'store.unpin') return { released: true };
+      throw new Error(`unexpected ${method}`);
+    },
+    close: () => { calls.clientClose += 1; },
+  };
   const handle = {
     jobId,
     result: pending.promise,
@@ -95,6 +103,10 @@ describe('detached supervisor core', () => {
       expectedManifestDigest: 'sha256:manifest',
       owner: 'session:core',
       preferReplica: 1,
+      maxReplicas: 6,
+      idleMs: 3_600_000,
+      pinId: 'pin-1',
+      pinExpiresAt: 5_000_000,
     }));
     await core.tick();
     await settle();
@@ -102,7 +114,13 @@ describe('detached supervisor core', () => {
     assert.equal(calls.options.expectedManifestDigest, 'sha256:manifest');
     assert.equal(calls.options.owner, 'session:core');
     assert.equal(calls.options.preferReplica, 1);
+    assert.equal(calls.options.maxReplicas, 6);
+    assert.equal(calls.options.idleMs, 3_600_000);
     assert.equal(calls.options.unmanaged, true);
+    assert.deepEqual(
+      calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
+      ['pin-1'],
+    );
     const running = store.readJob(jobId);
     assert.equal(running.state, 'running');
     assert.equal(running.remoteJobId, 'remote-1');
@@ -283,5 +301,174 @@ describe('detached supervisor core', () => {
     pending.resolve({ jobId: 'remote-3', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
     await settle();
     assert.equal(store.readJob(jobId).state, 'interrupted');
+  });
+});
+
+describe('supervisor pool exhaustion retries', () => {
+  function exhaustion(message = 'all replicas are claimed') {
+    return new AgentError('REPLICA_POOL_EXHAUSTED', `${message} (holders: [{"replicaId":0,"owner":"other"}])`, true, {
+      holders: [{ replicaId: 0, owner: 'other' }],
+      maxReplicas: 1,
+    });
+  }
+
+  function requeueHarness({ failures = 2, error = exhaustion(), pin = true } = {}) {
+    const store = new JobStore(root());
+    store.ensure();
+    let now = 1_000_000;
+    const calls = { start: 0, options: null, requests: [], connect: 0 };
+    const pending = deferred();
+    const client = {
+      request: async (method, params) => {
+        calls.requests.push([method, params]);
+        if (method === 'store.unpin') return { released: true };
+        throw new Error(`unexpected ${method}`);
+      },
+      close() {},
+    };
+    const handle = {
+      jobId: 'remote-requeue',
+      result: pending.promise,
+      cancel: async () => {},
+      close: () => {},
+    };
+    const executor = {
+      connect: async () => { calls.connect += 1; return client; },
+      start: async (_client, options) => {
+        calls.start += 1;
+        calls.options = options;
+        if (calls.start <= failures) throw error;
+        return handle;
+      },
+    };
+    const core = new SupervisorCore({
+      store,
+      instance: 'inst',
+      startedAt: 1,
+      version: 'test',
+      executor,
+      now: () => now,
+    });
+    const jobId = 'job-aaaaaaaaaaaaaaaaaaaaaaaa';
+    store.createRequest(request(jobId, {
+      requestedAt: now,
+      pinId: pin ? 'pin-requeue' : undefined,
+      maxReplicas: 2,
+      idleMs: 7_200_000,
+    }));
+    return {
+      store,
+      calls,
+      core,
+      jobId,
+      pending,
+      advance: (ms) => { now += ms; },
+      now: () => now,
+    };
+  }
+
+  test('retries with backoff and reaches running without a terminal failure', async () => {
+    const harness = requeueHarness({ failures: 2 });
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 1);
+    assert.equal(harness.store.readJob(harness.jobId).state, 'queued');
+    assert.equal(harness.store.readJob(harness.jobId).requeueCount, 1);
+    assert.equal(harness.calls.requests.some(([method]) => method === 'store.unpin'), false);
+
+    harness.advance(999);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 1, 'the first backoff has not elapsed');
+
+    harness.advance(1);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 2);
+    assert.equal(harness.store.readJob(harness.jobId).requeueCount, 2);
+
+    harness.advance(1_999);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 2, 'the second backoff has not elapsed');
+
+    harness.advance(1);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 3);
+    const running = harness.store.readJob(harness.jobId);
+    assert.equal(running.state, 'running');
+    assert.equal(running.requeueCount, 2);
+    assert.equal(harness.calls.options.maxReplicas, 2);
+    assert.equal(harness.calls.options.idleMs, 7_200_000);
+    assert.deepEqual(
+      harness.calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
+      ['pin-requeue'],
+    );
+
+    harness.pending.resolve({
+      jobId: 'remote-requeue',
+      state: 'succeeded',
+      exitCode: 0,
+      signal: null,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+    });
+    await settle();
+    assert.equal(harness.store.readJob(harness.jobId).state, 'succeeded');
+  });
+
+  test('the retry window expires into a failure with the holders text', async () => {
+    const harness = requeueHarness({ failures: 99 });
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.store.readJob(harness.jobId).state, 'queued');
+    harness.advance(10 * 60 * 1000);
+    await harness.core.tick();
+    await settle();
+    const failed = harness.store.readJob(harness.jobId);
+    assert.equal(failed.state, 'failed');
+    assert.equal(typeof failed.endedAt, 'number');
+    assert.match(failed.error, /holders/);
+    assert.equal(harness.calls.start, 1, 'the deadline must not start another attempt');
+    assert.deepEqual(
+      harness.calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
+      ['pin-requeue'],
+    );
+  });
+
+  test('cancelling during backoff marks the job cancelled and unpins', async () => {
+    const harness = requeueHarness({ failures: 99 });
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.store.readJob(harness.jobId).state, 'queued');
+    harness.store.writeCancel(harness.jobId);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.store.readJob(harness.jobId).state, 'cancelled');
+    assert.equal(harness.store.listCancelIds().length, 0);
+    assert.deepEqual(
+      harness.calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
+      ['pin-requeue'],
+    );
+    harness.advance(30_000);
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 1, 'a cancelled job must not be retried');
+  });
+
+  test('other agent errors fail immediately and unpin', async () => {
+    const harness = requeueHarness({ failures: 1, error: new AgentError('BLOB_MISSING', 'blob is missing') });
+    await harness.core.tick();
+    await settle();
+    assert.equal(harness.calls.start, 1);
+    const failed = harness.store.readJob(harness.jobId);
+    assert.equal(failed.state, 'failed');
+    assert.match(failed.error, /blob is missing/);
+    assert.equal(failed.requeueCount, undefined);
+    assert.deepEqual(
+      harness.calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),
+      ['pin-requeue'],
+    );
   });
 });

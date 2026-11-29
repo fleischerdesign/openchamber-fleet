@@ -2,6 +2,7 @@
 
 import type { HostConfig, WorkspaceConfig } from '../config.js';
 import { AgentError } from '../v1/errors.js';
+import { connectSsh, unpinManifest } from '../v1/operations.js';
 import { FleetJobRegistry, type JobExecutor, type StartJobInput } from './jobs.js';
 import { SupervisedJobRegistry, type SupervisedJobOptions } from './supervised.js';
 import type { PluginContext, StoredJob } from './types.js';
@@ -11,11 +12,14 @@ export interface BackgroundJobsOptions {
   readonly supervised?: SupervisedJobRegistry;
   readonly supervisedOptions?: SupervisedJobOptions;
   readonly executor?: JobExecutor;
+  /** Connection used only to release a preparatory manifest pin; tests inject it. */
+  readonly connect?: typeof connectSsh;
 }
 
 export class BackgroundJobs {
   private readonly inProcess: FleetJobRegistry;
   private readonly supervised: SupervisedJobRegistry;
+  private readonly connect: typeof connectSsh;
   private readonly deletion = new AbortController();
 
   constructor(
@@ -25,12 +29,38 @@ export class BackgroundJobs {
   ) {
     this.inProcess = options.inProcess ?? new FleetJobRegistry(ctx, agentPath, options.executor);
     this.supervised = options.supervised ?? new SupervisedJobRegistry(ctx, options.supervisedOptions);
+    this.connect = options.connect ?? connectSsh;
   }
 
   async start(input: StartJobInput): Promise<StoredJob> {
-    const detached = await this.supervised.start(input);
+    let detached: StoredJob | null;
+    try {
+      detached = await this.supervised.start(input);
+    } catch (error) {
+      // The pin belongs to the controller path that will not run now; the caller
+      // still sees the original supervisor error.
+      await this.releasePin(input);
+      throw error;
+    }
     if (detached) return detached;
+    // The runtime-bound path claims immediately, so the preparatory pin is no
+    // longer needed; an in-process job never waits in a detached queue.
+    await this.releasePin(input);
     return this.inProcess.start(input);
+  }
+
+  private async releasePin(input: StartJobInput): Promise<void> {
+    if (input.pinId === undefined) return;
+    try {
+      const client = await this.connect(input.host, { agentPath: input.agentPath });
+      try {
+        await unpinManifest(client, { workspaceId: input.config.name, pinId: input.pinId });
+      } finally {
+        client.close();
+      }
+    } catch {
+      // Best effort: the pin expires on its own and must not change the job outcome.
+    }
   }
 
   async status(jobId: string, sessionID: string): Promise<StoredJob | null> {

@@ -15,6 +15,93 @@ export interface ReplicaState {
   readonly tooltip: string;
 }
 
+export interface PoolReplicaSummary {
+  readonly replicaId: number;
+  readonly root: string;
+  readonly state: 'FREE' | 'HELD' | 'SYNCING' | 'STALE';
+  readonly generation: number;
+  readonly manifestDigest: string;
+  readonly owner?: string;
+  readonly lastOwner?: string;
+  readonly lastUsedAt: number;
+  readonly journalPhase?: string;
+  readonly entries: number;
+}
+
+export interface PoolStoreSummary {
+  readonly blobs: number;
+  readonly bytes: number;
+  readonly manifests: number;
+}
+
+export interface PoolSummaryInput {
+  readonly supported: boolean;
+  readonly pool: {
+    readonly replicas: readonly PoolReplicaSummary[];
+    readonly store: PoolStoreSummary;
+    readonly maxReplicas: number;
+    readonly idleMs: number;
+  } | null;
+}
+
+export interface PoolSummary {
+  readonly supported: boolean;
+  readonly total: number;
+  readonly held: number;
+  /** One-line detail for a host row; empty when the agent has no replica pool. */
+  readonly label: string;
+  readonly maxReplicas: number | null;
+  readonly idleMs: number | null;
+  readonly replicas: readonly PoolReplicaSummary[];
+  readonly store: PoolStoreSummary | null;
+}
+
+function formatPoolBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units: ReadonlyArray<[string, number]> = [
+    ['TB', 1024 ** 4],
+    ['GB', 1024 ** 3],
+    ['MB', 1024 ** 2],
+    ['KB', 1024],
+  ];
+  for (const [unit, size] of units) {
+    if (bytes >= size) {
+      const value = bytes / size;
+      return `${value.toFixed(1).replace(/\.0$/, '')} ${unit}`;
+    }
+  }
+  return `${bytes} B`;
+}
+
+/** Summarize a replica list for status lines; an unsupported agent keeps every pool field empty. */
+export function poolSummary(input: PoolSummaryInput): PoolSummary {
+  if (!input.supported || input.pool === null) {
+    return {
+      supported: false,
+      total: 0,
+      held: 0,
+      label: '',
+      maxReplicas: null,
+      idleMs: null,
+      replicas: [],
+      store: null,
+    };
+  }
+  const replicas = input.pool.replicas.map((replica) => ({ ...replica }));
+  const held = replicas.filter((replica) => replica.state === 'HELD' || replica.state === 'SYNCING').length;
+  const store = { ...input.pool.store };
+  return {
+    supported: true,
+    total: replicas.length,
+    held,
+    label: `${replicas.length} replica${replicas.length === 1 ? '' : 's'} · ${held} held · ${formatPoolBytes(store.bytes)} store`,
+    maxReplicas: input.pool.maxReplicas,
+    idleMs: input.pool.idleMs,
+    replicas,
+    store,
+  };
+}
+
 export function replicaState(input: ReplicaStateInput): ReplicaState {
   if (input.recovery === true) {
     return {

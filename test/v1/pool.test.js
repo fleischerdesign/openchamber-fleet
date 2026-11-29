@@ -5,7 +5,17 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
 import { acquireClaim, supportsReplicaPool } from '../../dist/v1/claim.js';
-import { connectProcess, openWorkspace, poolStatus, syncWorkspace } from '../../dist/v1/operations.js';
+import {
+  connectProcess,
+  downloadFile,
+  openWorkspace,
+  pinManifest,
+  poolStatus,
+  storeGc,
+  syncWorkspace,
+  unpinManifest,
+  uploadFile,
+} from '../../dist/v1/operations.js';
 import { scanWorkspace } from '../../dist/v1/workspace.js';
 import { runWorkspace } from '../../dist/run.js';
 
@@ -378,6 +388,111 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       assert.equal(result.exec.stdout.toString('utf8'), 'scratch-ok');
       assert.equal(result.sync, null);
       assert.equal(fs.existsSync(path.join(state, workspaceId, 'state.json')), false);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('scratch upload and download use the unmanaged root without a claim', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pool-scratch-transfer';
+    const root = rootFor('scratch-transfer');
+    const local = path.join(base, 'scratch-input.txt');
+    fs.writeFileSync(local, 'uploaded through scratch\n');
+    const client = await connectProcess(binary);
+    try {
+      const uploaded = await uploadFile(client, {
+        workspaceId,
+        root,
+        path: 'input.txt',
+        source: local,
+        unmanaged: true,
+      });
+      assert.equal(uploaded.bytes, fs.statSync(local).size);
+
+      const read = await runWorkspace(client, workspaceConfig(workspaceId, base), hostFor(root), {
+        argv: ['cat', 'input.txt'],
+        sync: 'auto',
+        owner: 'session:scratch-transfer',
+        unmanaged: true,
+      });
+      assert.equal(read.state, 'succeeded');
+      assert.equal(read.exec.stdout.toString('utf8'), 'uploaded through scratch\n');
+
+      const written = await runWorkspace(client, workspaceConfig(workspaceId, base), hostFor(root), {
+        argv: ['sh', '-c', 'printf "from the scratch command\\n" > out.txt'],
+        sync: 'auto',
+        owner: 'session:scratch-transfer',
+        unmanaged: true,
+      });
+      assert.equal(written.state, 'succeeded');
+
+      const destination = path.join(base, 'scratch-output.txt');
+      const downloaded = await downloadFile(client, {
+        workspaceId,
+        root,
+        path: 'out.txt',
+        dest: destination,
+        unmanaged: true,
+        overwrite: true,
+      });
+      assert.equal(downloaded.file, destination);
+      assert.equal(fs.readFileSync(destination, 'utf8'), 'from the scratch command\n');
+      assert.equal(fs.existsSync(path.join(state, workspaceId, 'state.json')), false);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a pinned manifest survives store.gc until it is unpinned', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pool-pin-gc';
+    const root = rootFor('pin-gc');
+    const source = sourceTree('pin-gc', { 'file.txt': 'first\n' });
+    const client = await connectProcess(binary);
+    try {
+      const first = await syncWorkspace(client, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        owner: 'session:pin-gc',
+      });
+      assert.ok(first.manifestDigest);
+      const pin = await pinManifest(client, {
+        workspaceId,
+        manifestDigest: first.manifestDigest,
+        ttlMs: 60_000,
+      });
+      fs.writeFileSync(path.join(source, 'file.txt'), 'second\n');
+      await syncWorkspace(client, matcher, {
+        mode: 'apply',
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        owner: 'session:pin-gc',
+      });
+
+      const manifestFile = path.join(
+        state,
+        workspaceId,
+        'manifests',
+        `${first.manifestDigest.replace(/^sha256:/, '')}.json`,
+      );
+      const protectedRun = await storeGc(client, { workspaceId, dryRun: true, minAgeMs: 0 });
+      assert.equal(protectedRun.skipped, false);
+      assert.equal(fs.existsSync(manifestFile), true);
+
+      assert.equal(await unpinManifest(client, { workspaceId, pinId: pin.pinId }), true);
+      const releasedRun = await storeGc(client, { workspaceId, dryRun: true, minAgeMs: 0 });
+      assert.equal(releasedRun.skipped, false);
+      assert.equal(
+        releasedRun.deletedManifests,
+        protectedRun.deletedManifests + 1,
+        JSON.stringify({ protectedRun, releasedRun }),
+      );
+      await storeGc(client, { workspaceId, dryRun: false, minAgeMs: 0 });
+      assert.equal(fs.existsSync(manifestFile), false);
     } finally {
       client.close();
     }

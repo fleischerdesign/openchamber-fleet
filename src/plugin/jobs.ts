@@ -30,6 +30,11 @@ export interface StartJobInput {
   expectedManifestDigest?: string;
   owner?: string;
   preferReplica?: number;
+  maxReplicas?: number;
+  idleMs?: number;
+  /** Manifest pin from the preparing claim; the detached supervisor releases it after start. */
+  pinId?: string;
+  pinExpiresAt?: number;
   startupSignal?: AbortSignal;
   onProgress?: (progress: ExecProgress) => void | Promise<void>;
   agentPath: string;
@@ -117,6 +122,8 @@ export class FleetJobRegistry {
         ...(input.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: input.expectedManifestDigest }),
         ...(input.owner === undefined ? {} : { owner: input.owner }),
         ...(input.preferReplica === undefined ? {} : { preferReplica: input.preferReplica }),
+        ...(input.maxReplicas === undefined ? {} : { maxReplicas: input.maxReplicas }),
+        ...(input.idleMs === undefined ? {} : { idleMs: input.idleMs }),
         ...(input.target === 'scratch' ? { unmanaged: true } : {}),
         signal: startup.signal,
         onProgress: input.onProgress,

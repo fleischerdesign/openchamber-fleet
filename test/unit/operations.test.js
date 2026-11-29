@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { acquireClaim } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -482,5 +483,41 @@ describe('exec failure cleanup', () => {
     await assert.rejects(handle.result, /stream failed/);
     assert.ok(calls.indexOf('exec.cancel') >= 0);
     assert.ok(calls.indexOf('exec.cancel') < calls.indexOf('workspace.release'));
+  });
+});
+
+describe('claim policy', () => {
+  test('maxReplicas and idleMs reach replica.claim', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'replica.claim') {
+          return {
+            claimId: 'claim-1',
+            replicaId: 1,
+            root: '/replica',
+            generation: 3,
+            manifestDigest: 'sha256:m',
+            created: false,
+            verified: false,
+          };
+        }
+        if (method === 'replica.release') return { released: true };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const claim = await acquireClaim(client, {
+      workspaceId: 'policy',
+      root: '/replica',
+      owner: 'session:policy',
+      maxReplicas: 12,
+      idleMs: 3_600_000,
+    });
+    const params = calls.find(([method]) => method === 'replica.claim')[1];
+    assert.equal(params.maxReplicas, 12);
+    assert.equal(params.idleMs, 3_600_000);
+    await claim.release();
   });
 });

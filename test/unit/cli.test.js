@@ -56,6 +56,19 @@ describe('fail-closed command flags', () => {
     assert.match(duplicate.stderr, /more than once/);
   });
 
+  test('gc defaults to dry-run and rejects bad durations before SSH', () => {
+    const { root, configDir } = configured();
+    const badApply = spawnSync(process.execPath, [cli, 'gc', '--host', 'mob', '--apply=false', '--config-dir', configDir], { cwd: root, encoding: 'utf8' });
+    assert.equal(badApply.status, 2);
+    assert.match(badApply.stderr, /--apply is a boolean flag/);
+    const badDuration = spawnSync(process.execPath, [cli, 'gc', '--host', 'mob', '--min-age', 'soon', '--config-dir', configDir], { cwd: root, encoding: 'utf8' });
+    assert.equal(badDuration.status, 2);
+    assert.match(badDuration.stderr, /invalid duration/);
+    const positional = spawnSync(process.execPath, [cli, 'gc', '--host', 'mob', 'unexpected', '--config-dir', configDir], { cwd: root, encoding: 'utf8' });
+    assert.equal(positional.status, 2);
+    assert.match(positional.stderr, /positional/);
+  });
+
   test('run treats --apply=false as invalid instead of falling back to auto', () => {
     const { root, configDir } = configured();
     const result = spawnSync(process.execPath, [cli, 'run', '--host', 'mob', '--apply=false', '--config-dir', configDir, '--', 'true'], { cwd: root, encoding: 'utf8' });
