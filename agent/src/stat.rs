@@ -1,0 +1,242 @@
+//! Per-replica stat cache for cheap drift verification.
+//!
+//! At apply time the agent records `{ino, size, mtime_ns, ctime_ns}` (and the link target for a
+//! symlink) for every managed non-directory entry. Verification is then O(managed paths) of
+//! `lstat` calls and never hashes file content. Directories are not recorded: their mtime changes
+//! whenever a child is created or removed.
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::Manifest;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatEntry {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub ino: u64,
+    pub size: u64,
+    #[serde(rename = "mtimeNs")]
+    pub mtime_ns: i64,
+    #[serde(rename = "ctimeNs")]
+    pub ctime_ns: i64,
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StatCache {
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(rename = "manifestDigest", default)]
+    pub manifest_digest: String,
+    #[serde(default)]
+    pub entries: Vec<StatEntry>,
+}
+
+impl StatCache {
+    /// Whether this cache describes the given committed generation.
+    pub fn describes(&self, generation: u64, manifest_digest: &str) -> bool {
+        self.generation == generation && self.manifest_digest == manifest_digest
+    }
+}
+
+pub fn mtime_ns(metadata: &fs::Metadata) -> i64 {
+    (metadata.mtime() as i128 * 1_000_000_000 + metadata.mtime_nsec() as i128) as i64
+}
+
+pub fn ctime_ns(metadata: &fs::Metadata) -> i64 {
+    (metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128) as i64
+}
+
+/// Record every managed non-directory entry. Directories are intentionally absent.
+pub fn capture(
+    root: &Path,
+    generation: u64,
+    manifest_digest: &str,
+    manifest: &Manifest,
+) -> Result<StatCache, String> {
+    let mut entries = Vec::new();
+    for entry in &manifest.entries {
+        if entry.is_dir() {
+            continue;
+        }
+        let path = root.join(&entry.path);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("cannot stat {}: {error}", entry.path))?;
+        if metadata.file_type().is_symlink() {
+            let link = fs::read_link(&path)
+                .map_err(|error| format!("cannot read link {}: {error}", entry.path))?;
+            entries.push(StatEntry {
+                path: entry.path.clone(),
+                kind: "symlink".into(),
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mtime_ns: mtime_ns(&metadata),
+                ctime_ns: ctime_ns(&metadata),
+                link: Some(link.to_string_lossy().to_string()),
+            });
+        } else {
+            entries.push(StatEntry {
+                path: entry.path.clone(),
+                kind: if metadata.is_file() {
+                    "file".into()
+                } else {
+                    "other".into()
+                },
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mtime_ns: mtime_ns(&metadata),
+                ctime_ns: ctime_ns(&metadata),
+                link: None,
+            });
+        }
+    }
+    Ok(StatCache {
+        generation,
+        manifest_digest: manifest_digest.to_string(),
+        entries,
+    })
+}
+
+pub fn read(path: &Path) -> Option<StatCache> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn write(path: &Path, cache: &StatCache) -> Result<(), String> {
+    crate::workspace::write_json_atomic(path, cache)
+}
+
+/// Return every managed path whose current stat differs from the cache. Directories are checked
+/// for existence and type only. A cache entry for a path that is not in the manifest is ignored.
+pub fn mismatches(
+    root: &Path,
+    manifest: &Manifest,
+    cache: &StatCache,
+) -> Result<Vec<String>, String> {
+    let cached: HashMap<&str, &StatEntry> = cache
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut drift = Vec::new();
+    for entry in &manifest.entries {
+        let target = root.join(&entry.path);
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                drift.push(entry.path.clone());
+                continue;
+            }
+        };
+        if entry.is_dir() {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                drift.push(entry.path.clone());
+            }
+            continue;
+        }
+        let Some(previous) = cached.get(entry.path.as_str()) else {
+            drift.push(entry.path.clone());
+            continue;
+        };
+        if entry.is_symlink() {
+            if !metadata.file_type().is_symlink() {
+                drift.push(entry.path.clone());
+                continue;
+            }
+            let Ok(link) = fs::read_link(&target) else {
+                drift.push(entry.path.clone());
+                continue;
+            };
+            let link = link.to_string_lossy().to_string();
+            if previous.kind != "symlink"
+                || previous.link.as_deref() != Some(link.as_str())
+                || entry.link.as_deref() != Some(link.as_str())
+            {
+                drift.push(entry.path.clone());
+            }
+            continue;
+        }
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            drift.push(entry.path.clone());
+            continue;
+        }
+        if previous.kind != "file"
+            || previous.ino != metadata.ino()
+            || previous.size != metadata.len()
+            || previous.mtime_ns != mtime_ns(&metadata)
+            || previous.ctime_ns != ctime_ns(&metadata)
+        {
+            drift.push(entry.path.clone());
+        }
+    }
+    Ok(drift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{sha256_hex, Entry};
+    use std::io::Write;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("fleet-agent-stat-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn file_entry(path: &str, content: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: "file".into(),
+            mode: "0644".into(),
+            size: content.len() as u64,
+            mtime_ms: 0,
+            digest: Some(format!("sha256:{}", sha256_hex(content.as_bytes()))),
+            link: None,
+        }
+    }
+
+    #[test]
+    fn capture_and_verify_detects_changes() {
+        let root = temp("verify");
+        fs::write(root.join("a.txt"), b"one").unwrap();
+        let manifest = Manifest::from_entries(vec![file_entry("a.txt", "one")]).unwrap();
+        let cache = capture(&root, 1, &manifest.digest, &manifest).unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(mismatches(&root, &manifest, &cache).unwrap().is_empty());
+
+        // A content change with the same size still changes ctime/mtime.
+        fs::write(root.join("a.txt"), b"two").unwrap();
+        let drift = mismatches(&root, &manifest, &cache).unwrap();
+        assert_eq!(drift, vec!["a.txt".to_string()]);
+
+        // Deleting the file is drift too.
+        fs::remove_file(root.join("a.txt")).unwrap();
+        assert_eq!(
+            mismatches(&root, &manifest, &cache).unwrap(),
+            vec!["a.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn rewritten_identical_content_is_drift() {
+        let root = temp("rewrite");
+        let mut file = fs::File::create(root.join("a.txt")).unwrap();
+        file.write_all(b"same").unwrap();
+        drop(file);
+        let manifest = Manifest::from_entries(vec![file_entry("a.txt", "same")]).unwrap();
+        let cache = capture(&root, 1, &manifest.digest, &manifest).unwrap();
+        // Rewriting the same bytes changes ctime; the stat cache is intentionally strict.
+        fs::write(root.join("a.txt"), b"same").unwrap();
+        assert!(!mismatches(&root, &manifest, &cache).unwrap().is_empty());
+    }
+}

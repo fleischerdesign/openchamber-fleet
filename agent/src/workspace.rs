@@ -13,6 +13,7 @@ use crate::model::{Entry, Manifest};
 
 pub const STATE_DIR_MODE: u32 = 0o700;
 pub const DEFAULT_LEASE_MS: u64 = 300_000;
+pub const REPLICA_STATE_DIR: &str = "replicas";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceState {
@@ -20,6 +21,10 @@ pub struct WorkspaceState {
     pub generation: u64,
     #[serde(rename = "manifestDigest")]
     pub manifest_digest: String,
+    /// Digest of the policy that produced this generation. `None` for a legacy state file; a
+    /// missing value only disables the fast no-op path.
+    #[serde(default, rename = "policyDigest")]
+    pub policy_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,16 +39,132 @@ pub struct LeaseMeta {
     pub expires_at: u64,
 }
 
-pub struct LeaseHandle {
-    pub meta: LeaseMeta,
-    file: File,
-    meta_path: PathBuf,
+/// One materialized tree: replica 0 (the configured root, whose state lives in the workspace
+/// state directory) or a derived replica (`<root>.fleet/replicas/<id>`).
+#[derive(Clone)]
+pub struct Replica {
+    pub workspace_id: String,
+    pub id: u64,
+    pub root: PathBuf,
+    /// Directory holding this replica's `state.json`, `manifest.json`, `journal.json`, `stat.json`
+    /// and claim metadata. Replica 0 uses the workspace state directory itself.
+    pub state: PathBuf,
+    /// The workspace-level content-addressed store (`blobs/`, `manifests/`, `pins/`), shared by
+    /// every replica of the workspace.
+    pub store: PathBuf,
+    pub generation: u64,
+    pub manifest: Manifest,
+    pub policy_digest: Option<String>,
 }
 
-impl LeaseHandle {
-    pub fn release(self) {
-        let _ = fs::remove_file(&self.meta_path);
-        drop(self.file);
+#[allow(dead_code)]
+impl Replica {
+    pub fn state_file(&self) -> PathBuf {
+        self.state.join("state.json")
+    }
+
+    pub fn manifest_file(&self) -> PathBuf {
+        self.state.join("manifest.json")
+    }
+
+    pub fn journal_file(&self) -> PathBuf {
+        self.state.join("journal.json")
+    }
+
+    pub fn stat_file(&self) -> PathBuf {
+        self.state.join("stat.json")
+    }
+
+    pub fn claim_lock(&self) -> PathBuf {
+        if self.id == 0 {
+            self.state.join("lease.lock")
+        } else {
+            self.state.join("claim.lock")
+        }
+    }
+
+    pub fn claim_meta(&self) -> PathBuf {
+        self.state.join("claim.json")
+    }
+
+    pub fn legacy_meta(&self) -> Option<PathBuf> {
+        if self.id == 0 {
+            Some(self.state.join("lease.json"))
+        } else {
+            None
+        }
+    }
+
+    pub fn meta_file(&self) -> PathBuf {
+        if self.id == 0 {
+            self.state.join("pool-meta.json")
+        } else {
+            self.state.join("meta.json")
+        }
+    }
+
+    /// Load a committed snapshot. A derived replica without `state.json` is a fresh, empty
+    /// replica: generation 0 and the empty manifest.
+    pub fn load(
+        workspace_id: &str,
+        id: u64,
+        root: PathBuf,
+        state: PathBuf,
+    ) -> Result<Replica, String> {
+        let store = store_root_for(id, &state);
+        let state_file = state.join("state.json");
+        let manifest_file = state.join("manifest.json");
+        if !state_file.exists() {
+            if id == 0 {
+                return Err(format!("workspace {workspace_id} has no state file"));
+            }
+            return Ok(Replica {
+                workspace_id: workspace_id.to_string(),
+                id,
+                root,
+                state,
+                store,
+                generation: 0,
+                manifest: Manifest::empty(),
+                policy_digest: None,
+            });
+        }
+        let value: WorkspaceState =
+            serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
+                .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+        if !same_root(&value.root, &root) {
+            return Err(format!(
+                "replica {id} of workspace {workspace_id} is registered at {} not {}",
+                value.root,
+                root.display()
+            ));
+        }
+        let manifest: Manifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
+                .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+        Ok(Replica {
+            workspace_id: workspace_id.to_string(),
+            id,
+            root,
+            state,
+            store,
+            generation: value.generation,
+            manifest,
+            policy_digest: value.policy_digest,
+        })
+    }
+
+    pub fn to_state(&self) -> WorkspaceState {
+        WorkspaceState {
+            root: self.root.to_string_lossy().to_string(),
+            generation: self.generation,
+            manifest_digest: self.manifest.digest.clone(),
+            policy_digest: self.policy_digest.clone(),
+        }
+    }
+
+    pub fn is_managed(&self) -> bool {
+        self.state_file().exists()
     }
 }
 
@@ -57,6 +178,101 @@ pub struct Workspace {
     pub recovery: Option<String>,
     /// State at the moment the metadata was read under the registry lock.
     pub state_label: &'static str,
+}
+
+#[allow(dead_code)]
+impl Workspace {
+    pub fn replica0(&self) -> Replica {
+        Replica {
+            workspace_id: self.id.clone(),
+            id: 0,
+            root: self.root.clone(),
+            state: self.state.clone(),
+            store: self.state.clone(),
+            generation: self.generation,
+            manifest: self.manifest.clone(),
+            policy_digest: None,
+        }
+    }
+
+    pub fn replica(&self, id: u64) -> Result<Replica, String> {
+        if id == 0 {
+            return Replica::load(&self.id, 0, self.root.clone(), self.state.clone());
+        }
+        Replica::load(
+            &self.id,
+            id,
+            replica_root(&self.root, id),
+            replica_state(&self.state, id),
+        )
+    }
+}
+
+/// The workspace-level store root for a replica state directory.
+pub fn store_root_for(id: u64, state: &Path) -> PathBuf {
+    if id == 0 {
+        return state.to_path_buf();
+    }
+    state
+        .parent()
+        .and_then(|parent| parent.parent())
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| state.to_path_buf())
+}
+
+/// `<root>.fleet`, the sibling directory that stores derived replica roots. It is never a child
+/// of the managed root, so the managed manifest never sees it.
+pub fn fleet_dir(root: &Path) -> PathBuf {
+    let name = root
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| "workspace".into());
+    root.with_file_name(format!("{name}.fleet"))
+}
+
+pub fn replica_root(root: &Path, id: u64) -> PathBuf {
+    if id == 0 {
+        return root.to_path_buf();
+    }
+    fleet_dir(root).join("replicas").join(id.to_string())
+}
+
+pub fn replica_state(state: &Path, id: u64) -> PathBuf {
+    if id == 0 {
+        return state.to_path_buf();
+    }
+    state.join(REPLICA_STATE_DIR).join(id.to_string())
+}
+
+/// Whether a journal file exists. A journal alone does not mean RECOVERY (see `recovery_for`).
+pub fn journal_exists(state: &Path) -> bool {
+    state.join("journal.json").exists()
+}
+
+/// Probe a claim lock without creating it or waiting. `true` means the replica is free.
+pub fn claim_is_free(lock: &Path) -> bool {
+    if !lock.exists() {
+        return true;
+    }
+    let Ok(file) = OpenOptions::new().read(true).open(lock) else {
+        // A file we cannot open is not safe to select; report it as held so selection moves on.
+        return false;
+    };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if result == 0 {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// S7: a journal alone never means RECOVERY. A journal with a free claim is stale (STALE); a
+/// journal with a held claim is a live sync (SYNCING).
+pub fn recovery_for(state: &Path, claim_lock: &Path) -> bool {
+    journal_exists(state) && claim_is_free(claim_lock)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +290,7 @@ pub struct Registry {
     workspaces: HashMap<String, Workspace>,
 }
 
+#[allow(dead_code)]
 impl Registry {
     pub fn get(&self, id: &str) -> Option<&Workspace> {
         self.workspaces.get(id)
@@ -225,6 +442,119 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
     let base = state_root();
     let entries = match fs::read_dir(&base) {
         Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            assert_fleet_dir_safe(root)?;
+            return Ok(());
+        }
+        Err(error) => return Err(io_message(error)),
+    };
+    let our_fleet = fleet_dir(root);
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("WORKSPACE_ROOT_CONFLICT cannot read the workspace registry: {error}")
+        })?;
+        let other = entry.file_name().to_string_lossy().to_string();
+        if other == id || !entry.path().is_dir() {
+            continue;
+        }
+        let state_file = entry.path().join("state.json");
+        if !state_file.exists() {
+            continue;
+        }
+        let text = fs::read_to_string(&state_file).map_err(|error| {
+            format!(
+                "WORKSPACE_ROOT_CONFLICT cannot verify workspace {other} at {}: {error}",
+                state_file.display()
+            )
+        })?;
+        let value = serde_json::from_str::<WorkspaceState>(&text).map_err(|error| {
+            format!(
+                "WORKSPACE_ROOT_CONFLICT workspace {other} has a corrupt state file {}: {error}",
+                state_file.display()
+            )
+        })?;
+        let other_root = canonicalize_lenient(Path::new(&value.root))?;
+        let other_fleet = fleet_dir(&other_root);
+        let overlaps = |left: &Path, right: &Path| {
+            left == right || left.starts_with(right) || right.starts_with(left)
+        };
+        if overlaps(root, &other_root)
+            || overlaps(&our_fleet, &other_root)
+            || overlaps(root, &other_fleet)
+            || overlaps(&our_fleet, &other_fleet)
+        {
+            return Err(format!(
+                "WORKSPACE_ROOT_CONFLICT root {} overlaps workspace {other} at {}; use a distinct, non-nested root per workspace",
+                root.display(),
+                other_root.display()
+            ));
+        }
+    }
+    assert_fleet_dir_safe(root)?;
+    Ok(())
+}
+
+/// The derived-replica directory is a sibling of the managed root. It must be a real directory,
+/// never a symlink: a symlinked `.fleet` would let derived replicas escape the root guard.
+pub fn assert_fleet_dir_safe(root: &Path) -> Result<(), String> {
+    let fleet = fleet_dir(root);
+    match fs::symlink_metadata(&fleet) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "WORKSPACE_ROOT_CONFLICT replica directory {} must not be a symlink",
+                    fleet.display()
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "WORKSPACE_ROOT_CONFLICT replica directory {} is not a directory",
+                    fleet.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_message(error)),
+    }
+    for child in ["replicas", "trash"] {
+        let path = fleet.join(child);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(format!(
+                        "WORKSPACE_ROOT_CONFLICT replica directory {} must be a real directory",
+                        path.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_message(error)),
+        }
+    }
+    Ok(())
+}
+
+/// A derived replica root must not overlap another workspace's real root, its `.fleet`, or the
+/// workspace's own root.
+pub fn assert_replica_root_available(
+    id: &str,
+    root: &Path,
+    replica_root: &Path,
+) -> Result<(), String> {
+    let our_root = canonicalize_lenient(root)?;
+    if replica_root == our_root
+        || replica_root.starts_with(&our_root)
+        || our_root.starts_with(replica_root)
+    {
+        return Err(format!(
+            "WORKSPACE_ROOT_CONFLICT replica root {} collides with workspace {id} at {}",
+            replica_root.display(),
+            our_root.display()
+        ));
+    }
+    let base = state_root();
+    let entries = match fs::read_dir(&base) {
+        Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io_message(error)),
     };
@@ -253,13 +583,17 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             )
         })?;
         let other_root = canonicalize_lenient(Path::new(&value.root))?;
-        if same_root(&value.root, root)
-            || root.starts_with(&other_root)
-            || other_root.starts_with(root)
+        let other_fleet = fleet_dir(&other_root);
+        if replica_root == other_root
+            || replica_root.starts_with(&other_root)
+            || other_root.starts_with(replica_root)
+            || replica_root == other_fleet
+            || replica_root.starts_with(&other_fleet)
+            || other_fleet.starts_with(replica_root)
         {
             return Err(format!(
-                "WORKSPACE_ROOT_CONFLICT root {} overlaps workspace {other} at {}; use a distinct, non-nested root per workspace",
-                root.display(),
+                "WORKSPACE_ROOT_CONFLICT replica root {} collides with workspace {other} at {}",
+                replica_root.display(),
                 other_root.display()
             ));
         }
@@ -279,6 +613,7 @@ pub fn state_root() -> PathBuf {
 
 /// Refresh a workspace from disk after its lease was acquired, so the caller
 /// reads the generation and journal under the lease rather than a stale cache.
+#[allow(dead_code)]
 pub fn reload_workspace(workspace: &mut Workspace) -> Result<(), String> {
     let _lock = registry_lock()?;
     reload_workspace_unlocked(workspace)
@@ -302,16 +637,9 @@ pub(crate) fn reload_workspace_unlocked(workspace: &mut Workspace) -> Result<(),
     workspace.manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
             .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
-    workspace.recovery = if workspace.state.join("journal.json").exists() {
-        Some("applying".into())
-    } else {
-        None
-    };
-    workspace.state_label = if workspace.recovery.is_some() {
-        "RECOVERY"
-    } else {
-        "READY"
-    };
+    let stale = recovery_for(&workspace.state, &workspace.state.join("lease.lock"));
+    workspace.recovery = if stale { Some("applying".into()) } else { None };
+    workspace.state_label = if stale { "RECOVERY" } else { "READY" };
     Ok(())
 }
 
@@ -324,8 +652,6 @@ pub fn probe_workspace(id: &str, root_input: &str) -> Result<WorkspaceProbe, Str
     let state = state_root().join(id);
     let state_file = state.join("state.json");
     let manifest_file = state.join("manifest.json");
-    let journal_file = state.join("journal.json");
-
     if !state_file.exists() {
         return Ok(WorkspaceProbe {
             state: if root.exists() { "UNMANAGED" } else { "ABSENT" },
@@ -349,16 +675,14 @@ pub fn probe_workspace(id: &str, root_input: &str) -> Result<WorkspaceProbe, Str
     let manifest: Manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
             .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+    // S7: a held journal is a live sync, not a crash. Only a journal with a free claim is RECOVERY.
+    let recovery = recovery_for(&state, &state.join("lease.lock"));
     Ok(WorkspaceProbe {
-        state: if journal_file.exists() {
-            "RECOVERY"
-        } else {
-            "READY"
-        },
+        state: if recovery { "RECOVERY" } else { "READY" },
         root: root.to_string_lossy().to_string(),
         generation: value.generation,
         manifest_digest: manifest.digest,
-        recovery: journal_file.exists(),
+        recovery,
     })
 }
 
@@ -460,25 +784,21 @@ pub fn open_workspace(
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
                 .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
-        let recovery = if journal_file.exists() {
+        // Backfill the legacy manifest into the content-addressed store when all its blobs exist.
+        // Failure to backfill is not an error: the next sync republishes it.
+        let _ = crate::store::backfill(&state, &manifest);
+        let stale_journal = recovery_for(&state, &state.join("lease.lock"));
+        let recovery = if stale_journal {
             Some(fs::read_to_string(&journal_file).map_err(io_message)?)
         } else {
             None
         };
         expected_matches(
-            if recovery.is_some() {
-                "RECOVERY"
-            } else {
-                "READY"
-            },
+            if stale_journal { "RECOVERY" } else { "READY" },
             &manifest.digest,
             &root,
         )?;
-        let state_label = if recovery.is_some() {
-            "RECOVERY"
-        } else {
-            "READY"
-        };
+        let state_label = if stale_journal { "RECOVERY" } else { "READY" };
         return Ok(Workspace {
             id: id.to_string(),
             root,
@@ -525,11 +845,13 @@ pub fn open_workspace(
         root: root.to_string_lossy().to_string(),
         generation: 0,
         manifest_digest: manifest.digest.clone(),
+        policy_digest: None,
     };
     // The manifest is published before the state file. A crash between the
     // two leaves an unmanaged root, never a state file without a manifest.
     write_json_atomic(&manifest_file, &manifest)?;
     write_json_atomic(&state_file, &value)?;
+    let _ = crate::store::backfill(&state, &manifest);
     Ok(Workspace {
         id: id.to_string(),
         root,
@@ -582,16 +904,13 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
     let manifest: Manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
             .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
-    let recovery = if journal_file.exists() {
+    let stale_journal = recovery_for(&state, &state.join("lease.lock"));
+    let recovery = if stale_journal {
         Some(fs::read_to_string(&journal_file).map_err(io_message)?)
     } else {
         None
     };
-    let state_label = if recovery.is_some() {
-        "RECOVERY"
-    } else {
-        "READY"
-    };
+    let state_label = if stale_journal { "RECOVERY" } else { "READY" };
     Ok(Workspace {
         id: id.to_string(),
         root,
@@ -603,43 +922,25 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
     })
 }
 
-/// Take the exclusive node lease. `flock` is released by the kernel when the process dies.
-pub fn acquire_lease(
-    state: &Path,
-    operation_id: &str,
-    connection_id: &str,
-    ttl_ms: u64,
-) -> Result<LeaseHandle, String> {
-    ensure_dir(state)?;
-    let lock_path = state.join("lease.lock");
-    let meta_path = state.join("lease.json");
+/// Take an exclusive claim lock. `flock` is released by the kernel when the process dies.
+/// Replica 0's lock is the legacy `lease.lock`, so old and new controllers contend on the same
+/// primitive.
+pub fn acquire_claim_lock(lock_path: &Path) -> Result<File, String> {
+    if let Some(parent) = lock_path.parent() {
+        ensure_dir(parent)?;
+    }
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(&lock_path)
+        .open(lock_path)
         .map_err(io_message)?;
+    let _ = set_mode(lock_path, 0o600);
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result != 0 {
-        let holder = fs::read_to_string(&meta_path).unwrap_or_default();
-        return Err(format!("WORKSPACE_BUSY {holder}"));
+        return Err("claim is held".into());
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0);
-    let meta = LeaseMeta {
-        operation_id: operation_id.to_string(),
-        connection_id: connection_id.to_string(),
-        acquired_at: now,
-        expires_at: now.saturating_add(ttl_ms),
-    };
-    write_json_atomic(&meta_path, &meta)?;
-    Ok(LeaseHandle {
-        meta,
-        file,
-        meta_path,
-    })
+    Ok(file)
 }
 
 pub fn write_json_atomic<T: Serialize>(file: &Path, value: &T) -> Result<(), String> {
@@ -766,4 +1067,38 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
 
 fn io_message(error: io::Error) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_state(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "fleet-agent-workspace-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn journal_liveness_depends_on_the_claim_lock() {
+        let state = temp_state("liveness");
+        fs::write(state.join("journal.json"), "{\"phase\":\"planned\"}").unwrap();
+        let lock = state.join("lease.lock");
+        assert!(recovery_for(&state, &lock));
+        let held = acquire_claim_lock(&lock).unwrap();
+        assert!(!recovery_for(&state, &lock));
+        drop(held);
+        assert!(recovery_for(&state, &lock));
+    }
+
+    #[test]
+    fn a_missing_claim_lock_is_free() {
+        let state = temp_state("missing-lock");
+        assert!(claim_is_free(&state.join("lease.lock")));
+    }
 }

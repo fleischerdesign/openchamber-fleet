@@ -7,8 +7,11 @@ mod exec;
 mod frame;
 mod identity;
 mod model;
+mod pool;
 mod rpc;
 mod session;
+mod stat;
+mod store;
 mod sync;
 mod workspace;
 

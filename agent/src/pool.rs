@@ -1,0 +1,1388 @@
+//! Replica pool and claims.
+//!
+//! A claim is an exclusive `flock` on one replica's claim file, bound to the connection. A
+//! contended replica is never waited for: the selector moves to another free replica, creates one
+//! below the pool policy, or fails with `REPLICA_POOL_EXHAUSTED` and the current holders.
+//!
+//! Replica 0 is the configured/adopted root and uses the legacy `lease.lock`, so an old controller
+//! and a new controller contend on the same primitive. Replicas 1..N-1 are roots below
+//! `<root>.fleet/replicas/<id>` and state below `<state>/<ws>/replicas/<id>`.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::model::Manifest;
+use crate::sync;
+use crate::workspace::{self, Replica, Workspace};
+
+pub const DEFAULT_MAX_REPLICAS: u64 = 4;
+pub const HARD_MAX_REPLICAS: u64 = 16;
+pub const DEFAULT_REPLICA_IDLE_HOURS: u64 = 168;
+pub const DEFAULT_IDLE_MS: u64 = DEFAULT_REPLICA_IDLE_HOURS * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicaUsage {
+    #[serde(default, rename = "lastOwner")]
+    pub last_owner: Option<String>,
+    #[serde(default, rename = "lastUsedAt")]
+    pub last_used_at: Option<u64>,
+}
+
+impl Default for ReplicaUsage {
+    fn default() -> Self {
+        Self {
+            last_owner: None,
+            last_used_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolPolicy {
+    #[serde(rename = "maxReplicas")]
+    pub max_replicas: u64,
+    #[serde(default, rename = "replicaIdleHours")]
+    pub replica_idle_hours: u64,
+    #[serde(default, rename = "idleMs")]
+    pub idle_ms: Option<u64>,
+    #[serde(default, rename = "replica0")]
+    pub replica0: ReplicaUsage,
+}
+
+impl Default for PoolPolicy {
+    fn default() -> Self {
+        Self {
+            max_replicas: DEFAULT_MAX_REPLICAS,
+            replica_idle_hours: DEFAULT_REPLICA_IDLE_HOURS,
+            idle_ms: None,
+            replica0: ReplicaUsage::default(),
+        }
+    }
+}
+
+impl PoolPolicy {
+    pub fn effective_idle_ms(&self) -> u64 {
+        self.idle_ms.unwrap_or_else(|| {
+            if self.replica_idle_hours == 0 {
+                DEFAULT_IDLE_MS
+            } else {
+                self.replica_idle_hours.saturating_mul(60 * 60 * 1000)
+            }
+        })
+    }
+}
+
+fn policy_path(workspace: &Workspace) -> PathBuf {
+    workspace.state.join("pool.json")
+}
+
+pub fn load_policy(workspace: &Workspace) -> PoolPolicy {
+    let Ok(text) = fs::read_to_string(policy_path(workspace)) else {
+        return PoolPolicy::default();
+    };
+    serde_json::from_str::<PoolPolicy>(&text).unwrap_or_default()
+}
+
+fn save_policy_unlocked(workspace: &Workspace, policy: &PoolPolicy) -> Result<(), String> {
+    workspace::write_json_atomic(&policy_path(workspace), policy)
+}
+
+pub fn save_policy(workspace: &Workspace, policy: &PoolPolicy) -> Result<(), String> {
+    let _lock = workspace::registry_lock()?;
+    save_policy_unlocked(workspace, policy)
+}
+
+fn clamp_max(value: u64) -> u64 {
+    value.max(1).min(HARD_MAX_REPLICAS)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReplicaMeta {
+    #[serde(default, rename = "replicaId")]
+    pub replica_id: u64,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: u64,
+    #[serde(default, rename = "lastOwner")]
+    pub last_owner: Option<String>,
+    #[serde(default, rename = "lastUsedAt")]
+    pub last_used_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimMeta {
+    #[serde(rename = "claimId")]
+    pub claim_id: String,
+    #[serde(rename = "workspaceId")]
+    pub workspace_id: String,
+    #[serde(rename = "replicaId")]
+    pub replica_id: u64,
+    #[serde(rename = "operationId")]
+    pub operation_id: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    #[serde(rename = "acquiredAt")]
+    pub acquired_at: u64,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PoolError {
+    pub code: &'static str,
+    pub message: String,
+    pub retryable: bool,
+    pub data: Option<Value>,
+}
+
+impl PoolError {
+    pub fn new(code: &'static str, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable,
+            data: None,
+        }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self::new("INTERNAL", message, false)
+    }
+
+    /// Preserve a known `CODE message` prefix from the sync/store layer instead of flattening it
+    /// to INTERNAL.
+    pub fn from_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let candidate = message.split_whitespace().next().unwrap_or("").to_string();
+        let known = matches!(
+            candidate.as_str(),
+            "BLOB_MISSING"
+                | "BLOB_CORRUPT"
+                | "STORE_CORRUPT"
+                | "PATH_UNSAFE"
+                | "UNSUPPORTED_METADATA"
+                | "DISK_FULL"
+                | "WORKSPACE_ROOT_CONFLICT"
+                | "RECOVERY_REQUIRED"
+                | "INVALID_REQUEST"
+                | "PERMISSION_DENIED"
+                | "RESOURCE_EXHAUSTED"
+                | "GENERATION_MISMATCH"
+                | "MANIFEST_MISMATCH"
+        );
+        if known {
+            Self::new(
+                match candidate.as_str() {
+                    "BLOB_MISSING" => "BLOB_MISSING",
+                    "BLOB_CORRUPT" => "BLOB_CORRUPT",
+                    "STORE_CORRUPT" => "STORE_CORRUPT",
+                    "PATH_UNSAFE" => "PATH_UNSAFE",
+                    "UNSUPPORTED_METADATA" => "UNSUPPORTED_METADATA",
+                    "DISK_FULL" => "DISK_FULL",
+                    "WORKSPACE_ROOT_CONFLICT" => "WORKSPACE_ROOT_CONFLICT",
+                    "RECOVERY_REQUIRED" => "RECOVERY_REQUIRED",
+                    "INVALID_REQUEST" => "INVALID_REQUEST",
+                    "PERMISSION_DENIED" => "PERMISSION_DENIED",
+                    "RESOURCE_EXHAUSTED" => "RESOURCE_EXHAUSTED",
+                    "GENERATION_MISMATCH" => "GENERATION_MISMATCH",
+                    _ => "MANIFEST_MISMATCH",
+                },
+                message,
+                false,
+            )
+        } else {
+            Self::new("INTERNAL", message, false)
+        }
+    }
+}
+
+type PoolResult<T> = Result<T, PoolError>;
+
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct ClaimHandle {
+    pub claim_id: String,
+    pub workspace_id: String,
+    pub replica_id: u64,
+    pub root: PathBuf,
+    pub generation: u64,
+    pub manifest_digest: String,
+    pub created: bool,
+    pub verified: bool,
+    pub expires_at: u64,
+    lock: File,
+    meta_paths: Vec<PathBuf>,
+}
+
+impl Drop for ClaimHandle {
+    fn drop(&mut self) {
+        for path in &self.meta_paths {
+            let _ = fs::remove_file(path);
+        }
+        // `lock` drops after this body: the lock is still held while metadata is removed, so the
+        // next owner cannot have its metadata deleted by us.
+        let _ = &self.lock;
+    }
+}
+
+pub struct ClaimRequest {
+    pub operation_id: String,
+    pub owner: String,
+    pub connection_id: String,
+    pub prefer: Option<u64>,
+    pub desired_manifest_digest: Option<String>,
+    pub max_replicas: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub verify: bool,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn unique(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{prefix}-{nanos:x}{:x}{:x}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+pub fn meta_path(workspace: &Workspace, id: u64) -> PathBuf {
+    workspace::replica_state(&workspace.state, id).join(if id == 0 {
+        "pool-meta.json"
+    } else {
+        "meta.json"
+    })
+}
+
+pub fn read_meta(workspace: &Workspace, id: u64) -> ReplicaMeta {
+    let path = meta_path(workspace, id);
+    if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(meta) = serde_json::from_str::<ReplicaMeta>(&text) {
+            return meta;
+        }
+    }
+    if id == 0 {
+        let policy = load_policy(workspace);
+        return ReplicaMeta {
+            replica_id: 0,
+            root: workspace.root.to_string_lossy().to_string(),
+            created_at: 0,
+            last_owner: policy.replica0.last_owner,
+            last_used_at: policy.replica0.last_used_at,
+        };
+    }
+    let root = workspace::replica_root(&workspace.root, id);
+    let created_at = fs::metadata(workspace::replica_state(&workspace.state, id))
+        .ok()
+        .filter(|_| root.exists())
+        .map(|metadata| metadata.modified().ok())
+        .flatten()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0);
+    ReplicaMeta {
+        replica_id: id,
+        root: root.to_string_lossy().to_string(),
+        created_at,
+        last_owner: None,
+        last_used_at: None,
+    }
+}
+
+fn write_meta_unlocked(workspace: &Workspace, id: u64, meta: &ReplicaMeta) -> Result<(), String> {
+    if id == 0 {
+        let mut policy = load_policy(workspace);
+        policy.replica0 = ReplicaUsage {
+            last_owner: meta.last_owner.clone(),
+            last_used_at: meta.last_used_at,
+        };
+        save_policy_unlocked(workspace, &policy)
+    } else {
+        workspace::write_json_atomic(&meta_path(workspace, id), meta)
+    }
+}
+
+fn claim_meta_paths(workspace: &Workspace, id: u64) -> Vec<PathBuf> {
+    let state = workspace::replica_state(&workspace.state, id);
+    let mut paths = vec![state.join("claim.json")];
+    if id == 0 {
+        paths.push(state.join("lease.json"));
+    }
+    paths
+}
+
+fn read_claim_meta(workspace: &Workspace, id: u64) -> Option<ClaimMeta> {
+    let state = workspace::replica_state(&workspace.state, id);
+    if let Ok(text) = fs::read_to_string(state.join("claim.json")) {
+        if let Ok(meta) = serde_json::from_str::<ClaimMeta>(&text) {
+            return Some(meta);
+        }
+    }
+    if id == 0 {
+        if let Ok(text) = fs::read_to_string(state.join("lease.json")) {
+            if let Ok(meta) = serde_json::from_str::<workspace::LeaseMeta>(&text) {
+                return Some(ClaimMeta {
+                    claim_id: String::new(),
+                    workspace_id: workspace.id.clone(),
+                    replica_id: 0,
+                    operation_id: meta.operation_id,
+                    owner: meta.connection_id,
+                    connection_id: String::new(),
+                    acquired_at: meta.acquired_at,
+                    expires_at: meta.expires_at,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn write_claim_meta(
+    workspace: &Workspace,
+    replica: &Replica,
+    claim_id: &str,
+    request: &ClaimRequest,
+    ttl_ms: u64,
+    now: u64,
+) -> PoolResult<()> {
+    let meta = ClaimMeta {
+        claim_id: claim_id.to_string(),
+        workspace_id: workspace.id.clone(),
+        replica_id: replica.id,
+        operation_id: request.operation_id.clone(),
+        owner: request.owner.clone(),
+        connection_id: request.connection_id.clone(),
+        acquired_at: now,
+        expires_at: now.saturating_add(ttl_ms),
+    };
+    let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+    let state = replica.state.clone();
+    workspace::write_json_atomic(&state.join("claim.json"), &meta).map_err(PoolError::other)?;
+    if replica.id == 0 {
+        let legacy = workspace::LeaseMeta {
+            operation_id: request.operation_id.clone(),
+            connection_id: request.connection_id.clone(),
+            acquired_at: now,
+            expires_at: now.saturating_add(ttl_ms),
+        };
+        workspace::write_json_atomic(&state.join("lease.json"), &legacy)
+            .map_err(PoolError::other)?;
+    }
+    let mut replica_meta = read_meta(workspace, replica.id);
+    replica_meta.replica_id = replica.id;
+    replica_meta.root = replica.root.to_string_lossy().to_string();
+    replica_meta.last_owner = Some(request.owner.clone());
+    replica_meta.last_used_at = Some(now);
+    write_meta_unlocked(workspace, replica.id, &replica_meta).map_err(PoolError::other)
+}
+
+fn mkdir_private(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(workspace::STATE_DIR_MODE))
+        .map_err(|error| error.to_string())
+}
+
+/// Check whether a replica is currently held by any process. The probe does not create the lock
+/// file: a missing lock is free.
+pub fn is_held(workspace: &Workspace, id: u64) -> bool {
+    let lock = workspace::replica_state(&workspace.state, id).join(if id == 0 {
+        "lease.lock"
+    } else {
+        "claim.lock"
+    });
+    !workspace::claim_is_free(&lock)
+}
+
+fn journal_phase(state: &Path) -> Option<String> {
+    let text = fs::read_to_string(state.join("journal.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("phase")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn exists(workspace: &Workspace, id: u64) -> bool {
+    if id == 0 {
+        return workspace.state.join("state.json").exists();
+    }
+    workspace::replica_state(&workspace.state, id).exists()
+}
+
+fn snapshot(workspace: &Workspace, id: u64) -> (String, Option<u64>, Option<String>) {
+    let state = workspace::replica_state(&workspace.state, id);
+    let digest = workspace::Replica::load(
+        &workspace.id,
+        id,
+        workspace::replica_root(&workspace.root, id),
+        state.clone(),
+    )
+    .map(|replica| replica.manifest.digest)
+    .unwrap_or_else(|_| Manifest::empty().digest);
+    let meta = read_meta(workspace, id);
+    (digest, meta.last_used_at, meta.last_owner)
+}
+
+fn ordered_candidates(workspace: &Workspace, request: &ClaimRequest, max: u64) -> Vec<u64> {
+    let mut all: Vec<u64> = Vec::new();
+    for id in 0..max {
+        if exists(workspace, id) {
+            all.push(id);
+        }
+    }
+    let digest_matches: HashSet<u64> = match request.desired_manifest_digest.as_deref() {
+        Some(desired) => all
+            .iter()
+            .copied()
+            .filter(|id| snapshot(workspace, *id).0 == desired)
+            .collect(),
+        None => HashSet::new(),
+    };
+    let affinity: HashSet<u64> = all
+        .iter()
+        .copied()
+        .filter(|id| snapshot(workspace, *id).2.as_deref() == Some(request.owner.as_str()))
+        .collect();
+    let mut mru = all.clone();
+    mru.sort_by_key(|id| std::cmp::Reverse(snapshot(workspace, *id).1.unwrap_or(0)));
+
+    let mut ordered = Vec::new();
+    let push = |id: u64, ordered: &mut Vec<u64>| {
+        if !ordered.contains(&id) {
+            ordered.push(id);
+        }
+    };
+    if let Some(prefer) = request.prefer {
+        if all.contains(&prefer) {
+            push(prefer, &mut ordered);
+        }
+    }
+    for id in all.iter().copied().filter(|id| affinity.contains(id)) {
+        push(id, &mut ordered);
+    }
+    for id in all.iter().copied().filter(|id| digest_matches.contains(id)) {
+        push(id, &mut ordered);
+    }
+    for id in mru {
+        push(id, &mut ordered);
+    }
+    ordered
+}
+
+fn lowest_free_id(workspace: &Workspace, max: u64) -> Option<u64> {
+    (1..max).find(|id| !exists(workspace, *id))
+}
+
+fn count_replicas(workspace: &Workspace, max: u64) -> u64 {
+    (0..max).filter(|id| exists(workspace, *id)).count() as u64
+}
+
+/// Wipe a derived replica's tree and committed state, keeping its claim lock and metadata. Used
+/// when materialization never committed or when healing failed.
+pub fn wipe_replica(workspace: &Workspace, replica: &mut Replica) -> Result<(), String> {
+    if replica.id == 0 {
+        return Err("refusing to wipe replica 0".into());
+    }
+    match fs::symlink_metadata(&replica.root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            for entry in fs::read_dir(&replica.root).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
+                } else {
+                    fs::remove_file(&path).map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        Ok(_) => {
+            fs::remove_file(&replica.root).map_err(|error| error.to_string())?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    mkdir_private(&replica.root)?;
+    for file in [
+        replica.state.join("state.json"),
+        replica.state.join("manifest.json"),
+        replica.state.join("journal.json"),
+        replica.state.join("stat.json"),
+    ] {
+        if file.exists() {
+            let _ = fs::remove_file(file);
+        }
+    }
+    *replica = Replica::load(
+        &workspace.id,
+        replica.id,
+        replica.root.clone(),
+        replica.state.clone(),
+    )?;
+    Ok(())
+}
+
+/// Heal a derived replica under a fresh claim. A journal before `applying` is discarded; an
+/// applying journal resumes forward; a never-committed materialization is wiped. Failure wipes the
+/// replica and starts empty.
+pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), String> {
+    if !replica.state.exists() {
+        mkdir_private(&replica.state)?;
+    }
+    if !replica.root.exists() {
+        return wipe_replica(workspace, replica);
+    }
+    let state_file = replica.state.join("state.json");
+    let manifest_file = replica.state.join("manifest.json");
+    if !state_file.exists() || !manifest_file.exists() {
+        return wipe_replica(workspace, replica);
+    }
+    let journal = replica.state.join("journal.json");
+    if journal.exists() {
+        let Ok(text) = fs::read_to_string(&journal) else {
+            return wipe_replica(workspace, replica);
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            // A corrupt journal cannot be resumed safely.
+            return wipe_replica(workspace, replica);
+        };
+        if value.get("phase").and_then(Value::as_str) == Some("applying") {
+            let mut current = replica.clone();
+            match sync::recover_replica(&mut current) {
+                Ok(()) => {
+                    *replica = current;
+                    return Ok(());
+                }
+                Err(_) => return wipe_replica(workspace, replica),
+            }
+        }
+        let _ = fs::remove_file(&journal);
+    }
+    let stat_path = replica.stat_file();
+    if stat_path.exists() {
+        match crate::stat::read(&stat_path) {
+            Some(cache) if cache.describes(replica.generation, &replica.manifest.digest) => {}
+            _ => return wipe_replica(workspace, replica),
+        }
+    }
+    let mut current = replica.clone();
+    match Replica::load(
+        &workspace.id,
+        current.id,
+        current.root.clone(),
+        current.state.clone(),
+    ) {
+        Ok(loaded) => {
+            current = loaded;
+            *replica = current;
+            Ok(())
+        }
+        Err(_) => wipe_replica(workspace, replica),
+    }
+}
+
+fn acquire(_workspace: &Workspace, replica: &Replica) -> Result<Option<File>, String> {
+    if !replica.state.exists() {
+        mkdir_private(&replica.state)?;
+    }
+    if replica.id != 0 && !replica.root.exists() {
+        mkdir_private(&replica.root)?;
+    }
+    let lock_path = replica.claim_lock();
+    match workspace::acquire_claim_lock(&lock_path) {
+        Ok(file) => Ok(Some(file)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn create_replica_locked(workspace: &Workspace, id: u64) -> Result<(Replica, File), PoolError> {
+    let root = workspace::replica_root(&workspace.root, id);
+    workspace::assert_fleet_dir_safe(&workspace.root).map_err(PoolError::from_message)?;
+    workspace::assert_replica_root_available(&workspace.id, &workspace.root, &root)
+        .map_err(PoolError::from_message)?;
+    mkdir_private(&workspace::fleet_dir(&workspace.root)).map_err(PoolError::other)?;
+    mkdir_private(&workspace::fleet_dir(&workspace.root).join("replicas"))
+        .map_err(PoolError::other)?;
+    mkdir_private(&workspace::replica_state(&workspace.state, id)).map_err(PoolError::other)?;
+    let state_dir = workspace::replica_state(&workspace.state, id);
+    if fs::symlink_metadata(&state_dir)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(PoolError::other(format!(
+            "WORKSPACE_ROOT_CONFLICT replica state {} is a symlink",
+            state_dir.display()
+        )));
+    }
+    mkdir_private(&root).map_err(PoolError::other)?;
+    if fs::symlink_metadata(&root)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(PoolError::other(format!(
+            "WORKSPACE_ROOT_CONFLICT replica root {} is a symlink",
+            root.display()
+        )));
+    }
+    let mut replica = Replica::load(
+        &workspace.id,
+        id,
+        root,
+        workspace::replica_state(&workspace.state, id),
+    )
+    .map_err(PoolError::other)?;
+    let file = acquire(workspace, &replica)
+        .map_err(PoolError::other)?
+        .ok_or_else(|| PoolError::other("a new replica is unexpectedly claimed"))?;
+    wipe_replica(workspace, &mut replica).map_err(PoolError::other)?;
+    let mut meta = read_meta(workspace, id);
+    meta.replica_id = id;
+    meta.root = replica.root.to_string_lossy().to_string();
+    meta.created_at = now_ms();
+    write_meta_unlocked(workspace, id, &meta).map_err(PoolError::other)?;
+    Ok((replica, file))
+}
+
+fn holders(workspace: &Workspace, max: u64) -> Vec<Value> {
+    let mut result = Vec::new();
+    for id in 0..max {
+        if !exists(workspace, id) || !is_held(workspace, id) {
+            continue;
+        }
+        let meta = read_claim_meta(workspace, id);
+        result.push(json!({
+            "replicaId": id,
+            "owner": meta.as_ref().map(|value| value.owner.clone()).unwrap_or_default(),
+            "operationId": meta.as_ref().map(|value| value.operation_id.clone()).unwrap_or_default(),
+            "since": meta.as_ref().map(|value| value.acquired_at).unwrap_or(0),
+        }));
+    }
+    result
+}
+
+/// Select, claim, heal and optionally verify one replica. Never waits for a held replica.
+pub fn claim(
+    workspace: &Workspace,
+    request: &ClaimRequest,
+    policy: PoolPolicy,
+) -> PoolResult<ClaimHandle> {
+    let max = clamp_max(request.max_replicas.unwrap_or(policy.max_replicas));
+    let ttl_ms = workspace::DEFAULT_LEASE_MS;
+    let now = now_ms();
+
+    // S7: a stale replica 0 journal is the workspace's recovery obligation. It is not silently
+    // bypassed by creating derived replicas.
+    if exists(workspace, 0)
+        && workspace::journal_exists(&workspace.state)
+        && workspace::claim_is_free(&workspace.state.join("lease.lock"))
+    {
+        return Err(PoolError::new(
+            "RECOVERY_REQUIRED",
+            "replica 0 has a stale journal; run fleet recover",
+            true,
+        )
+        .with_data(json!({"replicaId": 0})));
+    }
+
+    let ordered = ordered_candidates(workspace, request, max);
+    for id in ordered {
+        let root = workspace::replica_root(&workspace.root, id);
+        let state = workspace::replica_state(&workspace.state, id);
+        let placeholder = Replica {
+            workspace_id: workspace.id.clone(),
+            id,
+            root: root.clone(),
+            state: state.clone(),
+            store: workspace::store_root_for(id, &state),
+            generation: 0,
+            manifest: Manifest::empty(),
+            policy_digest: None,
+        };
+        let Some(file) = acquire(workspace, &placeholder).map_err(PoolError::other)? else {
+            continue;
+        };
+        // Reload under the claim: another process may have committed between candidate
+        // enumeration and our flock.
+        let loaded = Replica::load(&workspace.id, id, root.clone(), state.clone());
+        let mut replica = match loaded {
+            Ok(replica) => replica,
+            Err(_error) if id != 0 => {
+                // A corrupt derived state is a failed materialization: wipe and start empty.
+                let mut empty = Replica {
+                    workspace_id: workspace.id.clone(),
+                    id,
+                    root,
+                    state,
+                    store: workspace::store_root_for(
+                        id,
+                        &workspace::replica_state(&workspace.state, id),
+                    ),
+                    generation: 0,
+                    manifest: Manifest::empty(),
+                    policy_digest: None,
+                };
+                wipe_replica(workspace, &mut empty).map_err(PoolError::from_message)?;
+                empty
+            }
+            Err(error) => {
+                drop(file);
+                return Err(PoolError::other(error));
+            }
+        };
+        if id == 0 {
+            if workspace::journal_exists(&replica.state) {
+                drop(file);
+                return Err(PoolError::new(
+                    "RECOVERY_REQUIRED",
+                    "replica 0 has a stale journal; run fleet recover",
+                    true,
+                )
+                .with_data(json!({"replicaId": 0})));
+            }
+        } else if let Err(error) = heal_derived(workspace, &mut replica) {
+            drop(file);
+            return Err(PoolError::from_message(error));
+        }
+        let mut verified = false;
+        if request.verify {
+            sync::verify_and_repair(&mut replica).map_err(PoolError::from_message)?;
+            verified = true;
+        }
+        let claim_id = unique("claim");
+        write_claim_meta(workspace, &replica, &claim_id, request, ttl_ms, now)?;
+        return Ok(ClaimHandle {
+            claim_id,
+            workspace_id: workspace.id.clone(),
+            replica_id: id,
+            root: replica.root,
+            generation: replica.generation,
+            manifest_digest: replica.manifest.digest,
+            created: false,
+            verified,
+            expires_at: now.saturating_add(ttl_ms),
+            lock: file,
+            meta_paths: claim_meta_paths(workspace, id),
+        });
+    }
+
+    // No existing replica was free. Create below the cap, evicting an idle derived replica first
+    // when the pool is full.
+    let at_cap = count_replicas(workspace, max) >= max;
+    if at_cap {
+        let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+        let policy_with_idle = if request.idle_ms.is_some() {
+            let mut policy = policy.clone();
+            policy.idle_ms = request.idle_ms;
+            policy
+        } else {
+            policy.clone()
+        };
+        evict_idle_unlocked(workspace, &policy_with_idle).map_err(PoolError::other)?;
+    }
+    loop {
+        let create_id = {
+            let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+            lowest_free_id(workspace, max)
+        };
+        let Some(id) = create_id else {
+            break;
+        };
+        let created = {
+            let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+            if exists(workspace, id) {
+                None
+            } else {
+                Some(create_replica_locked(workspace, id)?)
+            }
+        };
+        let Some((mut replica, file)) = created else {
+            continue;
+        };
+        let mut verified = false;
+        if request.verify {
+            sync::verify_and_repair(&mut replica).map_err(PoolError::other)?;
+            verified = true;
+        }
+        let claim_id = unique("claim");
+        write_claim_meta(workspace, &replica, &claim_id, request, ttl_ms, now)?;
+        return Ok(ClaimHandle {
+            claim_id,
+            workspace_id: workspace.id.clone(),
+            replica_id: id,
+            root: replica.root,
+            generation: replica.generation,
+            manifest_digest: replica.manifest.digest,
+            created: true,
+            verified,
+            expires_at: now.saturating_add(ttl_ms),
+            lock: file,
+            meta_paths: claim_meta_paths(workspace, id),
+        });
+    }
+
+    let current_holders = holders(workspace, max);
+    Err(PoolError::new(
+        "REPLICA_POOL_EXHAUSTED",
+        format!("all {max} replicas are claimed by other operations"),
+        true,
+    )
+    .with_data(json!({"holders": current_holders, "maxReplicas": max})))
+}
+
+/// A `WORKSPACE_BUSY` error carrying replica 0's current holder when it is known.
+pub fn busy_error(workspace: &Workspace) -> PoolError {
+    let holder = read_claim_meta(workspace, 0);
+    let text = holder
+        .as_ref()
+        .map(|meta| {
+            serde_json::to_string(&workspace::LeaseMeta {
+                operation_id: meta.operation_id.clone(),
+                connection_id: meta.connection_id.clone(),
+                acquired_at: meta.acquired_at,
+                expires_at: meta.expires_at,
+            })
+            .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    PoolError::new("WORKSPACE_BUSY", text, true).with_data(json!({
+        "replicaId": 0,
+        "owner": holder.as_ref().map(|meta| meta.owner.clone()).unwrap_or_default(),
+        "operationId": holder.as_ref().map(|meta| meta.operation_id.clone()).unwrap_or_default(),
+    }))
+}
+
+/// Legacy `workspace.lease`: always replica 0, on `lease.lock`, with `WORKSPACE_BUSY` on
+/// contention so an old controller sees its original error.
+pub fn claim_replica_zero(
+    workspace: &Workspace,
+    operation_id: &str,
+    owner: &str,
+    connection_id: &str,
+    ttl_ms: u64,
+    allow_journal: bool,
+) -> PoolResult<ClaimHandle> {
+    let state = &workspace.state;
+    mkdir_private(state).map_err(PoolError::other)?;
+    let lock_path = state.join("lease.lock");
+    let file = workspace::acquire_claim_lock(&lock_path).map_err(|_| busy_error(workspace))?;
+    let journal = workspace::journal_exists(state);
+    if journal && !allow_journal {
+        drop(file);
+        return Err(PoolError::new(
+            "RECOVERY_REQUIRED",
+            "workspace has an unfinished transaction",
+            true,
+        ));
+    }
+    if allow_journal && !journal {
+        drop(file);
+        return Err(PoolError::new(
+            "RECOVERY_REQUIRED",
+            "workspace is not in recovery",
+            true,
+        ));
+    }
+    let replica = Replica::load(&workspace.id, 0, workspace.root.clone(), state.clone())
+        .map_err(PoolError::other)?;
+    let now = now_ms();
+    let claim_id = unique("claim");
+    let request = ClaimRequest {
+        operation_id: operation_id.to_string(),
+        owner: owner.to_string(),
+        connection_id: connection_id.to_string(),
+        prefer: Some(0),
+        desired_manifest_digest: None,
+        max_replicas: None,
+        idle_ms: None,
+        verify: false,
+    };
+    write_claim_meta(workspace, &replica, &claim_id, &request, ttl_ms, now)?;
+    Ok(ClaimHandle {
+        claim_id,
+        workspace_id: workspace.id.clone(),
+        replica_id: 0,
+        root: replica.root,
+        generation: replica.generation,
+        manifest_digest: replica.manifest.digest,
+        created: false,
+        verified: false,
+        expires_at: now.saturating_add(ttl_ms),
+        lock: file,
+        meta_paths: claim_meta_paths(workspace, 0),
+    })
+}
+
+fn dir_mtime_ms(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|value| value.as_millis() as u64)
+}
+
+/// Evict free derived replicas idle longer than the policy. Replica 0 is never a candidate.
+/// Caller holds the registry lock.
+fn evict_idle_unlocked(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, String> {
+    workspace::assert_fleet_dir_safe(&workspace.root)?;
+    let replicas_dir = workspace.state.join("replicas");
+    let Ok(entries) = fs::read_dir(&replicas_dir) else {
+        return Ok(0);
+    };
+    let idle_ms = policy.effective_idle_ms();
+    let now = now_ms();
+    let mut evicted = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.chars().all(|character| character.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(id) = name.parse::<u64>() else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        let meta = read_meta(workspace, id);
+        let last_used = meta
+            .last_used_at
+            .or_else(|| dir_mtime_ms(&entry.path()))
+            .unwrap_or(0);
+        if now.saturating_sub(last_used) < idle_ms {
+            continue;
+        }
+        let lock_path = entry.path().join("claim.lock");
+        let Ok(_file) = workspace::acquire_claim_lock(&lock_path) else {
+            continue;
+        };
+        let root = workspace::replica_root(&workspace.root, id);
+        let trash_dir = workspace::fleet_dir(&workspace.root).join("trash");
+        mkdir_private(&trash_dir)?;
+        let stamp = unique("trash");
+        if root.exists() {
+            fs::rename(&root, trash_dir.join(format!("{id}-{stamp}")))
+                .map_err(|error| error.to_string())?;
+        }
+        let state_trash = replicas_dir.join(format!(".trash-{id}-{stamp}"));
+        fs::rename(&entry.path(), &state_trash).map_err(|error| error.to_string())?;
+        let _ = fs::remove_dir_all(&state_trash);
+        if let Ok(trash) = fs::read_dir(&trash_dir) {
+            for entry in trash.flatten() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        evicted += 1;
+    }
+    Ok(evicted)
+}
+
+#[allow(dead_code)]
+pub fn evict_idle(workspace: &Workspace) -> Result<u64, String> {
+    let policy = load_policy(workspace);
+    let _lock = workspace::registry_lock()?;
+    evict_idle_unlocked(workspace, &policy)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplicaInfo {
+    #[serde(rename = "replicaId")]
+    pub replica_id: u64,
+    pub root: String,
+    pub state: String,
+    pub generation: u64,
+    #[serde(rename = "manifestDigest")]
+    pub manifest_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "lastOwner")]
+    pub last_owner: Option<String>,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "journalPhase")]
+    pub journal_phase: Option<String>,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplicaList {
+    pub replicas: Vec<ReplicaInfo>,
+    pub store: crate::store::StoreStats,
+    #[serde(rename = "maxReplicas")]
+    pub max_replicas: u64,
+    #[serde(rename = "idleMs")]
+    pub idle_ms: u64,
+}
+
+fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
+    if !exists(workspace, id) {
+        return None;
+    }
+    let state = workspace::replica_state(&workspace.state, id);
+    let root = workspace::replica_root(&workspace.root, id);
+    let replica = Replica::load(&workspace.id, id, root.clone(), state.clone()).ok();
+    let meta = read_meta(workspace, id);
+    let held = is_held(workspace, id);
+    let has_journal = state.join("journal.json").exists();
+    let phase = journal_phase(&state);
+    let label = if held {
+        if has_journal {
+            "SYNCING"
+        } else {
+            "HELD"
+        }
+    } else if has_journal {
+        "STALE"
+    } else {
+        "FREE"
+    };
+    let owner = if held {
+        read_claim_meta(workspace, id).map(|meta| meta.owner)
+    } else {
+        None
+    };
+    Some(ReplicaInfo {
+        replica_id: id,
+        root: root.to_string_lossy().to_string(),
+        state: label.into(),
+        generation: replica.as_ref().map(|value| value.generation).unwrap_or(0),
+        manifest_digest: replica
+            .map(|value| value.manifest.digest)
+            .unwrap_or_else(|| Manifest::empty().digest),
+        owner,
+        last_owner: meta.last_owner,
+        last_used_at: meta.last_used_at.unwrap_or(0),
+        journal_phase: phase,
+        entries: 0,
+    })
+    .map(|mut info| {
+        if let Ok(replica) = Replica::load(
+            &workspace.id,
+            id,
+            workspace::replica_root(&workspace.root, id),
+            workspace::replica_state(&workspace.state, id),
+        ) {
+            info.entries = replica.manifest.entries.len();
+        }
+        info
+    })
+}
+
+pub fn list(workspace: &Workspace, max: u64, idle_ms: u64) -> Result<ReplicaList, String> {
+    let mut replicas = Vec::new();
+    for id in 0..max {
+        if let Some(info) = replica_info(workspace, id) {
+            replicas.push(info);
+        }
+    }
+    Ok(ReplicaList {
+        replicas,
+        store: crate::store::stats(&workspace.state),
+        max_replicas: max,
+        idle_ms,
+    })
+}
+
+/// Replica ids that exist, for read-only path resolution.
+pub fn replica_exists(workspace: &Workspace, id: u64) -> bool {
+    exists(workspace, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{sha256_hex, Entry};
+    use std::io::Write;
+
+    fn temp(name: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("fleet-agent-pool-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("ws")).unwrap();
+        fs::create_dir_all(base.join("state").join("test")).unwrap();
+        std::env::set_var("FLEET_AGENT_STATE_DIR", base.join("state"));
+        base
+    }
+
+    fn workspace(base: &Path) -> Workspace {
+        Workspace {
+            id: "test".into(),
+            root: base.join("ws"),
+            state: base.join("state").join("test"),
+            generation: 0,
+            manifest: Manifest::empty(),
+            recovery: None,
+            state_label: "READY",
+        }
+    }
+
+    fn seed_state(ws: &Workspace, generation: u64, manifest: &Manifest) {
+        let value = workspace::WorkspaceState {
+            root: ws.root.to_string_lossy().to_string(),
+            generation,
+            manifest_digest: manifest.digest.clone(),
+            policy_digest: None,
+        };
+        workspace::write_json_atomic(&ws.state.join("state.json"), &value).unwrap();
+        workspace::write_json_atomic(&ws.state.join("manifest.json"), manifest).unwrap();
+    }
+
+    fn request(owner: &str) -> ClaimRequest {
+        ClaimRequest {
+            operation_id: "op".into(),
+            owner: owner.into(),
+            connection_id: "conn".into(),
+            prefer: None,
+            desired_manifest_digest: None,
+            max_replicas: None,
+            idle_ms: None,
+            verify: false,
+        }
+    }
+
+    #[test]
+    fn contention_moves_to_another_replica_and_affinity_reuses_it() {
+        let base = temp("contention");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let first = claim(&ws, &request("owner-a"), load_policy(&ws)).unwrap();
+        assert_eq!(first.replica_id, 0);
+        let second = claim(&ws, &request("owner-b"), load_policy(&ws)).unwrap();
+        assert_eq!(second.replica_id, 1);
+        assert!(second.created);
+        assert_ne!(first.root, second.root);
+        drop(second);
+
+        // With replica 0 still held, owner-b is reused through affinity.
+        let third = claim(&ws, &request("owner-b"), load_policy(&ws)).unwrap();
+        assert_eq!(third.replica_id, 1);
+        assert!(!third.created);
+    }
+
+    #[test]
+    fn exhaustion_reports_holders() {
+        let base = temp("exhaustion");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let mut policy = load_policy(&ws);
+        policy.max_replicas = 1;
+        let held = claim(&ws, &request("owner-a"), policy.clone()).unwrap();
+        let error = claim(&ws, &request("owner-b"), policy).unwrap_err();
+        assert_eq!(error.code, "REPLICA_POOL_EXHAUSTED");
+        let data = error.data.unwrap();
+        assert_eq!(data["maxReplicas"], 1);
+        assert_eq!(data["holders"][0]["replicaId"], held.replica_id);
+    }
+
+    #[test]
+    fn stale_replica_zero_requires_recovery_but_derived_replica_heals() {
+        let base = temp("stale");
+        let ws = workspace(&base);
+        let manifest = Manifest::empty();
+        seed_state(&ws, 0, &manifest);
+        fs::write(
+            ws.state.join("journal.json"),
+            json!({"txnId": "t", "phase": "planned"}).to_string(),
+        )
+        .unwrap();
+        let error = claim(&ws, &request("owner"), load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+
+        fs::remove_file(ws.state.join("journal.json")).unwrap();
+        let held = claim(&ws, &request("owner"), load_policy(&ws)).unwrap();
+        assert_eq!(held.replica_id, 0);
+        // Replica 1 gets a stale journal of its own; claiming it under the held replica 0 heals
+        // the journal before the claim is handed out.
+        let root1 = workspace::replica_root(&ws.root, 1);
+        let state1 = workspace::replica_state(&ws.state, 1);
+        mkdir_private(&state1).unwrap();
+        mkdir_private(&root1).unwrap();
+        seed_state(
+            &Workspace {
+                state: state1.clone(),
+                root: root1.clone(),
+                ..ws.clone()
+            },
+            2,
+            &manifest,
+        );
+        fs::write(
+            state1.join("journal.json"),
+            json!({"txnId": "t", "phase": "planned"}).to_string(),
+        )
+        .unwrap();
+        let healed = claim(&ws, &request("owner-2"), load_policy(&ws)).unwrap();
+        assert_eq!(healed.replica_id, 1);
+        assert!(!state1.join("journal.json").exists());
+    }
+
+    #[test]
+    fn eviction_only_removes_idle_derived_replicas() {
+        let base = temp("evict");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let first = claim(&ws, &request("owner"), load_policy(&ws)).unwrap();
+        let second = claim(&ws, &request("owner-2"), load_policy(&ws)).unwrap();
+        assert_eq!(second.replica_id, 1);
+        drop(second);
+        drop(first);
+
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+        let mut policy = load_policy(&ws);
+        policy.idle_ms = Some(1);
+        let evicted = evict_idle(&ws).unwrap();
+        assert_eq!(evicted, 1);
+        assert!(!exists(&ws, 1));
+        assert!(exists(&ws, 0));
+    }
+
+    #[test]
+    fn legacy_claim_maps_to_replica_zero() {
+        let base = temp("legacy");
+        let ws = workspace(&base);
+        seed_state(&ws, 3, &Manifest::empty());
+        let handle = claim_replica_zero(&ws, "op", "owner", "conn", 60_000, false).unwrap();
+        assert_eq!(handle.replica_id, 0);
+        assert_eq!(handle.generation, 3);
+        assert_eq!(handle.root, ws.root);
+        assert!(ws.state.join("lease.json").exists());
+        assert!(ws.state.join("claim.json").exists());
+        let error = claim_replica_zero(&ws, "op2", "owner2", "conn", 60_000, false).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_BUSY");
+    }
+
+    #[test]
+    fn verify_repairs_drifted_file_from_store() {
+        let base = temp("verify");
+        let mut ws = workspace(&base);
+        ws.generation = 1;
+        let content = b"payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        crate::store::put_blob(&ws.state, &digest, content).unwrap();
+        let entry = Entry {
+            path: "a.txt".into(),
+            kind: "file".into(),
+            mode: "0644".into(),
+            size: content.len() as u64,
+            mtime_ms: 0,
+            digest: Some(digest),
+            link: None,
+        };
+        let manifest = Manifest::from_entries(vec![entry]).unwrap();
+        seed_state(&ws, 1, &manifest);
+        fs::write(ws.root.join("a.txt"), b"payload").unwrap();
+        crate::stat::write(
+            &ws.state.join("stat.json"),
+            &crate::stat::capture(&ws.root, 1, &manifest.digest, &manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(ws.root.join("a.txt"), b"tampered").unwrap();
+        let mut replica = ws.replica(0).unwrap();
+        let result = sync::verify_and_repair(&mut replica).unwrap();
+        assert!(result > 0);
+        assert_eq!(fs::read(ws.root.join("a.txt")).unwrap(), content);
+    }
+
+    #[test]
+    fn repair_keeps_mtime_monotonic() {
+        let base = temp("mtime");
+        let mut ws = workspace(&base);
+        ws.generation = 1;
+        let content = b"payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        crate::store::put_blob(&ws.state, &digest, content).unwrap();
+        let manifest = Manifest::from_entries(vec![Entry {
+            path: "a.txt".into(),
+            kind: "file".into(),
+            mode: "0644".into(),
+            size: content.len() as u64,
+            mtime_ms: 0,
+            digest: Some(digest),
+            link: None,
+        }])
+        .unwrap();
+        seed_state(&ws, 1, &manifest);
+        fs::write(ws.root.join("a.txt"), content).unwrap();
+        let mut cache = crate::stat::capture(&ws.root, 1, &manifest.digest, &manifest).unwrap();
+        let future = crate::stat::mtime_ns(&fs::metadata(ws.root.join("a.txt")).unwrap())
+            .saturating_add(10_000_000_000);
+        cache.entries[0].mtime_ns = future;
+        crate::stat::write(&ws.state.join("stat.json"), &cache).unwrap();
+        fs::write(ws.root.join("a.txt"), b"tampered").unwrap();
+
+        let mut replica = ws.replica(0).unwrap();
+        assert!(sync::verify_and_repair(&mut replica).unwrap() > 0);
+        let repaired = crate::stat::mtime_ns(&fs::metadata(ws.root.join("a.txt")).unwrap());
+        assert!(repaired > future, "{repaired} <= {future}");
+        assert_eq!(fs::read(ws.root.join("a.txt")).unwrap(), content);
+    }
+
+    #[test]
+    fn list_is_read_only_and_reports_syncing_stale() {
+        let base = temp("list");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let before = fs::read_dir(&ws.state).unwrap().count();
+        let listing = list(&ws, 4, DEFAULT_IDLE_MS).unwrap();
+        assert_eq!(listing.replicas.len(), 1);
+        assert_eq!(listing.replicas[0].state, "FREE");
+        assert_eq!(fs::read_dir(&ws.state).unwrap().count(), before);
+
+        let held = claim(&ws, &request("owner"), load_policy(&ws)).unwrap();
+        fs::write(
+            ws.state.join("journal.json"),
+            json!({"txnId": "t", "phase": "planned"}).to_string(),
+        )
+        .unwrap();
+        let listing = list(&ws, 4, DEFAULT_IDLE_MS).unwrap();
+        assert_eq!(listing.replicas[0].state, "SYNCING");
+        drop(held);
+        let listing = list(&ws, 4, DEFAULT_IDLE_MS).unwrap();
+        assert_eq!(listing.replicas[0].state, "STALE");
+        fs::remove_file(ws.state.join("journal.json")).unwrap();
+    }
+
+    #[test]
+    fn materialized_pool_policy_round_trips() {
+        let base = temp("policy");
+        let ws = workspace(&base);
+        let mut policy = load_policy(&ws);
+        policy.max_replicas = 9;
+        policy.idle_ms = Some(1234);
+        save_policy(&ws, &policy).unwrap();
+        let loaded = load_policy(&ws);
+        assert_eq!(loaded.max_replicas, 9);
+        assert_eq!(loaded.effective_idle_ms(), 1234);
+    }
+
+    #[allow(dead_code)]
+    fn write_file(path: &Path, bytes: &[u8]) {
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+}
