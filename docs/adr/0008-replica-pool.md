@@ -176,8 +176,46 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   lifecycle. `runWorkspace` keeps the legacy sync-then-exec lease flow; scratch follows the same
   legacy path because an old agent has no unmanaged open.
 - **Pool exhaustion.** Foreground paths never retry `REPLICA_POOL_EXHAUSTED`; the error retains
-  `retryable` and `details.holders`, and the controller message includes the holder list. Only the
-  legacy `WORKSPACE_BUSY` path keeps the existing retry.
+  `retryable` and `details.holders`, and the controller message includes the holder list. Only a
+  detached background job retries it, inside a bounded window (below). The legacy `WORKSPACE_BUSY`
+  path keeps its existing retry.
+- **Host pool policy.** `hosts.json` and a legacy `fleet.json` may set `maxReplicas` (1–16, default
+  4) and `replicaIdleHours` (1–8760, default 168). The resolved values live on `HostConfig`; every
+  self-owned claim carries `maxReplicas` and `idleMs = replicaIdleHours * 3_600_000`. Out-of-range
+  values are configuration errors, never clamped. A supplied claim already carries the policy that
+  created it.
+- **Background pin, materialize, requeue.** Foreground background preparation opens once, acquires
+  one claim with the host policy, syncs under it, pins the committed/current manifest and only then
+  releases the claim, in the order commit → pin → release. It never uses a second claim or a second
+  apply path. A plan or an old agent pins nothing; a pin failure fails preparation and no job starts.
+  The pin TTL is `min(7d, max(24h, effectiveTimeout + 1h))`, where an absent timeout means the
+  agent's 24 h default. The pin id and expiry travel in `StartRequest` and the `JobRecord`
+  additively. The supervisor materializes `expectedManifestDigest` through `ensureReplica` under its
+  own claim, then unpins on the same connection once `exec.start` has resolved; it also unpins on
+  start failure, a queued cancellation, shutdown, and the retry deadline. Unpin is best-effort and
+  never changes the job outcome; if the supervisor dies, the pin expires on its own.
+  Only `REPLICA_POOL_EXHAUSTED` is retried. The job stays `queued`/pending with its request and pin,
+  with backoff 1 s, 2 s, 4 s … capped at 30 s. After 10 minutes from `requestedAt` it becomes
+  `failed` with `endedAt` and the agent message (including `holders`). Other errors fail at once.
+  Cancellation during backoff becomes `cancelled` and unpins; shutdown marks pending jobs
+  `interrupted` and unpins. `requeueCount` and `lastAttemptAt` are additive record fields.
+- **Materialization.** A replica file is filled from the store blob through `FICLONE` on Linux when
+  the filesystem supports it, otherwise a byte copy. The temp-file, mode, `sync_all`, mtime
+  watermark, rename and parent fsync sequence is unchanged. A replica never hardlinks a store blob,
+  and changing the replica leaves the blob intact.
+- **Scratch transfers.** `fleet_upload`/`fleet_download` pass `unmanaged: true` for scratch. A
+  replica-pool agent registers the root with `workspace.open {unmanaged:true}` and then uses
+  `transfer.put`/`transfer.get`; an old agent keeps the managed open. Scratch still has no state
+  directory, manifest or journal.
+- **Store GC.** `fleet_gc` and `fleet gc` default to a dry run and accept a duration grace age. The
+  agent's references are every replica manifest, every journal (any phase), every pin and every
+  transaction seeded from the store; GC takes the exclusive store lock non-blocking and reports
+  `skipped` while a sync holds it. A `replica.list` failure never turns status into an error, and an
+  old agent reports no pool.
+- **SSH diagnostics.** While `session.initialize` is in flight the client keeps at most 1 KiB of
+  transport stderr and strips control characters. If the transport ends, the `INVALID_FRAME`
+  message carries that text, for example `agent connection failed: ssh: connect to host …:
+  Connection timed out`. After a successful initialize, stderr handling is unchanged.
 
 ## Lock graph
 
@@ -229,9 +267,10 @@ test remain hard acceptance gates.
   still claims replica 0 and reports recovery. The old controller therefore keeps its actionable
   signal without making the whole workspace unavailable.
 - New replicas pay a first materialization: the store manifest is read locally, its blobs are
-  applied to the new root, and a commit publishes the generation. There is no reflink optimization
-  in phase 1; file bodies are copied from the store with the same temp/fsync/rename path. A later
-  change may add reflink/copy-on-write with the same interface and a tested fallback.
+  applied to the new root, and a commit publishes the generation. Each file is reflinked with
+  `FICLONE` when the filesystem supports it and byte-copied otherwise; both paths keep the same
+  temp/mode/fsync/rename and monotonic-mtime rules. A replica never hardlinks a blob, so writing the
+  replica cannot alter the store.
 - Store GC is manual/controller-triggered (`store.gc`), not automatic. The default grace age keeps a
   useful warm cache; tests override `minAgeMs`.
 - `stat.json` is another file per replica; a missing baseline on a legacy replica is captured once
@@ -253,6 +292,21 @@ test remain hard acceptance gates.
   across sync+exec, exhaustion holders, desired-state plan tokens, noop generation, scratch
   claim-less execution and the old-agent lease fallback. `test/unit/operations.test.js` covers
   supplied-claim no-open/no-release and `ensureReplica` noop/known/entries.
+- Pool policy: `test/unit/config.test.js` covers defaults, the 16/168 caps, rejection of 17/0/
+  floats and legacy/registry resolution; `test/unit/operations.test.js` proves the values reach
+  `replica.claim`; `test/unit/supervisor.test.js` proves they reach `exec.start`.
+- Background lifecycle: `test/unit/background.test.js` covers claim → sync → pin → release, pin
+  failure, plan/no-pin, TTL, supervisor fallback unpin and supervisor-error unpin.
+  `test/unit/supervisor.test.js` covers exhaustion backoff, deadline failure with holders, cancel
+  during backoff, non-retryable errors and unpin after a successful start.
+- Reflink/materialization: `agent/src/sync.rs` tests assert identical bytes and mode, distinct
+  inodes from the blob, that writing the replica leaves the blob intact, and monotonic mtime through
+  both the clone and copy paths.
+- GC, status and scratch transfers: `test/unit/status.test.js`, `test/unit/cli.test.js`,
+  `test/unit/plugin.test.js` and `test/v1/pool.test.js` cover duration parsing, dry-run defaults,
+  pool summaries, status shape, and claim-less scratch upload/download.
+- Transport diagnostics: `test/unit/client.test.js` fails initialize with stderr and asserts the
+  sanitized text in `INVALID_FRAME`.
 - Manual/phase-2 gate: two connections claim different replicas of one workspace and sync/exec
   concurrently without either blocking; `replica.list` shows FREE/HELD/SYNCING/STALE; GC returns
   `skipped` while a transaction is open.

@@ -13,8 +13,9 @@ fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--time
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
 fleet exec --host <alias> [--cwd PATH] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>
 fleet fetch --host <alias> --dest <dir> [--overwrite] [--scratch] -- <path>
-fleet upload <local-path> --host <alias> --to <remote-path> [--overwrite]
+fleet upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]
 fleet download <remote-path> --host <alias> --dest <local-path> [--scratch] [--overwrite]
+fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]
 ```
 
 Every command opens one SSH session, performs one operation and closes it. `FLEET_AGENT_PATH`
@@ -63,11 +64,34 @@ needs a token, `fleet sync` rejects `--sync`/positionals, duplicate flags are re
 cannot be combined with `--plan`/`--apply`. `fleet sync --plan`, `fleet status`, recovery
 inspection and `fleet fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
-prints a `plan-token`; `fleet sync --apply --plan-token TOKEN` refuses a different host, agent
-installation, source content, policy, generation or file set with `PLAN_STALE`, and checks the
-approval before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
+prints a `plan-token`. The token is `fleet-plan-v2:` over
+`{workspaceId, hostIdentity, root, sorted unique excludes, desiredManifestDigest}`. It binds the
+desired state and the host/root; it intentionally does not bind an agent installation or a
+generation, and it stays valid across replicas and change lists. `fleet sync --apply
+--plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
+before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
 `fleet sync --apply` operator action; normal runs never adopt an existing unmanaged directory and
 the model-facing tool cannot request it.
+
+## Garbage collection
+
+`fleet gc` reports unreferenced blobs and manifests in a host's store. It is a dry run unless
+`--apply` is given. `--min-age` accepts a duration such as `30m`, `1h` or `7d`; without it the
+agent's seven-day default grace applies. The agent skips the run while a sync holds the store lock.
+Pins, replica manifests, journals and transaction source manifests are references and are never
+deleted.
+
+```
+$ fleet gc --host workstation --min-age 7d
+my-project@workstation: would delete 12 blob(s), 34816000 byte(s), 3 manifest(s)
+
+$ fleet gc --host workstation --apply
+my-project@workstation: deleted 12 blob(s), 34816000 byte(s), 3 manifest(s)
+```
+
+`fleet status --json` includes `poolSupported`, `maxReplicas`, `idleMs`, `replicas` and `store` for
+a pool agent; the human line prints a `pool:` detail row. An old agent reports no pool rather than
+failing status.
 
 ## Exit codes
 

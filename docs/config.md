@@ -33,6 +33,8 @@ root. Nothing is written to the repository.
 | `hosts.<alias>.port` | integer | default 22 |
 | `hosts.<alias>.tags` | string[] | optional capabilities such as `linux`, `gpu`, `large`; lowercase identifiers, at most 20 |
 | `hosts.<alias>.allow` | string[] | optional operations: `workspace`, `scratch`, `transfer`; omitted means all, an explicit empty array denies all |
+| `hosts.<alias>.maxReplicas` | integer | optional pool size, 1–16, default 4; a larger value is a configuration error, never clamped |
+| `hosts.<alias>.replicaIdleHours` | integer | optional idle eviction age for derived replicas, 1–8760, default 168 (7 days) |
 
 Tags are how an agent selects a machine without a UI choice: `fleet_hosts` lists them, and
 `fleet_run` accepts `host: "auto"` plus required tags. They describe capability; they are not
@@ -45,6 +47,11 @@ the SSH user's full rights. Omitting `allow` keeps the compatibility default of 
 explicit empty array denies every operation.
 
 The registry must define at least one host. Unknown keys are an error. File mode is `0600`.
+`maxReplicas` and `replicaIdleHours` are the defaults every controller claim carries to
+`replica.claim`; a legacy `fleet.json` may set them on a host entry too. `maxReplicas` is a hard
+bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` is the default
+eviction age; a caller may override it per claim (`idleMs`). Reusing an existing registry alias in a
+legacy file keeps the registry's policy unless the legacy entry names its own value.
 
 ## Project configuration
 
@@ -164,9 +171,10 @@ a private remote directory per session, not a replica:
 ~/.cache/openchamber-fleet/scratch/<session-hash>
 ```
 
-It has no source tree and no normal sync lifecycle; the agent still records an empty manifest and
-generation 0 as workspace state. Upload a file into scratch, run a command there, then download the
-result. The same `scratch` id is stable for the session. A command may still access absolute paths
+It has no source tree and no normal sync lifecycle. On a replica-pool agent it is registered with
+`workspace.open {unmanaged:true}`, so it has no state directory, manifest or journal; an old agent
+keeps the previous managed empty-workspace registration. Upload a file into scratch, run a command
+there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
 such as `/tmp`; scratch is the safe default working directory, not a sandbox. The agent's
 `transfer.put` is a root-relative file write; "uploads only into scratch" is enforced by the CLI and
 plugin, not by a separate agent identity. Scratch persists until its directory and agent state are
@@ -249,6 +257,12 @@ to replicate, and the caller decides.
 
 Patterns are compiled before `fleet init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
+
+An excluded path stays out of **every** remote replica, even when it exists in the local checkout.
+That is deliberate: a pattern such as `.env`, `*.pem` or a local secrets directory keeps the file
+off the node. A command must therefore not depend on an excluded file being present in the replica;
+the omission is policy, not a sync gap. Include the value through the host's `env` or a declared
+secret when the command genuinely needs it.
 
 ## Replica root
 

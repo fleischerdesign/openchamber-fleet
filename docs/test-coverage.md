@@ -32,6 +32,16 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | True concurrency across two sessions | CTL-06 | `test/v1/pool.test.js` |
 | Affinity and preview target | CTL-07 | `test/v1/pool.test.js` |
 | Desired-state plan token and invalidation | CTL-08 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Background preparation order and pin failure | CTL-13 | `test/unit/background.test.js` |
+| Pin TTL, unpin after start/failure/cancel/shutdown, supervisor fallback unpin | CTL-14 | `test/unit/background.test.js`, `test/unit/supervisor.test.js` |
+| Exhaustion backoff, 10-minute window, cancel during backoff, no retry for other errors | CTL-15 | `test/unit/supervisor.test.js` |
+| GC references, pins, journals, shared lock | CTL-16 | `agent/src/store.rs` tests |
+| Scratch upload/download through the unmanaged open | CTL-17 | `test/v1/pool.test.js` |
+| Host pool policy defaults, caps, rejection and legacy inheritance | HOST-12 | `test/unit/config.test.js` |
+| Host pool policy reaches `replica.claim` and the supervisor request | HOST-12 | `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
+| Reflink-or-copy: bytes, mode, distinct inode, blob integrity, monotonic mtime | SYNC-24 | `agent/src/sync.rs` tests |
+| Transport stderr in an initialize failure | PROTO-08 | `test/unit/client.test.js` |
+| GC duration parsing, dry-run default, CLI flags, pool summary and status shape | CTL-19 | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |

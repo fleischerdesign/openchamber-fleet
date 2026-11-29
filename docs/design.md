@@ -83,10 +83,13 @@ no listener, no credential store, no upgrade daemon.
 - `v1/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly like
   the agent.
 - `v1/claim`: `replica.claim` / legacy `workspace.lease` ownership, affinity keys and release.
-- `v1/operations`: sync, exec, fetch, status, replica-pool and store helpers.
-- `run`: one-claim lifecycle across sync and execution, plan-only previews and scratch.
-- `cli`, `plugin`, `jobs` and `supervisor`: thin adapters carrying owner, expected manifest and
-  preferred replica through the lifecycle.
+- `v1/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
+- `run`: one-claim lifecycle across sync and execution, plan-only previews, scratch, and the
+  background prepare/pin path.
+- `status` and `duration`: pure pool summaries and duration parsing shared by the plugin, CLI and
+  service.
+- `cli`, `plugin`, `jobs` and `supervisor`: thin adapters carrying owner, host pool policy, expected
+  manifest, preferred replica and manifest pin through the lifecycle.
 
 No transport logic outside `v1/transport.ts`; no agent logic in the plugin.
 
@@ -173,8 +176,12 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
   without waiting for a workspace-wide lease.
 - Scratch is registered with `workspace.open {unmanaged:true}`: the root is created private if
-  absent but no state directory, manifest or journal exists. `transfer.put` and a claim-less
-  `exec.start` work there; managed workspaces always require a claim.
+  absent but no state directory, manifest or journal exists. `transfer.put`, `transfer.get` and a
+  claim-less `exec.start` work there; managed workspaces always require a claim. Scratch upload and
+  download use the same unmanaged registration; an old agent keeps the managed open.
+- Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
+  copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
+  hardlinks the store blob.
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.
@@ -195,11 +202,37 @@ terminates the job's process group, so a dead supervisor cannot leave an orphan 
 supervisor's own teardown cancels active jobs first; a crash is reported as `interrupted`. The
 design and its failure table are in ADR-0007.
 
-Background requests now carry `owner`, `expectedManifestDigest` and `preferReplica` from the sync
-that prepared them. The supervisor/in-process job path gives them to `startExecCommand`, which
-acquires a claim (preferring the synced replica), materializes the expected manifest with
-`ensureReplica` when needed, and releases the claim after the job is terminal. The supervisor
-protocol is bumped so an old supervisor is ignored and the plugin falls back in-process.
+Background preparation for `fleet_run` with `background:true` uses one connection and one claim:
+`workspace.open → replica.claim(hostPolicy) → sync under the claim → store.pin(committed manifest)
+→ replica.release`. The order commit → pin → release is mandatory; there is no window where the
+prepared manifest is unprotected after the claim is gone. A plan returns before a job is created and
+pins nothing; an old agent keeps the unpinned path. The pin TTL is
+`min(7d, max(24h, effectiveTimeout + 1h))`, so a supervisor crash is covered until expiry. A pin
+failure fails preparation instead of starting an unprotected job. If the supervisor is unavailable
+or throws, the controller unpins before the in-process fallback (which claims immediately itself).
+
+Background requests carry `owner`, `expectedManifestDigest`, `preferReplica`, `maxReplicas`,
+`idleMs`, `pinId` and `pinExpiresAt`. The supervisor/in-process job path gives the policy and
+expected manifest to `startExecCommand`, which acquires a claim (preferring the synced replica),
+materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
+the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
+start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
+the job outcome.
+
+Only `REPLICA_POOL_EXHAUSTED` keeps the job queued: its request, pending entry and pin stay, and it
+retries after 1 s, 2 s, 4 s … capped at 30 s. The window ends 10 minutes after `requestedAt`, when
+the job becomes `failed` with `endedAt` and the agent message including `holders`. Other errors fail
+at once; cancellation during backoff becomes `cancelled`. `requeueCount` and `lastAttemptAt` are
+additive record fields.
+
+### Status and GC
+
+`fleet_status`, `fleet status` and the extension status section add a pool summary: replica count,
+held count, store bytes, `maxReplicas`, `idleMs`, per-replica state and store counts. A
+`replica.list` failure leaves the host's normal status intact; an old agent reports
+`poolSupported:false` with empty pool fields. `fleet_gc` and `fleet gc` default to a dry run and
+accept a duration grace age; the agent skips collection while a sync holds the exclusive store lock.
+Pins, replica manifests, journals and transaction source manifests are references.
 
 ## 8. Errors and recovery
 
@@ -219,9 +252,9 @@ capabilities, added with their own modules and tools.
 
 ## 10. Open work
 
-Phase 1 (this change) freezes the agent-side store, replica pool, claims and protocol additions while
-the TypeScript controller keeps using replica 0. Phase 2 teaches the controller to claim replicas,
-sync with `known`/`noop`, pass `expectedManifestDigest`, pin manifests and run GC. The
-failure-injection suite and the live fleet/OpenChamber proof remain the gate. The protocol
-deliberately makes those tests possible: every phase boundary is observable, every state is
-reported, and every unknown is named.
+Phase 1 froze the agent-side store, replica pool, claims and protocol additions. Phase 2 added the
+controller claim lifecycle, desired-state plan tokens, background pin/materialize/requeue, host pool
+policy, GC/status tooling, scratch transfers and SSH transport diagnostics. The failure-injection
+suite and the live fleet/OpenChamber proof remain the gate. The protocol deliberately makes those
+tests possible: every phase boundary is observable, every state is reported, and every unknown is
+named.

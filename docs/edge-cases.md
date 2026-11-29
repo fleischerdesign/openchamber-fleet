@@ -13,6 +13,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | PROTO-04 | Major version mismatch is `UNSUPPORTED_PROTOCOL` and closes | `session::tests::version_mismatch_closes` |
 | PROTO-05 | A required capability the agent lacks is `UNSUPPORTED_CAPABILITY` | handshake fixtures |
 | PROTO-06 | Control frames are bounded at 1 MiB, data at 1 MiB | `frame::tests::rejects_oversize_control` |
+| PROTO-08 | A transport that ends during initialize reports sanitized stderr in `INVALID_FRAME` | `test/unit/client.test.js` |
 
 ## Workspace and leases
 
@@ -39,6 +40,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SYNC-08 | A crash during apply leaves `RECOVERY`, never a marked generation | `test/v1/failure.test.js` |
 | SYNC-09 | Two controllers cannot mutate one replica; different replicas proceed in parallel | `agent/src/pool.rs` claim contention tests, `test/v1/failure.test.js` |
 | SYNC-10 | Symlinks are recreated, never followed | planned (agent test) |
+| SYNC-24 | A replica file is reflinked or copied, never hardlinked; bytes, mode and monotonic mtime match | `agent/src/sync.rs` tests |
 
 ## Execution
 
@@ -77,6 +79,13 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-10 | Unmanaged scratch executes without a claim; managed exec still needs one | `test/v1/pool.test.js` |
 | CTL-11 | An old agent keeps the legacy lease sync+exec path | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
 | CTL-12 | Pool exhaustion is not retried and exposes `details.holders` | `test/v1/pool.test.js` |
+| CTL-13 | Background preparation uses one claim in the order commit → pin → release; a pin failure prevents the job | `test/unit/background.test.js` |
+| CTL-14 | The manifest pin survives a supervisor crash until its TTL and is released after start, start failure, queued cancellation, shutdown and the retry deadline | `test/unit/supervisor.test.js`, `test/unit/background.test.js` |
+| CTL-15 | Only `REPLICA_POOL_EXHAUSTED` is requeued, with 1/2/4 s backoff capped at 30 s; the 10-minute window fails with holders, and cancellation during backoff cancels and unpins | `test/unit/supervisor.test.js` |
+| CTL-16 | GC keeps every pinned, replica, journal and transaction-reference file and skips while a sync holds the store lock | `agent/src/store.rs` tests |
+| CTL-17 | Scratch upload/download use the unmanaged open and a claim-less exec; managed transfers keep the managed path | `test/v1/pool.test.js` |
+| CTL-18 | A path excluded but present locally stays out of every remote replica by design; a command must not require it | `docs/config.md` (policy statement) |
+| CTL-19 | GC defaults to a dry run, accepts a duration grace age, reports pool status additively and never fails status when `replica.list` fails | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
 
 ## Context, transfers and read-only operations
 
@@ -101,6 +110,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | HOST-04 | An explicit empty allowlist denies every operation | `test/unit/config.test.js` |
 | HOST-02 | Invalid host operation names are refused | `test/unit/config.test.js` |
 | HOST-03 | An idle supervisor of another version is replaced; a busy one defers | `test/unit/health.test.js` |
+| HOST-12 | Pool policy defaults to 4/168, accepts 16/8760, rejects out-of-range values and reaches claims | `test/unit/config.test.js`, `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
 
 ## Host selection
 
