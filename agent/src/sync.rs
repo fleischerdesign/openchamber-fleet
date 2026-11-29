@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -698,6 +698,23 @@ fn apply(
     Ok(())
 }
 
+fn clone_or_copy(blob: &Path, destination: &mut File) -> Result<(), String> {
+    let mut source = File::open(blob).map_err(|_| "BLOB_MISSING".to_string())?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // FICLONE shares extents copy-on-write; it never hardlinks the inode. A filesystem
+        // without reflink support returns an error and the copy below is the fallback.
+        let cloned =
+            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        if cloned == 0 {
+            return Ok(());
+        }
+    }
+    io::copy(&mut source, destination).map_err(io_message)?;
+    Ok(())
+}
+
 fn write_file_from_blob(
     replica: &Replica,
     relative: &str,
@@ -724,14 +741,19 @@ fn write_file_from_blob(
         relative.rsplit('/').next().unwrap_or("file")
     ));
     let blob = store::blob_path(&replica.store, digest);
-    let bytes = fs::read(&blob).map_err(|_| format!("BLOB_MISSING {digest}"))?;
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(&temporary)
         .map_err(io_message)?;
-    file.write_all(&bytes).map_err(io_message)?;
+    clone_or_copy(&blob, &mut file).map_err(|error| {
+        if error.starts_with("BLOB_MISSING") {
+            format!("BLOB_MISSING {digest}")
+        } else {
+            error
+        }
+    })?;
     file.sync_all().map_err(io_message)?;
     set_mode(&temporary, mode)?;
     // S8: never copy the controller's mtime. A replacement must move forward, even if the system
@@ -1158,6 +1180,71 @@ mod tests {
         assert_eq!(generation, 1);
         assert_eq!(digest, replica.manifest.digest);
         assert!(replica.state.join("stat.json").exists());
+    }
+
+    #[test]
+    fn apply_clones_or_copies_without_sharing_a_blob_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (root, state) = temp_workspace("reflink");
+        let mut replica = replica(&root, &state);
+        let content = b"reflink payload\n";
+        let (entry, digest) = file_entry("a.txt", "reflink payload\n");
+        put_blob(&replica, &digest, content).unwrap();
+        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut txn, vec![entry], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+
+        let blob_path = store::blob_path(&replica.store, &digest);
+        let target_path = root.join("a.txt");
+        let blob = fs::metadata(&blob_path).unwrap();
+        let target = fs::metadata(&target_path).unwrap();
+        assert_ne!(
+            blob.ino(),
+            target.ino(),
+            "a replica file must never share the store blob inode"
+        );
+        assert_eq!(target.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read(&target_path).unwrap(), content);
+
+        fs::write(&target_path, b"changed in the replica").unwrap();
+        assert_eq!(
+            fs::read(&blob_path).unwrap(),
+            content,
+            "writing the replica must not alter the store blob"
+        );
+    }
+
+    #[test]
+    fn replacement_mtime_never_moves_backwards() {
+        let (root, state) = temp_workspace("mtime-monotonic");
+        let mut replica = replica(&root, &state);
+        let (first, first_digest) = file_entry("a.txt", "one");
+        put_blob(&replica, &first_digest, b"one").unwrap();
+        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut txn, vec![first], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+
+        let target = root.join("a.txt");
+        let current = stat::mtime_ns(&fs::symlink_metadata(&target).unwrap());
+        let future = current.saturating_add(3_600_000_000_000);
+        set_mtime_ns(&target, future).unwrap();
+
+        let (second, second_digest) = file_entry("a.txt", "two");
+        put_blob(&replica, &second_digest, b"two").unwrap();
+        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        add_entries(&mut txn2, vec![second], &replica).unwrap();
+        let planned2 = plan(&mut txn2, &replica).unwrap();
+        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+
+        let after = stat::mtime_ns(&fs::symlink_metadata(&target).unwrap());
+        assert!(
+            after > future,
+            "replacement mtime {after} must exceed the previous {future}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"two");
     }
 }
 
