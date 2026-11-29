@@ -236,7 +236,10 @@ export class AgentClient {
             clearTimeout(pending.timer);
             if (message.error) {
                 const error = message.error;
-                pending.reject(new AgentError(error.code ?? 'INTERNAL', error.message ?? 'agent error', error.retryable === true));
+                const details = error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)
+                    ? error.data
+                    : {};
+                pending.reject(new AgentError(error.code ?? 'INTERNAL', error.message ?? 'agent error', error.retryable === true, details));
             }
             else {
                 pending.resolve(message.result);

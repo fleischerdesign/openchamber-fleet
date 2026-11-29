@@ -167,6 +167,11 @@ function sessionIDOf(context?: ToolContext): string {
   return context.sessionID;
 }
 
+/** Stable affinity key for a tool invocation. */
+function ownerOf(context?: ToolContext): string {
+  return `session:${sessionIDOf(context)}`;
+}
+
 async function assertPermission(
   ctx: PluginContext,
   context: ToolContext | undefined,
@@ -552,6 +557,7 @@ export default {
             hostIdentity: `${host.ssh}:${host.port}`,
             excludes,
             mode,
+            owner: ownerOf(context),
             ...(typeof input.planToken === 'string' ? { planToken: input.planToken } : {}),
             signal: context?.signal,
             onProgress: (update: SyncProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
@@ -620,6 +626,7 @@ export default {
               env: exec.env,
               timeoutMs: exec.timeoutMs,
               target: selected,
+              owner: ownerOf(context),
               startupSignal: context?.signal,
               agentPath: agentPath(),
             });
@@ -651,6 +658,8 @@ export default {
             cwd: exec.cwd,
             env: exec.env,
             timeoutMs: exec.timeoutMs,
+            owner: ownerOf(context),
+            unmanaged: selected === 'scratch',
             signal: context?.signal,
             onProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
           }), { closeOnAbort: false });
@@ -754,6 +763,7 @@ export default {
             ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
             sync: syncMode,
             excludes: extra,
+            owner: ownerOf(context),
             signal: context?.signal,
             onSyncProgress: (update: SyncProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
           };
@@ -790,6 +800,11 @@ export default {
               env: exec.env,
               timeoutMs: exec.timeoutMs,
               ...(typeof prepared.sync?.generation === 'number' ? { expectedGeneration: prepared.sync.generation } : {}),
+              ...(typeof prepared.sync?.manifestDigest === 'string'
+                ? { expectedManifestDigest: prepared.sync.manifestDigest }
+                : {}),
+              ...(typeof prepared.sync?.replicaId === 'number' ? { preferReplica: prepared.sync.replicaId } : {}),
+              owner: ownerOf(context),
               target: selected,
               startupSignal: context?.signal,
               agentPath: agentPath(),
@@ -824,12 +839,15 @@ export default {
               cwd: exec.cwd,
               env: exec.env,
               timeoutMs: exec.timeoutMs,
+              owner: ownerOf(context),
+              unmanaged: true,
               signal: context?.signal,
               onProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
             }), { closeOnAbort: false }).then((exec) => ({ state: exec.state, sync: null, exec }))
             : await withClient(host, context, (client) => runWorkspace(client, config, host, {
               ...common,
               argv: exec.argv,
+              unmanaged: false,
               onExecProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
             }), { closeOnAbort: false });
           return jsonResult(runOutput(config, host, exec.argv, false, result.state, result.sync, result.exec, result.exec?.jobId ?? '', false, selected), {

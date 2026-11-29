@@ -4,7 +4,7 @@ import { supervisorVersionDecision } from '../../dist/jobs/health.js';
 
 function record(overrides = {}) {
   return {
-    protocol: 1,
+    protocol: 2,
     version: '0.9.1',
     instance: 'instance',
     pid: 123,

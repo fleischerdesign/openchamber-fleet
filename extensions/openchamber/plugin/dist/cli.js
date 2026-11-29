@@ -5,6 +5,7 @@ import { compileExcludes, configPaths, defaultWorkspaceName, initProjectConfig, 
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
+import { processOwner } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
 import { connectSsh, downloadFile, execCommand, recoverWorkspace, status, syncWorkspace, uploadFile, } from './v1/operations.js';
@@ -336,6 +337,7 @@ async function cmdSync(parsed) {
             excludes,
             mode: plan ? 'plan' : 'apply',
             adopt: flagSet(parsed.flags, 'adopt'),
+            owner: processOwner(),
             ...(typeof tokenFlag === 'string' ? { planToken: tokenFlag } : {}),
         });
         process.stdout.write(`plan ${result.changes.length} change(s) ${result.planDigest}\n`);
@@ -422,6 +424,8 @@ async function cmdRun(parsed) {
                 cwd: typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined,
                 env: envOf(parsed.flags),
                 timeoutMs: timeoutMsOf(parsed.flags),
+                owner: processOwner(),
+                unmanaged: true,
             }).then((exec) => ({ state: exec.state, sync: null, exec }))
             : await runWorkspace(client, config, host, {
                 argv,
@@ -430,6 +434,7 @@ async function cmdRun(parsed) {
                 timeoutMs: timeoutMsOf(parsed.flags),
                 sync,
                 excludes: additions,
+                owner: processOwner(),
             });
         if (flagSet(parsed.flags, 'json')) {
             process.stdout.write(`${JSON.stringify({
@@ -510,6 +515,8 @@ async function cmdExec(parsed) {
             cwd,
             env,
             timeoutMs,
+            owner: processOwner(),
+            unmanaged: flagSet(parsed.flags, 'scratch'),
         });
         process.stdout.write(result.stdout);
         process.stderr.write(result.stderr);

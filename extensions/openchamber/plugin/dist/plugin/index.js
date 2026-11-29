@@ -140,6 +140,10 @@ function sessionIDOf(context) {
         throw new AgentError('INVALID_REQUEST', 'this operation requires an OpenCode session');
     return context.sessionID;
 }
+/** Stable affinity key for a tool invocation. */
+function ownerOf(context) {
+    return `session:${sessionIDOf(context)}`;
+}
 async function assertPermission(ctx, context, action, resources, metadata, save) {
     if (!ctx.permission)
         return;
@@ -471,6 +475,7 @@ export default {
                         hostIdentity: `${host.ssh}:${host.port}`,
                         excludes,
                         mode,
+                        owner: ownerOf(context),
                         ...(typeof input.planToken === 'string' ? { planToken: input.planToken } : {}),
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
@@ -537,6 +542,7 @@ export default {
                             env: exec.env,
                             timeoutMs: exec.timeoutMs,
                             target: selected,
+                            owner: ownerOf(context),
                             startupSignal: context?.signal,
                             agentPath: agentPath(),
                         });
@@ -567,6 +573,8 @@ export default {
                         cwd: exec.cwd,
                         env: exec.env,
                         timeoutMs: exec.timeoutMs,
+                        owner: ownerOf(context),
+                        unmanaged: selected === 'scratch',
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     }), { closeOnAbort: false });
@@ -668,6 +676,7 @@ export default {
                         ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
                         sync: syncMode,
                         excludes: extra,
+                        owner: ownerOf(context),
                         signal: context?.signal,
                         onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     };
@@ -692,6 +701,11 @@ export default {
                             env: exec.env,
                             timeoutMs: exec.timeoutMs,
                             ...(typeof prepared.sync?.generation === 'number' ? { expectedGeneration: prepared.sync.generation } : {}),
+                            ...(typeof prepared.sync?.manifestDigest === 'string'
+                                ? { expectedManifestDigest: prepared.sync.manifestDigest }
+                                : {}),
+                            ...(typeof prepared.sync?.replicaId === 'number' ? { preferReplica: prepared.sync.replicaId } : {}),
+                            owner: ownerOf(context),
                             target: selected,
                             startupSignal: context?.signal,
                             agentPath: agentPath(),
@@ -714,12 +728,15 @@ export default {
                             cwd: exec.cwd,
                             env: exec.env,
                             timeoutMs: exec.timeoutMs,
+                            owner: ownerOf(context),
+                            unmanaged: true,
                             signal: context?.signal,
                             onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                         }), { closeOnAbort: false }).then((exec) => ({ state: exec.state, sync: null, exec }))
                         : await withClient(host, context, (client) => runWorkspace(client, config, host, {
                             ...common,
                             argv: exec.argv,
+                            unmanaged: false,
                             onExecProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                         }), { closeOnAbort: false });
                     return jsonResult(runOutput(config, host, exec.argv, false, result.state, result.sync, result.exec, result.exec?.jobId ?? '', false, selected), {

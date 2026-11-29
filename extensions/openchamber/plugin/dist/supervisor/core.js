@@ -279,6 +279,10 @@ export class SupervisorCore {
                 env: request.env,
                 ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
                 ...(request.expectedGeneration === undefined ? {} : { expectedGeneration: request.expectedGeneration }),
+                ...(request.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: request.expectedManifestDigest }),
+                owner: request.owner ?? `supervisor:${this.supervisor.instance}`,
+                ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
+                ...(record.target === 'scratch' ? { unmanaged: true } : {}),
                 assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
                 onProgress: progress,
             });

@@ -63,7 +63,7 @@ function record(jobId, overrides = {}) {
 }
 
 function fakeExecutor(jobId, pending) {
-  const calls = { connect: 0, start: 0, cancel: 0, close: 0, clientClose: 0 };
+  const calls = { connect: 0, start: 0, cancel: 0, close: 0, clientClose: 0, options: null };
   const client = { close: () => { calls.clientClose += 1; } };
   const handle = {
     jobId,
@@ -75,7 +75,7 @@ function fakeExecutor(jobId, pending) {
     calls,
     executor: {
       connect: async () => { calls.connect += 1; return client; },
-      start: async () => { calls.start += 1; return handle; },
+      start: async (_client, options) => { calls.start += 1; calls.options = options; return handle; },
     },
   };
 }
@@ -90,10 +90,19 @@ describe('detached supervisor core', () => {
     const { calls, executor } = fakeExecutor('remote-1', pending);
     const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
     const jobId = 'job-aaaaaaaaaaaaaaaaaaaaaaaa';
-    store.createRequest(request(jobId));
+    store.createRequest(request(jobId, {
+      target: 'scratch',
+      expectedManifestDigest: 'sha256:manifest',
+      owner: 'session:core',
+      preferReplica: 1,
+    }));
     await core.tick();
     await settle();
     assert.equal(calls.start, 1);
+    assert.equal(calls.options.expectedManifestDigest, 'sha256:manifest');
+    assert.equal(calls.options.owner, 'session:core');
+    assert.equal(calls.options.preferReplica, 1);
+    assert.equal(calls.options.unmanaged, true);
     const running = store.readJob(jobId);
     assert.equal(running.state, 'running');
     assert.equal(running.remoteJobId, 'remote-1');
@@ -163,7 +172,7 @@ describe('detached supervisor core', () => {
     const store = new JobStore(root());
     store.ensure();
     const lock = {
-      protocol: 1,
+      protocol: 2,
       version: 'test',
       instance: 'locked',
       pid: process.pid,

@@ -1,0 +1,134 @@
+/** Replica claims: one exclusive claim covers a sync and its execution. */
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { AgentError } from './errors.js';
+export function supportsReplicaPool(client) {
+    const capabilities = client?.info?.capabilities ?? {};
+    // The agent advertises capability names; accept the versioned spelling used by
+    // controllers that inspect the requested capability list as well.
+    return capabilities['workspace.replicas@1'] === 1 || capabilities['workspace.replicas'] === 1;
+}
+/** Stable affinity key for CLI and other non-plugin callers. */
+export function processOwner(prefix = 'cli') {
+    return `${prefix}:${process.pid}@${os.hostname()}`;
+}
+class Claim {
+    client;
+    id;
+    replicaId;
+    root;
+    generation;
+    manifestDigest;
+    created;
+    verified;
+    legacy;
+    synced = false;
+    released = false;
+    constructor(client, value) {
+        this.client = client;
+        this.id = value.id;
+        this.replicaId = value.replicaId;
+        this.root = value.root;
+        this.generation = value.generation;
+        this.manifestDigest = value.manifestDigest;
+        this.created = value.created;
+        this.verified = value.verified;
+        this.legacy = value.legacy;
+    }
+    markSynced(generation, manifestDigest) {
+        this.generation = generation;
+        this.manifestDigest = manifestDigest;
+        this.synced = true;
+    }
+    async release() {
+        if (this.released)
+            return;
+        this.released = true;
+        // The claim is released explicitly on a best-effort basis; connection close
+        // remains the authority if the agent has already gone away.
+        try {
+            if (this.legacy) {
+                await this.client.request('workspace.release', { leaseId: this.id });
+            }
+            else {
+                await this.client.request('replica.release', { claimId: this.id });
+            }
+        }
+        catch {
+            // A release is idempotent and must never mask the operation's outcome.
+        }
+    }
+}
+function throwIfAborted(signal) {
+    if (signal?.aborted)
+        throw new AgentError('CANCELLED', 'operation cancelled');
+}
+function poolExhausted(error) {
+    if (error.code !== 'REPLICA_POOL_EXHAUSTED')
+        return error;
+    const holders = error.details.holders;
+    const text = Array.isArray(holders) && holders.length > 0 ? JSON.stringify(holders) : '[]';
+    return new AgentError(error.code, `${error.message} (holders: ${text})`, error.retryable, error.details);
+}
+/**
+ * Acquire one replica claim. A pool-capable agent gets `replica.claim`; an old
+ * agent keeps the legacy workspace lease (replica 0).
+ */
+export async function acquireClaim(client, options) {
+    throwIfAborted(options.signal);
+    const operation = options.operationId ?? `claim-${crypto.randomBytes(6).toString('hex')}`;
+    try {
+        if (!supportsReplicaPool(client)) {
+            const result = (await client.request('workspace.lease', {
+                workspaceId: options.workspaceId,
+                operationId: operation,
+                ttlMs: 600_000,
+            }));
+            const claim = new Claim(client, {
+                id: result.leaseId,
+                replicaId: 0,
+                root: options.root,
+                generation: result.generation,
+                manifestDigest: '',
+                created: false,
+                verified: false,
+                legacy: true,
+            });
+            if (options.signal?.aborted) {
+                await claim.release();
+                throw new AgentError('CANCELLED', 'operation cancelled');
+            }
+            return claim;
+        }
+        const result = (await client.request('replica.claim', {
+            workspaceId: options.workspaceId,
+            operationId: operation,
+            ...(options.owner === undefined ? {} : { owner: options.owner }),
+            ...(options.prefer === undefined ? {} : { prefer: options.prefer }),
+            ...(options.desiredManifestDigest === undefined ? {} : { desiredManifestDigest: options.desiredManifestDigest }),
+            ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
+            ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+        }));
+        const claim = new Claim(client, {
+            id: result.claimId,
+            replicaId: result.replicaId,
+            root: result.root,
+            generation: result.generation,
+            manifestDigest: result.manifestDigest,
+            created: result.created === true,
+            verified: result.verified === true,
+            legacy: false,
+        });
+        if (options.signal?.aborted) {
+            await claim.release();
+            throw new AgentError('CANCELLED', 'operation cancelled');
+        }
+        return claim;
+    }
+    catch (error) {
+        if (error instanceof AgentError)
+            throw poolExhausted(error);
+        throw error;
+    }
+}
+//# sourceMappingURL=claim.js.map

@@ -28,7 +28,7 @@ function deferred() {
 
 function discovery(store, overrides = {}) {
   store.writeSupervisor({
-    protocol: 1,
+    protocol: 2,
     version: 'test',
     instance: 'sup',
     pid: process.pid,
@@ -186,10 +186,21 @@ describe('supervised Fleet jobs', () => {
     const { ctx, notifications } = harness(store);
     const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20, startupWaitMs: 100 });
     try {
-      const started = await registry.start({ ...startInput(configValue), expectedGeneration: 7 });
+      const started = await registry.start({
+        ...startInput(configValue),
+        expectedGeneration: 7,
+        expectedManifestDigest: 'sha256:manifest',
+        owner: 'session:test',
+        preferReplica: 1,
+        target: 'scratch',
+      });
       assert.equal(started.supervised, true);
       assert.equal(started.state, 'running');
       assert.equal(calls.start.expectedGeneration, 7);
+      assert.equal(calls.start.expectedManifestDigest, 'sha256:manifest');
+      assert.equal(calls.start.owner, 'session:test');
+      assert.equal(calls.start.preferReplica, 1);
+      assert.equal(calls.start.unmanaged, true);
       assert.equal((await registry.status(started.jobId, 'ses_test')).state, 'running');
       await assert.rejects(
         registry.status(started.jobId, 'ses_other'),

@@ -2,7 +2,7 @@
 
 import crypto from 'node:crypto';
 
-export const SUPERVISOR_PROTOCOL = 1;
+export const SUPERVISOR_PROTOCOL = 2;
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -83,6 +83,12 @@ export interface StartRequest {
   readonly timeoutMs?: number;
   /** Replica generation the caller synchronized against. */
   readonly expectedGeneration?: number;
+  /** Manifest the caller synchronized against; materialized from the store if needed. */
+  readonly expectedManifestDigest?: string;
+  /** Affinity key for claim selection. */
+  readonly owner?: string;
+  /** Replica the caller synchronized against. */
+  readonly preferReplica?: number;
   readonly agentPath: string;
   readonly sshPath?: string;
   readonly sshEnv?: Record<string, string>;
@@ -226,6 +232,9 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && isEnv(value.env)
     && (value.timeoutMs === undefined || (isInteger(value.timeoutMs) && value.timeoutMs > 0))
     && (value.expectedGeneration === undefined || isInteger(value.expectedGeneration))
+    && (value.expectedManifestDigest === undefined || isNonEmptyString(value.expectedManifestDigest))
+    && (value.owner === undefined || isNonEmptyString(value.owner))
+    && (value.preferReplica === undefined || (isInteger(value.preferReplica) && value.preferReplica >= 0))
     && isNonEmptyString(value.agentPath)
     && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
     && (value.sshEnv === undefined || isEnv(value.sshEnv))
