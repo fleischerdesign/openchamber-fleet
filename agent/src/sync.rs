@@ -224,17 +224,20 @@ pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, 
         }
         validate_actual_target(&replica.root, entry)?;
         seen.insert(entry.path.as_str());
+        // The store must be complete for the whole desired manifest, not only for changed paths.
+        // This is what repairs a legacy/adopted workspace whose tree already matches but whose
+        // content-addressed store has no blobs yet.
+        if let Some(digest) = &entry.digest {
+            if !store::blob_path(&replica.store, digest).exists() {
+                needed.push(digest.clone());
+            }
+        }
         match old.get(entry.path.as_str()) {
             None => {
                 changes.push(Change {
                     action: "add".into(),
                     path: entry.path.clone(),
                 });
-                if let Some(digest) = &entry.digest {
-                    if !store::blob_path(&replica.store, digest).exists() {
-                        needed.push(digest.clone());
-                    }
-                }
             }
             Some(previous) => {
                 if previous.kind != entry.kind && (previous.is_dir() || entry.is_dir()) {
@@ -248,11 +251,6 @@ pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, 
                         action: "update".into(),
                         path: entry.path.clone(),
                     });
-                    if let Some(digest) = &entry.digest {
-                        if !store::blob_path(&replica.store, digest).exists() {
-                            needed.push(digest.clone());
-                        }
-                    }
                 }
             }
         }
@@ -343,6 +341,16 @@ pub fn commit(
     store::validate_manifest_blobs(&replica.store, &desired)?;
     let policy = record.policy.compile()?;
 
+    // A no-op that fails verification must not leave an `applying` journal behind. Verify before
+    // recording the apply phase; on failure, discard the planned journal as well.
+    if record.changes.is_empty() {
+        if let Err(error) = verify_and_repair(replica) {
+            let _lock = workspace::registry_lock()?;
+            workspace::clear_journal(&replica.state)?;
+            return Err(error);
+        }
+    }
+
     // The apply phase is recorded first: a crash from here on is recovered by completion.
     record.phase = "applying".into();
     {
@@ -415,8 +423,14 @@ fn finish(
         // is updated, and the stat baseline is refreshed for a cheap later verification.
         let generation = replica.generation;
         let current = replica.manifest.clone();
-        // Repair drift before recording a new baseline; a no-op commit must not bless it.
-        verify_and_repair(replica)?;
+        // Repair drift before recording a new baseline; a no-op commit must not bless it. If the
+        // repair cannot complete (for example a missing blob), clear the journal so replica 0 is
+        // not wedged in `applying`.
+        if let Err(error) = verify_and_repair(replica) {
+            let _lock = workspace::registry_lock()?;
+            workspace::clear_journal(&replica.state)?;
+            return Err(error);
+        }
         let cache = stat::capture(&replica.root, generation, &current.digest, &current)?;
         let policy_digest = policy_digest(&record.policy)?;
         let state = workspace::WorkspaceState {
@@ -461,6 +475,13 @@ fn finish(
         }
     }
     store::publish_manifest(&replica.store, &desired)?;
+    // Apply should have produced every managed path. Repair any residual difference (for example a
+    // missing file) from the store before capturing the new baseline, so a baseline never records
+    // an absence as normal.
+    let residual = stat::manifest_mismatches(&replica.root, &desired)?;
+    if !residual.is_empty() {
+        repair_drift(replica, &desired, &residual, &mut mtime_watermark)?;
+    }
     let generation = record.base_generation.saturating_add(1);
     let cache = stat::capture(&replica.root, generation, &desired.digest, &desired)?;
     let state = workspace::WorkspaceState {
@@ -560,37 +581,45 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
         ));
     }
     let cache = stat::read(&cache_path);
-    let cache = match cache {
-        Some(cache) if cache.describes(replica.generation, &manifest.digest) => cache,
-        Some(_) => {
-            return Err(format!(
-                "STORE_CORRUPT stat cache does not match replica {} generation {}",
-                replica.id, replica.generation
-            ));
-        }
-        None => {
-            // No baseline: this is a legacy replica committed before the stat cache existed.
-            // Establish one from the committed tree instead of hashing every file on every claim.
-            let fresh = stat::capture(
-                &replica.root,
-                replica.generation,
-                &manifest.digest,
-                &manifest,
-            )?;
-            let _lock = workspace::registry_lock()?;
-            stat::write(&cache_path, &fresh)?;
+    let trusted = cache
+        .as_ref()
+        .map(|cache| cache.describes(replica.generation, &manifest.digest))
+        .unwrap_or(false);
+    // A missing or stale baseline is not corruption. Compare against the manifest when no
+    // trustworthy baseline exists; never write a fresh baseline over real differences.
+    let drift = if trusted {
+        stat::mismatches(
+            &replica.root,
+            &manifest,
+            cache.as_ref().expect("trusted cache is present"),
+        )?
+    } else {
+        stat::manifest_mismatches(&replica.root, &manifest)?
+    };
+    if drift.is_empty() {
+        if trusted {
             return Ok(0);
         }
-    };
-    let drift = stat::mismatches(&replica.root, &manifest, &cache)?;
-    if drift.is_empty() {
+        let fresh = stat::capture(
+            &replica.root,
+            replica.generation,
+            &manifest.digest,
+            &manifest,
+        )?;
+        let _lock = workspace::registry_lock()?;
+        stat::write(&cache_path, &fresh)?;
         return Ok(0);
     }
     let mut mtime_watermark = cache
-        .entries
-        .iter()
-        .map(|entry| entry.mtime_ns)
-        .max()
+        .as_ref()
+        .map(|cache| {
+            cache
+                .entries
+                .iter()
+                .map(|entry| entry.mtime_ns)
+                .max()
+                .unwrap_or(0)
+        })
         .unwrap_or(0);
     repair_drift(replica, &manifest, &drift, &mut mtime_watermark)?;
     let fresh = stat::capture(
@@ -1180,6 +1209,29 @@ mod tests {
         assert_eq!(generation, 1);
         assert_eq!(digest, replica.manifest.digest);
         assert!(replica.state.join("stat.json").exists());
+    }
+
+    #[test]
+    fn a_missing_blob_for_an_unchanged_entry_is_needed_and_commit_is_typed() {
+        let (root, state) = temp_workspace("store-repair-needed");
+        let mut replica = replica(&root, &state);
+        let (entry, digest) = file_entry("a.txt", "store repair");
+        put_blob(&replica, &digest, b"store repair").unwrap();
+        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
+        let first_plan = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+
+        fs::remove_file(store::blob_path(&replica.store, &digest)).unwrap();
+        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        add_entries(&mut second, vec![entry], &replica).unwrap();
+        let second_plan = plan(&mut second, &replica).unwrap();
+        assert!(second_plan.changes.is_empty());
+        assert_eq!(second_plan.needed, vec![digest.clone()]);
+        let error = commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap_err();
+        assert!(error.starts_with("BLOB_MISSING"), "{error}");
+        assert_eq!(inspect(&replica.state).unwrap().unwrap().phase, "planned");
+        abort(&replica.state).unwrap();
     }
 
     #[test]

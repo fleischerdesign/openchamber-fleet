@@ -246,6 +246,9 @@ pub struct ClaimRequest {
     pub max_replicas: Option<u64>,
     pub idle_ms: Option<u64>,
     pub verify: bool,
+    /// When false, only replicas that already exist are candidates. Replica 0 may still be
+    /// created by a managed workspace open; a derived replica is never created.
+    pub create_derived: bool,
 }
 
 fn now_ms() -> u64 {
@@ -613,10 +616,20 @@ fn acquire(_workspace: &Workspace, replica: &Replica) -> Result<Option<File>, St
         mkdir_private(&replica.root)?;
     }
     let lock_path = replica.claim_lock();
-    match workspace::acquire_claim_lock(&lock_path) {
-        Ok(file) => Ok(Some(file)),
-        Err(_) => Ok(None),
+    // A concurrent `claim_is_free` probe briefly holds a shared flock. An exclusive attempt that
+    // fails while the lock is actually free is that probe, not a held replica: retry briefly.
+    for attempt in 0..5 {
+        match workspace::acquire_claim_lock(&lock_path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(_) => {
+                if attempt == 4 || !workspace::claim_is_free(&lock_path) {
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
+    Ok(None)
 }
 
 fn create_replica_locked(workspace: &Workspace, id: u64) -> Result<(Replica, File), PoolError> {
@@ -802,6 +815,24 @@ pub fn claim(
         });
     }
 
+    // No existing replica was free. A caller that forbids derived creation (foreground exec or
+    // sync=never) must never land in a fresh empty tree.
+    if !request.create_derived {
+        if c0_stale {
+            return Err(recovery_required_zero());
+        }
+        let current_holders = holders(workspace, max);
+        return Err(PoolError::new(
+            "REPLICA_POOL_EXHAUSTED",
+            format!(
+                "all {} existing replicas are claimed by other operations",
+                count_replicas(workspace, max)
+            ),
+            true,
+        )
+        .with_data(json!({"holders": current_holders, "maxReplicas": max})));
+    }
+
     // No existing replica was free. Create below the cap, evicting an idle derived replica first
     // when the pool is full.
     let at_cap = count_replicas(workspace, max) >= max;
@@ -936,6 +967,7 @@ pub fn claim_replica_zero(
         max_replicas: None,
         idle_ms: None,
         verify: false,
+        create_derived: true,
     };
     write_claim_meta(workspace, &replica, &claim_id, &request, ttl_ms, now)?;
     Ok(ClaimHandle {
@@ -1177,6 +1209,7 @@ mod tests {
             max_replicas: None,
             idle_ms: None,
             verify: false,
+            create_derived: true,
         }
     }
 

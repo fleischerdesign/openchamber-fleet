@@ -681,6 +681,11 @@ impl Session {
             .get("verify")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let create_derived = request
+            .params
+            .get("createDerived")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         if let Some(digest) = desired.as_deref() {
             if !crate::model::is_digest(digest) {
                 return usage_error(request, "desiredManifestDigest must be sha256:<hex>");
@@ -707,6 +712,7 @@ impl Session {
             max_replicas,
             idle_ms,
             verify,
+            create_derived,
         };
         match pool::claim(&workspace, &claim_request, policy) {
             Ok(handle) => {
@@ -803,6 +809,19 @@ impl Session {
         }
     }
 
+    /// Store operations address a workspace by id and do not need `workspace.open` on this
+    /// connection. This is what lets a job connection unpin its own manifest while it runs.
+    fn store_state(&self, id: &str) -> Result<PathBuf, String> {
+        if workspace::validate_workspace_id(id).is_err() {
+            return Err(format!("WORKSPACE_UNKNOWN {id}"));
+        }
+        let state = workspace::state_root().join(id);
+        if !state.join("state.json").exists() {
+            return Err(format!("WORKSPACE_UNKNOWN {id}"));
+        }
+        Ok(state)
+    }
+
     fn store_pin(&mut self, request: &Request) -> Action {
         let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
@@ -815,18 +834,16 @@ impl Session {
             .get("ttlMs")
             .and_then(Value::as_u64)
             .unwrap_or(store::DEFAULT_PIN_TTL_MS);
-        let Some(workspace) = self.registry.get(id) else {
-            return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+        let state = match self.store_state(id) {
+            Ok(state) => state,
+            Err(error) => {
+                let (code, message) = error
+                    .split_once(' ')
+                    .unwrap_or(("WORKSPACE_UNKNOWN", "workspace is unknown"));
+                return Action::Reply(rpc::error(&request.id, code, message, false));
+            }
         };
-        if !workspace.state.join("state.json").exists() {
-            return Action::Reply(rpc::error(
-                &request.id,
-                "WORKSPACE_UNMANAGED",
-                "workspace has no managed state",
-                false,
-            ));
-        }
-        match store::pin(&workspace.state, digest, ttl) {
+        match store::pin(&state, digest, ttl) {
             Ok(pin) => Action::Reply(rpc::response(
                 &request.id,
                 json!({"pinId": pin.pin_id, "expiresAt": pin.expires_at}),
@@ -842,18 +859,16 @@ impl Session {
         let Some(pin_id) = request.params.get("pinId").and_then(Value::as_str) else {
             return usage_error(request, "pinId is required");
         };
-        let Some(workspace) = self.registry.get(id) else {
-            return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+        let state = match self.store_state(id) {
+            Ok(state) => state,
+            Err(error) => {
+                let (code, message) = error
+                    .split_once(' ')
+                    .unwrap_or(("WORKSPACE_UNKNOWN", "workspace is unknown"));
+                return Action::Reply(rpc::error(&request.id, code, message, false));
+            }
         };
-        if !workspace.state.join("state.json").exists() {
-            return Action::Reply(rpc::error(
-                &request.id,
-                "WORKSPACE_UNMANAGED",
-                "workspace has no managed state",
-                false,
-            ));
-        }
-        match store::unpin(&workspace.state, pin_id) {
+        match store::unpin(&state, pin_id) {
             Ok(released) => {
                 Action::Reply(rpc::response(&request.id, json!({"released": released})))
             }
@@ -871,18 +886,16 @@ impl Session {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let min_age = request.params.get("minAgeMs").and_then(Value::as_u64);
-        let Some(workspace) = self.registry.get(id) else {
-            return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+        let state = match self.store_state(id) {
+            Ok(state) => state,
+            Err(error) => {
+                let (code, message) = error
+                    .split_once(' ')
+                    .unwrap_or(("WORKSPACE_UNKNOWN", "workspace is unknown"));
+                return Action::Reply(rpc::error(&request.id, code, message, false));
+            }
         };
-        if !workspace.state.join("state.json").exists() {
-            return Action::Reply(rpc::error(
-                &request.id,
-                "WORKSPACE_UNMANAGED",
-                "workspace has no managed state",
-                false,
-            ));
-        }
-        match store::gc(&workspace.state, dry_run, min_age) {
+        match store::gc(&state, dry_run, min_age) {
             Ok(report) => Action::Reply(rpc::response(
                 &request.id,
                 serde_json::to_value(report).unwrap_or(Value::Null),
@@ -983,12 +996,21 @@ impl Session {
             ));
         }
 
+        let store_complete = replica.manifest.entries.iter().all(|entry| {
+            entry
+                .digest
+                .as_ref()
+                .map(|digest| store::blob_path(&replica.store, digest).exists())
+                .unwrap_or(true)
+        });
         if let Some(digest) = desired.as_deref() {
             if digest == replica.manifest.digest
                 && replica.policy_digest.as_deref() == Some(policy_digest.as_str())
+                && store_complete
             {
                 // A no-op is a point of use: verify even after a commit under this claim, because
-                // a command may have changed the tree since then.
+                // a command may have changed the tree since then. A missing store blob skips the
+                // shortcut so the transaction can upload it and repair the store.
                 if let Err(error) = sync::verify_and_repair(&mut replica) {
                     return Action::Reply(error_response(&request.id, &error));
                 }
@@ -3125,6 +3147,136 @@ mod tests {
                 "workspaceId":"pool-wire","minAgeMs":0}}),
         );
         assert_eq!(gc["result"]["skipped"], false, "{gc}");
+    }
+
+    #[test]
+    fn store_operations_work_without_an_open_on_this_connection() {
+        let (root, _state_root, _env) = pool_workspace("store-fresh");
+        let mut first = Session::new().unwrap();
+        init(&mut first);
+        call(
+            &mut first,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"store-fresh","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        let lease = call(
+            &mut first,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.lease","params":{
+                "workspaceId":"store-fresh","operationId":"seed","ttlMs":60000}}),
+        );
+        let lease_id = lease["result"]["leaseId"].as_str().unwrap().to_string();
+        let (_, digest) = commit_file(&mut first, "store-fresh", &lease_id, 0, "a.txt", b"store");
+        call(
+            &mut first,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.release","params":{"leaseId":lease_id}}),
+        );
+
+        // A different connection never opened this workspace.
+        let mut second = Session::new().unwrap();
+        init(&mut second);
+        let pin = call(
+            &mut second,
+            json!({"jsonrpc":"2.0","id":"p","method":"store.pin","params":{
+                "workspaceId":"store-fresh","manifestDigest":digest,"ttlMs":60000}}),
+        );
+        assert!(pin["result"]["pinId"].is_string(), "{pin}");
+        let pin_id = pin["result"]["pinId"].as_str().unwrap().to_string();
+        let gc = call(
+            &mut second,
+            json!({"jsonrpc":"2.0","id":"g","method":"store.gc","params":{
+                "workspaceId":"store-fresh","dryRun":true,"minAgeMs":0}}),
+        );
+        assert_eq!(gc["result"]["skipped"], false, "{gc}");
+        let unpin = call(
+            &mut second,
+            json!({"jsonrpc":"2.0","id":"u","method":"store.unpin","params":{
+                "workspaceId":"store-fresh","pinId":pin_id}}),
+        );
+        assert_eq!(unpin["result"]["released"], true, "{unpin}");
+    }
+
+    #[test]
+    fn a_store_operation_for_an_unknown_workspace_is_refused() {
+        let (_root, _state_root, _env) = pool_workspace("store-unknown");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let missing = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"store.gc","params":{
+                "workspaceId":"store-never-opened","dryRun":true}}),
+        );
+        assert_eq!(missing["error"]["code"], "WORKSPACE_UNKNOWN", "{missing}");
+    }
+
+    #[test]
+    fn create_derived_false_never_creates_an_empty_replica() {
+        let (root, _state_root, _env) = pool_workspace("no-create");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"no-create","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        let held = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{
+                "workspaceId":"no-create","operationId":"one","owner":"a","maxReplicas":1}}),
+        );
+        assert!(held["result"]["claimId"].is_string(), "{held}");
+        let refused = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                "workspaceId":"no-create","operationId":"two","owner":"b","maxReplicas":1,
+                "createDerived":false}}),
+        );
+        assert_eq!(
+            refused["error"]["code"], "REPLICA_POOL_EXHAUSTED",
+            "{refused}"
+        );
+        assert!(!root.join(".fleet/replicas/1").exists());
+    }
+
+    #[test]
+    fn scratch_unmanaged_open_migrates_old_managed_scratch_state() {
+        let (root, state, _env) = pool_workspace("scratch-migrate");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"scratch-migrate","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(state.join("scratch-migrate/state.json").exists());
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"u","method":"workspace.open","params":{
+                "workspaceId":"scratch-migrate","root":root.to_string_lossy(),"unmanaged":true}}),
+        );
+        assert_eq!(opened["result"]["state"], "UNMANAGED", "{opened}");
+        assert!(!state.join("scratch-migrate/state.json").exists());
+        assert!(state.join("scratch-migrate.managed-legacy").is_dir());
+        assert!(!state
+            .join("scratch-migrate.managed-legacy/state.json")
+            .exists());
+    }
+
+    #[test]
+    fn scratch_unmanaged_open_still_refuses_a_managed_non_scratch_id() {
+        let (root, _state, _env) = pool_workspace("managed-refusal");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"managed-refusal","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        let refused = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"u","method":"workspace.open","params":{
+                "workspaceId":"managed-refusal","root":root.to_string_lossy(),"unmanaged":true}}),
+        );
+        assert_eq!(refused["error"]["code"], "WORKSPACE_MANAGED", "{refused}");
     }
 
     fn sorted_names(path: &Path) -> Vec<String> {

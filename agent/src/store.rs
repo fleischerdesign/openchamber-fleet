@@ -715,6 +715,14 @@ mod tests {
     }
 
     #[test]
+    fn pin_requires_a_published_manifest() {
+        let state = temp("pin-unpublished");
+        let manifest = Manifest::from_entries(vec![content("missing").0]).unwrap();
+        let error = pin(&state, &manifest.digest, 60_000).unwrap_err();
+        assert!(error.starts_with("MANIFEST_MISMATCH"), "{error}");
+    }
+
+    #[test]
     fn gc_skips_while_a_sync_holds_the_shared_lock() {
         let state = temp("gc-lock");
         let shared = lock_shared(&state).unwrap();

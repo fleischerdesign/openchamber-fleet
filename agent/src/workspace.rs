@@ -963,10 +963,46 @@ pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
     let root = resolve_root(root_input)?;
     assert_root_unowned(id, &root)?;
     let state = state_root().join(id);
-    if state.join("state.json").exists() {
-        return Err(format!(
-            "WORKSPACE_MANAGED workspace {id} is already managed; refusing to make it unmanaged"
-        ));
+    let state_file = state.join("state.json");
+    if state_file.exists() {
+        // A scratch id may have been created by an old agent/controller as managed state. Convert
+        // it once, only for scratch ids, only for the same root, and only while it is idle.
+        if !id.starts_with("scratch-") {
+            return Err(format!(
+                "WORKSPACE_MANAGED workspace {id} is already managed; refusing to make it unmanaged"
+            ));
+        }
+        let value: WorkspaceState =
+            serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
+                .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+        if !same_root(&value.root, &root) {
+            return Err(format!(
+                "WORKSPACE_MANAGED scratch workspace {id} is registered at {} not {}",
+                value.root,
+                root.display()
+            ));
+        }
+        let derived_busy = fs::read_dir(state.join(REPLICA_STATE_DIR))
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let replica = entry.path();
+                    journal_exists(&replica) || !claim_is_free(&replica.join("claim.lock"))
+                })
+            })
+            .unwrap_or(false);
+        if journal_exists(&state) || !claim_is_free(&state.join("lease.lock")) || derived_busy {
+            return Err(format!(
+                "WORKSPACE_BUSY scratch workspace {id} still has a journal or a held claim"
+            ));
+        }
+        let backup = state.with_file_name(format!("{id}.managed-legacy"));
+        if backup.exists() {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        fs::rename(&state, &backup).map_err(io_message)?;
+        // A backup directory with state.json would still look like a workspace to the root
+        // registry, and its own root would overlap this one. Keep the files, drop the marker.
+        let _ = fs::remove_file(backup.join("state.json"));
     }
     match fs::symlink_metadata(&root) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}

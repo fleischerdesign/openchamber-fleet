@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,9 @@ pub struct StatEntry {
     pub ctime_ns: i64,
     #[serde(default)]
     pub link: Option<String>,
+    /// The managed path was absent when the baseline was captured. It is drift, not a baseline.
+    #[serde(default)]
+    pub missing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,8 +70,23 @@ pub fn capture(
             continue;
         }
         let path = root.join(&entry.path);
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("cannot stat {}: {error}", entry.path))?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                entries.push(StatEntry {
+                    path: entry.path.clone(),
+                    kind: "missing".into(),
+                    ino: 0,
+                    size: 0,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                    link: None,
+                    missing: true,
+                });
+                continue;
+            }
+            Err(error) => return Err(format!("cannot stat {}: {error}", entry.path)),
+        };
         if metadata.file_type().is_symlink() {
             let link = fs::read_link(&path)
                 .map_err(|error| format!("cannot read link {}: {error}", entry.path))?;
@@ -80,6 +98,7 @@ pub fn capture(
                 mtime_ns: mtime_ns(&metadata),
                 ctime_ns: ctime_ns(&metadata),
                 link: Some(link.to_string_lossy().to_string()),
+                missing: false,
             });
         } else {
             entries.push(StatEntry {
@@ -94,6 +113,7 @@ pub fn capture(
                 mtime_ns: mtime_ns(&metadata),
                 ctime_ns: ctime_ns(&metadata),
                 link: None,
+                missing: false,
             });
         }
     }
@@ -127,6 +147,14 @@ pub fn mismatches(
         .collect();
     let mut drift = Vec::new();
     for entry in &manifest.entries {
+        if cached
+            .get(entry.path.as_str())
+            .map(|previous| previous.missing)
+            .unwrap_or(false)
+        {
+            drift.push(entry.path.clone());
+            continue;
+        }
         let target = root.join(&entry.path);
         let metadata = match fs::symlink_metadata(&target) {
             Ok(metadata) => metadata,
@@ -172,6 +200,54 @@ pub fn mismatches(
             || previous.size != metadata.len()
             || previous.mtime_ns != mtime_ns(&metadata)
             || previous.ctime_ns != ctime_ns(&metadata)
+        {
+            drift.push(entry.path.clone());
+        }
+    }
+    Ok(drift)
+}
+
+fn expected_mode(mode: &str) -> u32 {
+    u32::from_str_radix(mode, 8).unwrap_or(0) & 0o7777
+}
+
+/// Compare a managed tree against the committed manifest without a trusted stat baseline. This is
+/// used when a cache is missing or belongs to another generation: missing paths, wrong types,
+/// symlink targets, sizes and modes are drift; same-size content changes are invisible by design.
+pub fn manifest_mismatches(root: &Path, manifest: &Manifest) -> Result<Vec<String>, String> {
+    let mut drift = Vec::new();
+    for entry in &manifest.entries {
+        let target = root.join(&entry.path);
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                drift.push(entry.path.clone());
+                continue;
+            }
+            Err(error) => return Err(format!("cannot stat {}: {error}", entry.path)),
+        };
+        if entry.is_dir() {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                drift.push(entry.path.clone());
+            }
+            continue;
+        }
+        if entry.is_symlink() {
+            if !metadata.file_type().is_symlink() {
+                drift.push(entry.path.clone());
+                continue;
+            }
+            let link = fs::read_link(&target)
+                .map_err(|error| format!("cannot read link {}: {error}", entry.path))?;
+            if entry.link.as_deref() != Some(link.to_string_lossy().as_ref()) {
+                drift.push(entry.path.clone());
+            }
+            continue;
+        }
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() != entry.size
+            || metadata.permissions().mode() & 0o7777 != expected_mode(&entry.mode)
         {
             drift.push(entry.path.clone());
         }
@@ -238,5 +314,60 @@ mod tests {
         // Rewriting the same bytes changes ctime; the stat cache is intentionally strict.
         fs::write(root.join("a.txt"), b"same").unwrap();
         assert!(!mismatches(&root, &manifest, &cache).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod missing_tests {
+    use super::*;
+    use crate::model::{sha256_hex, Entry};
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "fleet-agent-stat-missing-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn file_entry(path: &str, content: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: "file".into(),
+            mode: "0644".into(),
+            size: content.len() as u64,
+            mtime_ms: 0,
+            digest: Some(format!("sha256:{}", sha256_hex(content.as_bytes()))),
+            link: None,
+        }
+    }
+
+    #[test]
+    fn capture_records_a_missing_path_and_mismatches_reports_it() {
+        let root = temp("capture");
+        let manifest = Manifest::from_entries(vec![file_entry("gone.txt", "x")]).unwrap();
+        let cache = capture(&root, 1, &manifest.digest, &manifest).unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries[0].missing);
+        assert_eq!(
+            mismatches(&root, &manifest, &cache).unwrap(),
+            vec!["gone.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_stale_baseline_is_checked_against_the_manifest_not_blessed() {
+        let root = temp("stale");
+        let manifest = Manifest::from_entries(vec![file_entry("a.txt", "one")]).unwrap();
+        let mut stale = capture(&root, 1, &manifest.digest, &manifest).unwrap();
+        stale.generation = 0;
+        stale.manifest_digest = "sha256:other".into();
+        assert_eq!(
+            manifest_mismatches(&root, &manifest).unwrap(),
+            vec!["a.txt".to_string()]
+        );
     }
 }
