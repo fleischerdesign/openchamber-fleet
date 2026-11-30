@@ -3,7 +3,6 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  compileExcludes,
   hostAllows,
   isOpenChamberInternalDirectory,
   loadConfigDocuments,

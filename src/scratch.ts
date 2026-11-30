@@ -1,7 +1,7 @@
 /** Explicit remote-only workspace for sessions without a local source tree. */
 
 import crypto from 'node:crypto';
-import { compileExcludes, loadHostsOnlyConfig } from './config.js';
+import { loadHostsOnlyConfig } from './config.js';
 import type { HostConfig, WorkspaceConfig } from './config.js';
 
 export interface ScratchIdentity {

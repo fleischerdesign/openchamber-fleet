@@ -2,7 +2,7 @@
 
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { compileExcludes, hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
+import { hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import type { HostConfig, HostOperation, WorkspaceConfig } from '../config.js';
 import { parseDurationMs } from '../duration.js';
 import { FleetError, friendlyErrorMessage } from '../errors.js';

@@ -240,7 +240,7 @@ export interface OwnershipEntry {
 
 export interface SweepSkip {
   readonly path: string;
-  readonly reason: 'changed' | 'enotempty' | 'eacces' | 'mount';
+  readonly reason: 'changed' | 'enotempty' | 'eacces' | 'mount' | 'content' | 'type-conflict' | 'recoverable';
 }
 
 /**
