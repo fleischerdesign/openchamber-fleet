@@ -1,7 +1,8 @@
 //! Transactional one-way synchronization: begin → entries → plan → blobs → commit.
 //!
 //! The journal is the truth across crashes. A workspace with a journal is in `RECOVERY` and
-//! refuses leases until the transaction is completed or aborted.
+//! refuses claims until the transaction is completed or aborted. Protocol 1.3 has one managed
+//! sync contract: every transaction classifies ownership, enforces the grant and sweeps.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -14,11 +15,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::model::{digest_of, Entry, Manifest, Policy};
-use crate::ownership::{self, OwnershipEntry, OwnershipScan, RetainedEntry};
+use crate::ownership::{self, OwnershipEntry, OwnershipScan, RetainedEntry, Transition};
 use crate::probe::{self, FsProbe};
 use crate::stat;
 use crate::store;
 use crate::workspace::{self, AppliedPolicy, OwnershipGrant, Replica, RootIdentity};
+
+/// The journal schema this agent writes. A journal below it is from a pre-0.13 agent and is never
+/// resumed, discarded or wiped.
+pub const SCHEMA: u64 = 2;
 
 /// A transaction failure that may carry structured protocol data.
 ///
@@ -91,6 +96,7 @@ impl From<String> for SyncError {
             "OWNERSHIP_REQUIRED",
             "NAME_COLLISION",
             "ROOT_MISMATCH",
+            "STATE_TOO_OLD",
         ];
         let mut parts = value.splitn(2, ' ');
         let candidate = parts.next().unwrap_or("");
@@ -116,6 +122,9 @@ pub struct Change {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxnRecord {
+    /// Journal schema marker. Journals without schema 2 are refused before any operation.
+    #[serde(default = "old_schema")]
+    pub schema: u64,
     #[serde(rename = "txnId")]
     pub txn_id: String,
     pub workspace: String,
@@ -123,18 +132,10 @@ pub struct TxnRecord {
     pub base_generation: u64,
     pub phase: String,
     pub policy: Policy,
-    /// Digest of the compiled exclude AST supplied by the controller. `None` for legacy
-    /// transactions that only carry raw patterns.
+    /// Digest of the compiled exclude AST supplied by the controller. Required for schema 2.
     #[serde(default, rename = "matcherDigest")]
-    pub matcher_digest: Option<String>,
-    /// The `invariant` contract is the only one that classifies, requires a grant for, and sweeps
-    /// foreign paths. A default `claim` and the legacy `lease` keep the verify/repair behavior.
-    #[serde(default)]
-    pub sweep: bool,
-    #[serde(default, rename = "leaseId")]
-    pub lease_id: String,
-    /// The pool claim that owns this transaction. Old journals have an empty value and are owned
-    /// through `lease_id` alone.
+    pub matcher_digest: String,
+    /// The pool claim that owns this transaction.
     #[serde(default, rename = "claimId")]
     pub claim_id: String,
     #[serde(default, rename = "replicaId")]
@@ -165,8 +166,38 @@ pub struct TxnRecord {
     /// Mount points and similar paths the scan kept and the commit must report.
     #[serde(default)]
     pub retained: Vec<RetainedEntry>,
+    /// Desired paths whose disk type differs. Part of the delete set, never a content change.
+    #[serde(default)]
+    pub transitions: Vec<Transition>,
     #[serde(rename = "startedAt")]
     pub started_at: u64,
+}
+
+fn old_schema() -> u64 {
+    1
+}
+
+impl TxnRecord {
+    /// Whether this journal may be resumed by this agent. A pre-0.13 journal is `STATE_TOO_OLD`.
+    pub fn ensure_current(&self) -> Result<(), String> {
+        if self.schema != SCHEMA || self.matcher_digest.is_empty() {
+            return Err(format!(
+                "STATE_TOO_OLD this journal was written before protocol 1.3 (schema {}, matcher {}); finish or abort it with fleet-agent 0.12 before upgrading, or remove the workspace state and re-adopt the root",
+                self.schema, self.matcher_digest
+            ));
+        }
+        Ok(())
+    }
+
+    /// Derived from the journal, never from the possibly-torn committed manifest: a desired path
+    /// was in the previous manifest exactly when the journal has no `add` change for it.
+    #[allow(dead_code)]
+    pub fn was_managed(&self, path: &str) -> bool {
+        !self
+            .changes
+            .iter()
+            .any(|change| change.action == "add" && change.path == path)
+    }
 }
 
 /// A controller's request to write a durable ownership grant with a commit.
@@ -184,29 +215,7 @@ pub struct SweepSkip {
     pub reason: String,
 }
 
-#[allow(dead_code)]
-pub fn begin(
-    replica: &Replica,
-    policy: Policy,
-    base_generation: u64,
-    txn_id: &str,
-    claim_id: &str,
-) -> Result<TxnRecord, String> {
-    begin_with_entries(
-        replica,
-        policy,
-        base_generation,
-        txn_id,
-        claim_id,
-        None,
-        None,
-        Vec::new(),
-        false,
-    )
-}
-
-/// Begin a transaction seeded from a published manifest. This is the `known` mode: the controller
-/// skips `sync.entries` and plans/commits against the seeded entries.
+/// Begin a transaction seeded from a published manifest or from streamed entries.
 #[allow(clippy::too_many_arguments)]
 pub fn begin_with_entries(
     replica: &Replica,
@@ -215,9 +224,8 @@ pub fn begin_with_entries(
     txn_id: &str,
     claim_id: &str,
     source_manifest: Option<String>,
-    matcher_digest: Option<String>,
+    matcher_digest: String,
     entries: Vec<Entry>,
-    sweep: bool,
 ) -> Result<TxnRecord, String> {
     if workspace::read_journal(&replica.state)?.is_some() {
         return Err("RECOVERY_REQUIRED workspace has an unfinished transaction".into());
@@ -233,14 +241,13 @@ pub fn begin_with_entries(
         .map(|value| value.as_millis() as u64)
         .unwrap_or(0);
     let record = TxnRecord {
+        schema: SCHEMA,
         txn_id: txn_id.to_string(),
         workspace: replica.workspace_id.clone(),
         base_generation,
         phase: "entries".into(),
         policy,
         matcher_digest,
-        sweep,
-        lease_id: claim_id.to_string(),
         claim_id: claim_id.to_string(),
         replica_id: replica.id,
         source_manifest,
@@ -254,6 +261,7 @@ pub fn begin_with_entries(
         ownership_required: false,
         ownership_grant: None,
         retained: Vec::new(),
+        transitions: Vec::new(),
         started_at: now,
     };
     {
@@ -278,26 +286,17 @@ pub fn add_entries(
             .map(|entry| entry.path.clone())
             .collect();
     }
-    // The invariant path streams a manifest the controller already filtered with the agent's
-    // compiled AST. An excluded entry means the controller evaluated a different policy, which is
-    // a contract violation and must never be repaired silently. Store-seeded (`known`) entries
-    // and legacy transactions (no matcher digest) keep the filtering behavior.
-    let streamed_contract = record.matcher_digest.is_some() && record.source_manifest.is_none();
-    let compiled = if streamed_contract {
-        Some(record.policy.compile()?)
-    } else {
-        None
-    };
+    // Streamed and seeded entries are held to the same compiled matcher. An excluded entry means
+    // the controller evaluated a different policy; that is a contract violation, never a silent
+    // filter.
+    let compiled = record.policy.compile()?;
     for entry in entries {
         entry.validate()?;
-        if let Some(policy) = &compiled {
-            if policy.is_excluded(&entry.path, entry.is_dir()) {
-                return Err(format!(
-                    "INVALID_REQUEST streamed entry {} is excluded by matcher {}",
-                    entry.path,
-                    record.matcher_digest.as_deref().unwrap_or_default()
-                ));
-            }
+        if compiled.is_excluded(&entry.path, entry.is_dir()) {
+            return Err(format!(
+                "INVALID_REQUEST entry {} is excluded by matcher {}",
+                entry.path, record.matcher_digest
+            ));
         }
         if !record.seen.insert(entry.path.clone()) {
             return Err(format!("duplicate entry {}", entry.path));
@@ -308,56 +307,6 @@ pub fn add_entries(
         }
     }
     let _ = replica;
-    Ok(())
-}
-
-/// Reject an unsafe parent before a journal is written. The leaf itself may be any existing type:
-/// a file, directory or symlink transition is resolved by the delete pass, not by a recursive
-/// replacement. A parent that the desired manifest turns into a directory is allowed even while it
-/// is still a file, because the delete pass removes it before directory creation.
-fn validate_actual_target(
-    root: &Path,
-    entry: &Entry,
-    desired_dirs: &HashSet<&str>,
-) -> Result<(), String> {
-    let segments: Vec<&str> = entry.path.split('/').collect();
-    let mut current = root.to_path_buf();
-    for segment in &segments[..segments.len().saturating_sub(1)] {
-        current.push(segment);
-        let relative = current
-            .strip_prefix(root)
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!("PATH_UNSAFE {} traverses a symlink", entry.path));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                if !desired_dirs.contains(relative.as_str()) {
-                    return Err(format!(
-                        "PATH_UNSAFE {} has a non-directory parent",
-                        entry.path
-                    ));
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_message(error)),
-        }
-    }
-    Ok(())
-}
-
-fn validate_actual_targets(record: &TxnRecord, replica: &Replica) -> Result<(), String> {
-    let desired_dirs: HashSet<&str> = record
-        .entries
-        .iter()
-        .filter(|entry| entry.is_dir())
-        .map(|entry| entry.path.as_str())
-        .collect();
-    for entry in &record.entries {
-        validate_actual_target(&replica.root, entry, &desired_dirs)?;
-    }
     Ok(())
 }
 
@@ -372,13 +321,7 @@ pub struct PlanResult {
 }
 
 pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, SyncError> {
-    // Only the invariant contract classifies names and ownership. A claim or lease transaction
-    // never probes the filesystem and never rejects a pair the destination folds together.
-    let probe = if record.sweep {
-        probe::probe_root(&replica.root)
-    } else {
-        FsProbe::exact()
-    };
+    let probe = probe::probe_root(&replica.root);
     let result = compute(record, replica, &probe)?;
     {
         let _lock = workspace::registry_lock()?;
@@ -399,7 +342,7 @@ fn name_collision(desired: &Manifest, probe: &FsProbe) -> Option<(String, String
     let mut directories: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for entry in &desired.entries {
         let (parent, name) = match entry.path.rsplit_once('/') {
-            Some((parent, name)) => (parent, name),
+            Some((parent, _name)) => (parent, entry.path.as_str()),
             None => ("", entry.path.as_str()),
         };
         directories.entry(parent).or_default().push(name);
@@ -440,45 +383,39 @@ pub fn compute(
         return Err(SyncError::new("INVALID_REQUEST", "plan already computed"));
     }
     let policy = record.policy.compile()?;
-    // Excluded entries are unmanaged: remove them before the plan, store completion, residual
-    // repair and published manifest. A materialization must never write an excluded local file.
-    // Streamed entries under a verified matcher digest were already filtered by the controller;
-    // an excluded entry there is rejected in `add_entries`, not filtered here. Store-seeded and
-    // legacy transactions keep the filtering step.
-    let streamed_contract = record.matcher_digest.is_some() && record.source_manifest.is_none();
-    let desired_entries: Vec<Entry> = if streamed_contract {
-        record.entries.clone()
-    } else {
-        record
-            .entries
-            .iter()
-            .filter(|entry| !policy.is_excluded(&entry.path, entry.is_dir()))
-            .cloned()
-            .collect()
-    };
+    // One matcher check for streamed and seeded entries. A controller streams entries it already
+    // filtered under the claim matcher; an excluded streamed entry is a contract violation. A
+    // store-seeded manifest is a published tree snapshot and is filtered by the current policy,
+    // which is how a materialization under new excludes removes an excluded path from its manifest.
+    let streamed = record.source_manifest.is_none();
+    let mut desired_entries = Vec::with_capacity(record.entries.len());
+    for entry in &record.entries {
+        if policy.is_excluded(&entry.path, entry.is_dir()) {
+            if streamed {
+                return Err(SyncError::new(
+                    "INVALID_REQUEST",
+                    format!(
+                        "entry {} is excluded by matcher {}",
+                        entry.path, record.matcher_digest
+                    ),
+                ));
+            }
+            continue;
+        }
+        desired_entries.push(entry.clone());
+    }
     let desired = Manifest::from_entries(desired_entries)?;
 
     // A folding destination filesystem cannot hold two names that fold to one entry. Refuse the
-    // pair before anything is written; an exact filesystem keeps both. Only the invariant contract
-    // checks this: a claim or lease keeps the pre-invariant wire behavior.
-    if record.sweep {
-        if let Some((left, right, fold)) = name_collision(&desired, probe) {
-            return Err(SyncError::with_data(
-                "NAME_COLLISION",
-                format!(
-                    "{left} and {right} fold to one name on the destination filesystem ({fold})"
-                ),
-                json!({"paths": [left, right], "fold": fold}),
-            ));
-        }
+    // pair before anything is written; an exact filesystem keeps both.
+    if let Some((left, right, fold)) = name_collision(&desired, probe) {
+        return Err(SyncError::with_data(
+            "NAME_COLLISION",
+            format!("{left} and {right} fold to one name on the destination filesystem ({fold})"),
+            json!({"paths": [left, right], "fold": fold}),
+        ));
     }
 
-    let desired_dirs: HashSet<&str> = desired
-        .entries
-        .iter()
-        .filter(|entry| entry.is_dir())
-        .map(|entry| entry.path.as_str())
-        .collect();
     let old: BTreeMap<&str, &Entry> = replica
         .manifest
         .entries
@@ -490,7 +427,6 @@ pub fn compute(
     let mut seen = HashSet::new();
 
     for entry in &desired.entries {
-        validate_actual_target(&replica.root, entry, &desired_dirs)?;
         seen.insert(entry.path.as_str());
         // The store must be complete for the whole desired manifest, not only for changed paths.
         // This is what repairs a legacy/adopted workspace whose tree already matches but whose
@@ -521,34 +457,23 @@ pub fn compute(
         }
     }
 
-    if policy.delete_managed {
-        for previous in &replica.manifest.entries {
-            if seen.contains(previous.path.as_str()) {
-                continue;
-            }
-            if policy.is_excluded(&previous.path, previous.is_dir())
-                || policy.is_preserved(&previous.path, previous.is_dir())
-            {
-                continue;
-            }
-            changes.push(Change {
-                action: "delete".into(),
-                path: previous.path.clone(),
-            });
+    for previous in &replica.manifest.entries {
+        if seen.contains(previous.path.as_str()) {
+            continue;
         }
+        if policy.is_excluded(&previous.path, previous.is_dir()) {
+            continue;
+        }
+        changes.push(Change {
+            action: "delete".into(),
+            path: previous.path.clone(),
+        });
     }
 
     changes.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
     needed.sort();
     needed.dedup();
-    let scan = classify_ownership(
-        replica,
-        &desired,
-        &record.policy,
-        &policy,
-        probe,
-        record.sweep,
-    )?;
+    let scan = classify_ownership(replica, &desired, &record.policy, &policy, probe)?;
     let plan_digest = digest_of_changes_and_ownership(&changes, &scan.entries);
 
     record.phase = "planned".into();
@@ -559,6 +484,7 @@ pub fn compute(
     record.ownership_digest = Some(scan.digest.clone());
     record.ownership_required = scan.required;
     record.retained = scan.retained.clone();
+    record.transitions = scan.transitions.clone();
     record.entries = desired.entries;
     Ok(PlanResult {
         plan_digest,
@@ -576,6 +502,7 @@ fn empty_scan() -> OwnershipScan {
         digest: ownership::digest(&[]),
         required: false,
         retained: Vec::new(),
+        transitions: Vec::new(),
     }
 }
 
@@ -585,12 +512,7 @@ fn classify_ownership(
     policy: &Policy,
     compiled: &crate::model::CompiledPolicy,
     probe: &FsProbe,
-    sweep: bool,
 ) -> Result<OwnershipScan, SyncError> {
-    if !sweep {
-        // A claim or lease never classifies, never requires a grant and never sweeps.
-        return Ok(empty_scan());
-    }
     if !probe.preserving && !probe.folds() {
         // The filesystem rewrites names arbitrarily, so no manifest path can be trusted and the
         // invariant cannot be established.
@@ -604,6 +526,7 @@ fn classify_ownership(
         // A preview of an absent replica has no disk to classify.
         return Ok(empty_scan());
     }
+    check_root_identity(replica)?;
     let current_policy_digest = policy_digest(policy)?;
     ownership::scan(&ownership::ScanInput {
         root: &replica.root,
@@ -614,14 +537,17 @@ fn classify_ownership(
         previous_policy: replica.policy.as_ref(),
         previous_policy_digest: replica.policy_digest.as_deref(),
         current_policy_digest: &current_policy_digest,
-        probe,
     })
     .map_err(|error| match error {
         ownership::ScanError::Io(message) => SyncError::from(message),
-        ownership::ScanError::Unsupported { path, reason } => SyncError::with_data(
+        ownership::ScanError::Unsupported {
+            path,
+            reason,
+            retained,
+        } => SyncError::with_data(
             "UNSUPPORTED_METADATA",
             format!("{reason} at {path} cannot be represented in a manifest"),
-            json!({"path": path, "reason": reason}),
+            json!({"path": path, "reason": reason, "retained": retained}),
         ),
     })
 }
@@ -785,6 +711,7 @@ pub fn commit(
     plan_digest: &str,
     grant: Option<&GrantRequest>,
 ) -> Result<(u64, String, Vec<SweepSkip>), SyncError> {
+    record.ensure_current()?;
     if record.phase != "planned" {
         return Err(SyncError::new(
             "INVALID_REQUEST",
@@ -795,59 +722,68 @@ pub fn commit(
         return Err(SyncError::new("PLAN_MISMATCH", "planDigest does not match"));
     }
     ensure_blobs(record, replica)?;
-    validate_actual_targets(record, replica)?;
     let desired = Manifest::from_entries(record.entries.clone())?;
     store::validate_manifest_blobs(&replica.store, &desired)?;
     let policy = record.policy.compile()?;
 
-    // Recompute the ownership set under the claim. The plan digest binds it, so a path that
-    // appeared or disappeared since the plan is a stale plan, not a silent delete. A replaced
-    // inode keeps the same set and is handled per entry during apply. A claim or lease keeps an
-    // empty set and never resolves a grant.
-    let probe = if record.sweep {
-        probe::probe_root(&replica.root)
-    } else {
-        FsProbe::exact()
-    };
-    let scan = classify_ownership(
-        replica,
-        &desired,
-        &record.policy,
-        &policy,
-        &probe,
-        record.sweep,
-    )?;
+    // Recompute the ownership set and the transitions under the claim. The plan digest binds the
+    // ownership set; a changed transition set is also a stale plan. Both are checked while the
+    // journal is still `planned` and abortable.
+    let probe = probe::probe_root(&replica.root);
+    let scan = classify_ownership(replica, &desired, &record.policy, &policy, &probe)?;
     if record.ownership_digest.as_deref() != Some(scan.digest.as_str()) {
         return Err(SyncError::new(
             "PLAN_MISMATCH",
             "the ownership set changed since the plan; plan again",
         ));
     }
-    let accepted = if record.sweep {
-        let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
-        resolve_grant(replica, &scan, grant, &current_matcher)?
-    } else {
-        None
-    };
-    // A root replaced since the journal was written must not receive an apply under any contract.
+    if record.transitions != scan.transitions {
+        return Err(SyncError::with_data(
+            "PLAN_MISMATCH",
+            "the type-transition set changed since the plan; plan again",
+            json!({"reason": "transitions"}),
+        ));
+    }
+    // An ownership overwrite is consent for the object the plan saw, not merely for its path. A
+    // replacement between plan and commit is refused while the journal is still `planned`.
+    for planned in record
+        .ownership
+        .iter()
+        .filter(|entry| entry.action == "overwrite")
+    {
+        let current = scan
+            .entries
+            .iter()
+            .find(|entry| entry.path == planned.path && entry.action == "overwrite");
+        let Some(current) = current else {
+            return Err(SyncError::with_data(
+                "PLAN_MISMATCH",
+                "the ownership set changed since the plan; plan again",
+                json!({"path": planned.path}),
+            ));
+        };
+        if (planned.dev, planned.ino) != (0, 0)
+            && (planned.dev, planned.ino) != (current.dev, current.ino)
+        {
+            return Err(SyncError::with_data(
+                "PLAN_MISMATCH",
+                format!("{} was replaced after the plan; plan again", planned.path),
+                json!({"path": planned.path, "reason": "replaced"}),
+            ));
+        }
+    }
+    let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
+    let accepted = resolve_grant(replica, &scan, grant, &current_matcher)?;
+    // A root replaced since the journal was written must not receive an apply.
     check_root_identity(replica)?;
     // Keep the plan's entries: their recorded identity is the TOCTOU guard for the sweep. The
-    // digest covers path/type/action only, so a replaced inode still matches the plan. Without a
-    // sweep there is no ownership entry at all.
-    if !record.sweep {
-        record.ownership = Vec::new();
-        record.retained = Vec::new();
-    } else {
-        record.retained = scan.retained.clone();
-    }
+    // digest covers path/type/action only, so a replaced inode still matches the plan.
+    record.retained = scan.retained.clone();
     record.ownership_digest = Some(scan.digest.clone());
     record.ownership_required = scan.required;
     record.ownership_grant = accepted;
 
-    // The apply phase is recorded first: a crash from here on is recovered by completion. An empty
-    // plan verifies against the desired manifest in `finish`; it must not verify the old manifest,
-    // which could repair a path the current policy excludes. A verification failure clears the
-    // journal there.
+    // The apply phase is recorded first: a crash from here on is recovered by completion.
     record.phase = "applying".into();
     {
         let _lock = workspace::registry_lock()?;
@@ -862,29 +798,18 @@ pub fn resume(
     record: &mut TxnRecord,
     replica: &mut Replica,
 ) -> Result<(u64, String, Vec<SweepSkip>), SyncError> {
+    record.ensure_current()?;
     if record.phase != "applying" {
         return Err(SyncError::new(
             "INVALID_REQUEST",
             "transaction is not in apply",
         ));
     }
-    if record.changes.is_empty() {
-        if let Err(error) = ensure_blobs(record, replica) {
-            let _lock = workspace::registry_lock()?;
-            workspace::clear_journal(&replica.state)?;
-            return Err(error.into());
-        }
-    } else {
-        ensure_blobs(record, replica)?;
-    }
+    ensure_blobs(record, replica)?;
     // A root replaced since the journal was written must not receive a resume.
     check_root_identity(replica)?;
-    // An older `claim` journal may carry an ownership set. Without the invariant flag it must not
-    // sweep on recovery either.
-    if !record.sweep {
-        record.ownership = Vec::new();
-        record.retained = Vec::new();
-    }
+    // Resume never recomputes the foreign set, never resolves a grant and never raises
+    // OWNERSHIP_REQUIRED: the journal's grant is the consent that was already accepted.
     let desired = Manifest::from_entries(record.entries.clone())?;
     let policy = record.policy.compile()?;
     fault_point()?;
@@ -898,8 +823,10 @@ pub fn recover_replica(replica: &mut Replica) -> Result<(), SyncError> {
     let Some(value) = workspace::read_journal(&replica.state)? else {
         return Ok(());
     };
+    workspace::ensure_journal_schema(&value).map_err(SyncError::from)?;
     let mut record: TxnRecord = serde_json::from_value(value)
         .map_err(|error| SyncError::new("STORE_CORRUPT", format!("journal is corrupt: {error}")))?;
+    record.ensure_current()?;
     if record.phase != "applying" {
         let _lock = workspace::registry_lock()?;
         workspace::clear_journal(&replica.state)?;
@@ -920,9 +847,18 @@ fn ensure_blobs(record: &TxnRecord, replica: &Replica) -> Result<(), String> {
 
 /// Test-only fault injection, selected by FLEET_AGENT_FAULT. Never set in production.
 fn fault_point() -> Result<(), String> {
+    fault("applying")
+}
+
+fn fault(name: &str) -> Result<(), String> {
     match std::env::var("FLEET_AGENT_FAULT").as_deref() {
-        Ok("crash:applying") => std::process::abort(),
-        Ok("disk-full:applying") => Err("DISK_FULL simulated for fault injection".into()),
+        Ok(value) if value == format!("crash:{name}") => std::process::abort(),
+        Ok(value) if value == format!("disk-full:{name}") => {
+            Err("DISK_FULL simulated for fault injection".into())
+        }
+        Ok(value) if value == format!("blocked:{name}") => {
+            Err("PLAN_MISMATCH simulated blocked mandatory removal".into())
+        }
         _ => Ok(()),
     }
 }
@@ -934,6 +870,7 @@ fn verify_for_commit(
     replica: &Replica,
     manifest: &Manifest,
     changes: &[Change],
+    transitions: &[Transition],
     mtime_watermark: &mut i64,
 ) -> Result<(), String> {
     let cache = stat::read(&replica.stat_file());
@@ -943,7 +880,15 @@ fn verify_for_commit(
         .unwrap_or(false);
     if trusted {
         let cache = cache.as_ref().expect("trusted cache is present");
-        let changed: HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+        let changed: HashSet<&str> = changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .chain(
+                transitions
+                    .iter()
+                    .map(|transition| transition.path.as_str()),
+            )
+            .collect();
         let drift = stat::mismatches(&replica.root, manifest, cache)?;
         let repair: Vec<String> = drift
             .into_iter()
@@ -966,13 +911,14 @@ fn verify_for_commit(
 pub enum InvariantMode {
     /// A commit: apply the planned changes and sweep, then verify the whole desired tree.
     Commit,
-    /// A point of use without a manifest change: verify/repair, then sweep the planned entries.
+    /// A point of use without a manifest change: derive transitions, verify/repair, then sweep.
     VerifyOnly,
 }
 
 pub struct InvariantInput<'a> {
     pub desired: &'a Manifest,
     pub changes: &'a [Change],
+    pub transitions: &'a [Transition],
     pub policy: &'a crate::model::CompiledPolicy,
     pub ownership: &'a [OwnershipEntry],
     pub retained: &'a [RetainedEntry],
@@ -980,157 +926,60 @@ pub struct InvariantInput<'a> {
     pub mode: InvariantMode,
 }
 
-/// The one establish-invariant path: verify, repair and sweep.
-///
-/// A commit applies its planned changes through the delete/directory/write order and then verifies
-/// the whole desired tree. A point of use has no planned change: it verifies and repairs the
-/// managed tree first, then removes the planned foreign entries. A verification failure on the
-/// commit path clears the journal; exec and no-op callers have none.
+/// The one establish-invariant path: sweep, transitions, directories, writes, then verify.
 pub fn establish_invariant(
     replica: &mut Replica,
     input: InvariantInput<'_>,
 ) -> Result<Vec<SweepSkip>, SyncError> {
     match input.mode {
         InvariantMode::VerifyOnly => {
-            verify_and_repair(replica)?;
-            sweep_entries(replica, input.ownership, input.retained)
-        }
-        InvariantMode::Commit if input.changes.is_empty() => {
-            if let Err(error) =
-                verify_for_commit(replica, input.desired, &[], input.mtime_watermark)
-                    .map_err(SyncError::from)
-            {
-                let _lock = workspace::registry_lock()?;
-                workspace::clear_journal(&replica.state)?;
-                return Err(error);
-            }
-            sweep_entries(replica, input.ownership, input.retained)
+            let skipped = run_engine(
+                replica,
+                input.desired,
+                &[],
+                input.transitions,
+                input.policy,
+                input.ownership,
+                input.retained,
+                input.mtime_watermark,
+            )?;
+            verify_and_repair_manifest(replica, input.desired)
+                .map_err(|error| SyncError::from(error.to_string()))?;
+            Ok(skipped)
         }
         InvariantMode::Commit => {
-            let skipped = apply(
+            let skipped = run_engine(
                 replica,
                 input.desired,
                 input.changes,
+                input.transitions,
                 input.policy,
-                input.mtime_watermark,
                 input.ownership,
                 input.retained,
-            )
-            .map_err(SyncError::from)?;
-            store::validate_manifest_blobs(&replica.store, input.desired)?;
+                input.mtime_watermark,
+            )?;
+            if !input.changes.is_empty() || !input.transitions.is_empty() {
+                store::validate_manifest_blobs(&replica.store, input.desired)?;
+            }
             // A command may have changed unchanged managed paths since the last commit. Verify
             // every desired path (hashing unchanged files when no trusted baseline exists) and
             // repair before publishing or capturing, so a commit never blesses drift.
-            verify_for_commit(replica, input.desired, input.changes, input.mtime_watermark)?;
+            verify_for_commit(
+                replica,
+                input.desired,
+                input.changes,
+                input.transitions,
+                input.mtime_watermark,
+            )
+            .map_err(SyncError::from)?;
             Ok(skipped)
         }
     }
 }
 
-/// Execute the sweep of a pure verification pass (an empty plan). Only planned entries are
-/// touched, a missing path is already done, and a per-entry conflict is reported instead of
-/// aborting the pass.
-fn sweep_entries(
-    replica: &Replica,
-    ownership: &[OwnershipEntry],
-    retained: &[RetainedEntry],
-) -> Result<Vec<SweepSkip>, SyncError> {
-    use std::os::unix::fs::MetadataExt;
-    let root_dev = fs::metadata(&replica.root)
-        .map_err(|error| {
-            SyncError::new("INTERNAL", format!("cannot stat the replica root: {error}"))
-        })?
-        .dev();
-    let mut skipped: Vec<SweepSkip> = retained
-        .iter()
-        .filter(|entry| !entry.path.is_empty())
-        .map(|entry| SweepSkip {
-            path: entry.path.clone(),
-            reason: entry.reason.clone(),
-        })
-        .collect();
-    // Deepest first, so a directory is empty when its own turn comes. The ownership list is sorted
-    // by path bytes; the stable sort keeps that order within one depth.
-    let mut ordered: Vec<&OwnershipEntry> = ownership.iter().collect();
-    ordered.sort_by_key(|entry| std::cmp::Reverse(entry.path.matches('/').count()));
-    for entry in ordered {
-        if entry.action != "delete" {
-            continue;
-        }
-        let target = safe_join(&replica.root, &entry.path).map_err(SyncError::from)?;
-        let metadata = match fs::symlink_metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(SyncError::from(io_message(error))),
-        };
-        if metadata.dev() != root_dev {
-            skipped.push(SweepSkip {
-                path: entry.path.clone(),
-                reason: "mount".into(),
-            });
-            continue;
-        }
-        if (entry.dev != 0 || entry.ino != 0)
-            && (metadata.dev() != entry.dev || metadata.ino() != entry.ino)
-        {
-            skipped.push(SweepSkip {
-                path: entry.path.clone(),
-                reason: "changed".into(),
-            });
-            continue;
-        }
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            match fs::remove_dir(&target) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    let reason = match error.kind() {
-                        std::io::ErrorKind::DirectoryNotEmpty => "enotempty",
-                        std::io::ErrorKind::PermissionDenied => "eacces",
-                        _ => {
-                            return Err(SyncError::new(
-                                "INTERNAL",
-                                format!("cannot remove {}: {error}", entry.path),
-                            ))
-                        }
-                    };
-                    skipped.push(SweepSkip {
-                        path: entry.path.clone(),
-                        reason: reason.into(),
-                    });
-                }
-            }
-        } else {
-            match fs::remove_file(&target) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    let reason = match error.kind() {
-                        std::io::ErrorKind::PermissionDenied => "eacces",
-                        _ => {
-                            return Err(SyncError::new(
-                                "INTERNAL",
-                                format!("cannot remove {}: {error}", entry.path),
-                            ))
-                        }
-                    };
-                    skipped.push(SweepSkip {
-                        path: entry.path.clone(),
-                        reason: reason.into(),
-                    });
-                }
-            }
-        }
-    }
-    skipped.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    Ok(skipped)
-}
-
 fn applied_policy(record: &TxnRecord) -> Result<AppliedPolicy, String> {
     Ok(AppliedPolicy {
         excludes: record.policy.excludes.clone(),
-        preserve: record.policy.preserve.clone(),
-        delete_managed: record.policy.delete_managed,
         matcher_digest: crate::model::matcher_digest_for(&record.policy.excludes)?,
     })
 }
@@ -1141,6 +990,7 @@ fn finish(
     desired: Manifest,
     policy: crate::model::CompiledPolicy,
 ) -> Result<(u64, String, Vec<SweepSkip>), SyncError> {
+    record.ensure_current()?;
     let generation = if record.changes.is_empty() {
         replica.generation
     } else {
@@ -1152,6 +1002,7 @@ fn finish(
         InvariantInput {
             desired: &desired,
             changes: &record.changes,
+            transitions: &record.transitions,
             policy: &policy,
             ownership: &record.ownership,
             retained: &record.retained,
@@ -1160,6 +1011,7 @@ fn finish(
         },
     )?;
     store::publish_manifest(&replica.store, &desired)?;
+    fault("after-publish")?;
     let cache = stat::capture(&replica.root, generation, &desired.digest, &desired)?;
     let state = workspace::WorkspaceState {
         root: replica.root.to_string_lossy().to_string(),
@@ -1177,8 +1029,10 @@ fn finish(
     {
         let _lock = workspace::registry_lock()?;
         workspace::write_json_atomic(&replica.manifest_file(), &desired)?;
+        fault("after-manifest")?;
         stat::write(&replica.stat_file(), &cache)?;
         workspace::write_json_atomic(&replica.state_file(), &state)?;
+        fault("after-state")?;
         workspace::clear_journal(&replica.state)?;
     }
     replica.generation = generation;
@@ -1207,22 +1061,17 @@ fn mtime_watermark(replica: &Replica) -> i64 {
 
 /// Stable digest of the policy that produced a generation, used by the no-op fast path.
 ///
-/// The agent is the compiler: the digest covers the compiled matcher identities, never the raw
-/// pattern strings. Field order is declaration order and is part of the canonical encoding.
+/// The agent is the compiler: the digest covers the compiled matcher identity, never the raw
+/// pattern strings. Protocol 1.3 has excludes only; `preserve` and `deleteManaged` are gone.
 pub fn policy_digest(policy: &Policy) -> Result<String, String> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct PolicyIdentity {
         matcher_digest: String,
-        preserve_digest: String,
-        delete_managed: bool,
     }
     let identity = PolicyIdentity {
         matcher_digest: crate::model::matcher_digest_for(&policy.excludes)
             .map_err(|error| format!("INVALID_REQUEST {error}"))?,
-        preserve_digest: crate::model::matcher_digest_for(&policy.preserve)
-            .map_err(|error| format!("INVALID_REQUEST {error}"))?,
-        delete_managed: policy.delete_managed,
     };
     let bytes = serde_json::to_vec(&identity).map_err(|error| error.to_string())?;
     Ok(format!("sha256:{}", crate::model::sha256_hex(&bytes)))
@@ -1274,9 +1123,24 @@ fn repair_drift(
 }
 
 /// Verify a replica's managed tree against its stat cache. A mismatch is repaired from the store,
-/// never silently accepted. Returns how many paths were repaired.
+/// never silently accepted. Returns how many paths were repaired. The root identity is checked
+/// first: a replaced root must fail before a point of use writes or repairs.
 pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
     let manifest = replica.manifest.clone();
+    verify_and_repair_manifest(replica, &manifest)
+}
+
+/// Verify and repair a policy-filtered manifest. `exec.start` uses this so an excluded local file
+/// is never repaired or captured.
+pub fn verify_and_repair_filtered(
+    replica: &mut Replica,
+    manifest: &Manifest,
+) -> Result<usize, String> {
+    verify_and_repair_manifest(replica, manifest)
+}
+
+fn verify_and_repair_manifest(replica: &mut Replica, manifest: &Manifest) -> Result<usize, String> {
+    check_root_identity(replica).map_err(|error| error.to_string())?;
     let cache_path = replica.stat_file();
     let cache = stat::read(&cache_path);
     let trusted = cache
@@ -1289,11 +1153,11 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
     let drift = if trusted {
         stat::mismatches(
             &replica.root,
-            &manifest,
+            manifest,
             cache.as_ref().expect("trusted cache is present"),
         )?
     } else {
-        stat::manifest_mismatches(&replica.root, &manifest, true)?
+        stat::manifest_mismatches(&replica.root, manifest, true)?
     };
     if drift.is_empty() {
         if trusted {
@@ -1303,7 +1167,7 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
             &replica.root,
             replica.generation,
             &manifest.digest,
-            &manifest,
+            manifest,
         )?;
         let _lock = workspace::registry_lock()?;
         stat::write(&cache_path, &fresh)?;
@@ -1320,12 +1184,12 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
                 .unwrap_or(0)
         })
         .unwrap_or(0);
-    repair_drift(replica, &manifest, &drift, &mut mtime_watermark)?;
+    repair_drift(replica, manifest, &drift, &mut mtime_watermark)?;
     let fresh = stat::capture(
         &replica.root,
         replica.generation,
         &manifest.digest,
-        &manifest,
+        manifest,
     )?;
     {
         let _lock = workspace::registry_lock()?;
@@ -1340,15 +1204,17 @@ pub fn establish_verify_only(
     policy: &Policy,
     ownership: &[OwnershipEntry],
     retained: &[RetainedEntry],
+    desired: &Manifest,
 ) -> Result<Vec<SweepSkip>, SyncError> {
     let compiled = policy.compile()?;
-    let manifest = replica.manifest.clone();
+    let transitions = derive_transitions(&replica.root, desired)?;
     let mut mtime_watermark = mtime_watermark(replica);
     establish_invariant(
         replica,
         InvariantInput {
-            desired: &manifest,
+            desired,
             changes: &[],
+            transitions: &transitions,
             policy: &compiled,
             ownership,
             retained,
@@ -1363,19 +1229,34 @@ pub fn establish_verify_only(
 pub fn ownership_scan(replica: &Replica, policy: &Policy) -> Result<OwnershipScan, SyncError> {
     let compiled = policy.compile()?;
     let probe = probe::probe_root(&replica.root);
-    classify_ownership(replica, &replica.manifest, policy, &compiled, &probe, true)
+    classify_ownership(replica, &replica.manifest, policy, &compiled, &probe)
 }
 
-/// Establish the invariant at a point of use with no planned manifest change: verify, repair and
-/// sweep. No new grant can be accepted here; only a durable grant covers foreign paths.
+/// A committed manifest filtered by a claim's excludes. Verify, repair and capture must never
+/// touch a path the claim excludes.
+pub fn filtered_manifest(replica: &Replica, policy: &Policy) -> Result<Manifest, String> {
+    let compiled = policy.compile()?;
+    let entries = replica
+        .manifest
+        .entries
+        .iter()
+        .filter(|entry| !compiled.is_excluded(&entry.path, entry.is_dir()))
+        .cloned()
+        .collect();
+    Manifest::from_entries(entries)
+}
+
+/// Establish the invariant at a point of use with no planned manifest change: apply derived
+/// transitions, verify, repair and sweep. No new grant can be accepted here; only a durable grant
+/// covers foreign paths.
 pub fn establish_for_exec(
     replica: &mut Replica,
     policy: &Policy,
 ) -> Result<Vec<SweepSkip>, SyncError> {
+    let manifest = filtered_manifest(replica, policy)?;
     let compiled = policy.compile()?;
-    let manifest = replica.manifest.clone();
     let probe = probe::probe_root(&replica.root);
-    let scan = classify_ownership(replica, &manifest, policy, &compiled, &probe, true)?;
+    let scan = classify_ownership(replica, &manifest, policy, &compiled, &probe)?;
     let matcher = crate::model::matcher_digest_for(&policy.excludes)?;
     let current_root = check_root_identity(replica)?;
     let durable = matches!(
@@ -1386,7 +1267,7 @@ pub fn establish_for_exec(
     if scan.required && !durable {
         return Err(ownership_required(replica, &matcher, &scan));
     }
-    establish_verify_only(replica, policy, &scan.entries, &scan.retained)
+    establish_verify_only(replica, policy, &scan.entries, &scan.retained, &manifest)
 }
 
 fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), String> {
@@ -1429,108 +1310,147 @@ fn disk_type(metadata: &fs::Metadata) -> &'static str {
     }
 }
 
-/// One delete pass before directories and writes.
-///
-/// Managed deletes, sweep deletes and type-changing updates share the pass so they can never race
-/// each other: a file that becomes a directory is unlinked before the directory is created, a
-/// directory that becomes a file loses its managed children first, and a file/symlink swap unlinks
-/// the old inode before the new one is written. Deepest paths run first, so a parent directory is
-/// empty when its own turn comes.
-fn lenient_join(
-    root: &Path,
-    relative: &str,
-    desired_dirs: &HashSet<&str>,
-) -> Result<PathBuf, String> {
-    crate::model::validate_path(relative)?;
-    let mut path = root.to_path_buf();
+/// What the disk holds at one relative path, never following a symlink component.
+enum LeafState {
+    Absent,
+    Present(fs::Metadata),
+}
+
+fn inspect_path(root: &Path, relative: &str) -> Result<LeafState, String> {
     let segments: Vec<&str> = relative.split('/').collect();
+    let mut current = root.to_path_buf();
     for (index, segment) in segments.iter().enumerate() {
-        path.push(segment);
-        if index + 1 == segments.len() {
-            break;
-        }
-        let parent = path
-            .strip_prefix(root)
-            .map(|value| value.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!("PATH_UNSAFE {relative}"));
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if index + 1 == segments.len() {
+                    return Ok(LeafState::Present(metadata));
+                }
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    // The leaf cannot be reached: a delete is already done and a write must go
+                    // through the ancestor's own transition first.
+                    return Ok(LeafState::Absent);
+                }
             }
-            Ok(metadata) if !metadata.is_dir() && !desired_dirs.contains(parent.as_str()) => {
-                return Err(format!("PATH_UNSAFE {relative}"));
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LeafState::Absent)
             }
-            _ => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot stat {}: {error}",
+                    current.to_string_lossy()
+                ))
+            }
         }
     }
-    Ok(path)
+    Ok(LeafState::Absent)
 }
 
-#[derive(Default, Clone, Copy)]
+fn derive_transitions(root: &Path, desired: &Manifest) -> Result<Vec<Transition>, SyncError> {
+    let mut transitions = Vec::new();
+    for entry in &desired.entries {
+        if let LeafState::Present(metadata) = inspect_path(root, &entry.path)? {
+            if disk_type(&metadata) != entry.kind {
+                transitions.push(Transition {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                });
+            }
+        }
+    }
+    Ok(transitions)
+}
+
+#[derive(Default, Clone)]
 struct DeleteTarget {
-    type_transition: bool,
-    identity: Option<(u64, u64)>,
+    /// `Some(desired type)` for a type transition; `None` for a plain delete.
+    transition: Option<String>,
+    /// An ownership entry. Its identity guard is a TOCTOU check, not an ownership key.
     ownership: bool,
-    /// An ownership overwrite. Its identity guard is fatal: the planned write must not replace a
-    /// path that a later process put there.
     overwrite: bool,
+    identity: Option<(u64, u64)>,
 }
 
-fn apply(
+fn blocked(path: &str, reason: &str) -> SyncError {
+    SyncError::with_data(
+        "PLAN_MISMATCH",
+        format!("{path} is blocked by a third party after the plan; move it away and recover"),
+        json!({"path": path, "reason": reason, "recoverable": true}),
+    )
+}
+
+fn file_digest(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(io_message)?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).map_err(io_message)?;
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+/// Whether the disk already equals the desired entry. Used to finish an interrupted overwrite
+/// without writing over it again.
+fn disk_equals_desired(entry: &Entry, metadata: &fs::Metadata, path: &Path) -> bool {
+    match entry.kind.as_str() {
+        "dir" => metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "symlink" => {
+            metadata.file_type().is_symlink()
+                && fs::read_link(path)
+                    .ok()
+                    .map(|target| target.to_string_lossy().to_string())
+                    == entry.link
+        }
+        "file" => {
+            metadata.is_file()
+                && entry
+                    .digest
+                    .as_deref()
+                    .is_some_and(|digest| file_digest(path).is_ok_and(|actual| actual == digest))
+                && metadata.permissions().mode() & 0o777 == desired_mode(&entry.mode, 0o644)
+        }
+        _ => false,
+    }
+}
+
+/// One engine for a commit apply, a verify-only repair and a finish repair.
+///
+/// Order: the delete set (deepest first, children before parents), directories parents-first,
+/// writes, then verify. `apply` executes the planned delete set only and makes no new refusal
+/// decision: a mandatory delete whose target was replaced returns a recoverable `PLAN_MISMATCH`
+/// and keeps the journal.
+#[allow(clippy::too_many_arguments)]
+fn run_engine(
     replica: &Replica,
     desired: &Manifest,
     changes: &[Change],
+    transitions: &[Transition],
     policy: &crate::model::CompiledPolicy,
-    mtime_watermark: &mut i64,
     ownership: &[OwnershipEntry],
     retained: &[RetainedEntry],
-) -> Result<Vec<SweepSkip>, String> {
+    mtime_watermark: &mut i64,
+) -> Result<Vec<SweepSkip>, SyncError> {
     let desired_map: BTreeMap<&str, &Entry> = desired
         .entries
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
-    let desired_dirs: HashSet<&str> = desired
-        .entries
-        .iter()
-        .filter(|entry| entry.is_dir())
-        .map(|entry| entry.path.as_str())
-        .collect();
+    fault("before-delete")?;
 
-    let mut deletes: BTreeMap<&str, DeleteTarget> = BTreeMap::new();
+    let mut targets: BTreeMap<&str, DeleteTarget> = BTreeMap::new();
     for change in changes.iter().filter(|change| change.action == "delete") {
-        deletes.insert(change.path.as_str(), DeleteTarget::default());
+        targets.entry(change.path.as_str()).or_default();
     }
-    // A type-changing update unlinks the old type in the same pass. Comparing against the live
-    // filesystem (not only the previous manifest) also repairs a tree a command changed.
-    for change in changes.iter().filter(|change| change.action != "delete") {
-        let Some(entry) = desired_map.get(change.path.as_str()) else {
-            continue;
-        };
-        let target = lenient_join(&replica.root, &entry.path, &desired_dirs)?;
-        if let Ok(metadata) = fs::symlink_metadata(&target) {
-            if disk_type(&metadata) != entry.kind {
-                deletes
-                    .entry(entry.path.as_str())
-                    .or_default()
-                    .type_transition = true;
-            }
-        }
+    for transition in transitions {
+        let target = targets.entry(transition.path.as_str()).or_default();
+        target.transition = Some(transition.kind.clone());
     }
     for entry in ownership {
-        let target = deletes.entry(entry.path.as_str()).or_default();
+        let target = targets.entry(entry.path.as_str()).or_default();
         target.ownership = true;
-        if entry.action == "overwrite" {
-            target.type_transition = true;
-            if entry.dev != 0 || entry.ino != 0 {
-                target.identity = Some((entry.dev, entry.ino));
-                target.overwrite = true;
-            }
-        } else if entry.dev != 0 || entry.ino != 0 {
+        target.overwrite = entry.action == "overwrite";
+        if entry.dev != 0 || entry.ino != 0 {
             target.identity = Some((entry.dev, entry.ino));
         }
     }
-    let mut ordered: Vec<(&str, DeleteTarget)> = deletes.into_iter().collect();
+    let mut ordered: Vec<(&str, DeleteTarget)> = targets.into_iter().collect();
     ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
     let mut skipped: Vec<SweepSkip> = retained
         .iter()
@@ -1544,83 +1464,116 @@ fn apply(
         use std::os::unix::fs::MetadataExt;
         root_metadata.dev()
     };
+    let mut done: HashSet<String> = HashSet::new();
     for (path, target) in ordered {
         let absolute = safe_join(&replica.root, path)?;
-        let metadata = match fs::symlink_metadata(&absolute) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_message(error)),
+        let metadata = match inspect_path(&replica.root, path)? {
+            // The path cannot be found without following links: already done.
+            LeafState::Absent => continue,
+            LeafState::Present(metadata) => metadata,
         };
         use std::os::unix::fs::MetadataExt;
         if metadata.dev() != root_dev {
+            if target.transition.is_some() || target.overwrite {
+                return Err(blocked(path, "mount"));
+            }
             skipped.push(SweepSkip {
                 path: path.to_string(),
                 reason: "mount".into(),
             });
             continue;
         }
+        if let Some(desired_kind) = &target.transition {
+            if disk_type(&metadata) == desired_kind {
+                // Never delete what Fleet just wrote.
+                continue;
+            }
+            // A type change on a real directory is a delete of that directory; directory-over-
+            // directory is not a transition.
+        }
+        // A directory-over-directory overwrite is never deleted; its identity is the children's,
+        // each guarded by its own entry.
+        let desired_entry = desired_map.get(path).copied();
+        if target.overwrite
+            && desired_entry.is_some_and(Entry::is_dir)
+            && metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+        {
+            done.insert(path.to_string());
+            continue;
+        }
         if let Some((dev, ino)) = target.identity {
             if metadata.dev() != dev || metadata.ino() != ino {
-                if target.overwrite {
-                    return Err(format!(
-                        "PLAN_MISMATCH {path} was replaced after the plan; plan again"
-                    ));
+                let equal = desired_entry
+                    .is_some_and(|entry| disk_equals_desired(entry, &metadata, &absolute));
+                if equal {
+                    done.insert(path.to_string());
+                    continue;
                 }
-                if target.ownership {
+                if target.overwrite {
+                    return Err(blocked(path, "replaced"));
+                }
+                if target.ownership && target.transition.is_none() {
                     skipped.push(SweepSkip {
                         path: path.to_string(),
                         reason: "changed".into(),
                     });
                     continue;
                 }
+                if target.transition.is_some() {
+                    return Err(blocked(path, "replaced"));
+                }
             }
         }
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
             match fs::remove_dir(&absolute) {
                 Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     let skipped_reason = match error.kind() {
                         std::io::ErrorKind::DirectoryNotEmpty => Some("enotempty"),
                         std::io::ErrorKind::PermissionDenied => Some("eacces"),
                         _ => None,
                     };
+                    if target.transition.is_some() || target.overwrite {
+                        return Err(blocked(path, skipped_reason.unwrap_or("enotempty")));
+                    }
                     if target.ownership {
                         skipped.push(SweepSkip {
                             path: path.to_string(),
                             reason: skipped_reason.unwrap_or("changed").into(),
                         });
-                    } else if target.type_transition && skipped_reason.is_none() {
-                        return Err(format!(
-                            "UNSUPPORTED_METADATA {path} refuses to replace a non-empty real directory: {error}"
-                        ));
-                    } else if target.type_transition && skipped_reason == Some("enotempty") {
-                        return Err(format!(
-                            "UNSUPPORTED_METADATA {path} refuses to replace a non-empty real directory: {error}"
-                        ));
+                    } else if skipped_reason.is_none() {
+                        return Err(io_message(error).into());
                     }
-                    // A preserved or excluded child keeps a plain managed directory alive. The
-                    // path is not a content change; a later sync retries after the child leaves.
+                    // A managed delete with retained content stays; a later sync retries.
                 }
             }
         } else {
             match fs::remove_file(&absolute) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) if target.ownership => {
-                    let reason = match error.kind() {
-                        std::io::ErrorKind::PermissionDenied => "eacces",
-                        _ => "changed",
-                    };
+                Err(error) if target.transition.is_some() || target.overwrite => {
+                    return Err(blocked(
+                        path,
+                        match error.kind() {
+                            std::io::ErrorKind::PermissionDenied => "eacces",
+                            _ => "changed",
+                        },
+                    ));
+                }
+                Err(_error) if target.ownership => {
                     skipped.push(SweepSkip {
                         path: path.to_string(),
-                        reason: reason.into(),
+                        reason: "changed".into(),
                     });
                 }
-                Err(error) => return Err(io_message(error)),
+                Err(error) => return Err(io_message(error).into()),
             }
         }
     }
 
+    fault("after-delete")?;
     // Directories next, parents before children.
     let mut directories: Vec<&Entry> = desired
         .entries
@@ -1632,37 +1585,57 @@ fn apply(
         if policy.is_excluded(&entry.path, true) {
             continue;
         }
-        apply_directory(replica, entry)?;
+        apply_directory(replica, entry).map_err(SyncError::from)?;
     }
 
+    fault("after-directories")?;
+    // Writes: planned changes, type transitions and ownership overwrites. A path already known to
+    // equal the desired entry is not rewritten.
+    let mut writes: BTreeMap<&str, ()> = BTreeMap::new();
     for change in changes.iter().filter(|change| change.action != "delete") {
-        match change.action.as_str() {
-            "add" | "update" => {
-                let Some(entry) = desired_map.get(change.path.as_str()) else {
-                    continue;
-                };
-                if entry.is_dir() {
-                    continue;
-                }
-                if entry.is_symlink() {
-                    write_symlink(replica, entry)?;
-                    continue;
-                }
-                let digest = entry
-                    .digest
-                    .clone()
-                    .ok_or_else(|| format!("BLOB_MISSING entry {} has no digest", entry.path))?;
-                write_file_from_blob(
-                    replica,
-                    &entry.path,
-                    &digest,
-                    desired_mode(&entry.mode, 0o644),
-                    mtime_watermark,
-                )?;
-            }
-            _ => {}
+        writes.insert(change.path.as_str(), ());
+    }
+    for transition in transitions {
+        writes.insert(transition.path.as_str(), ());
+    }
+    for entry in ownership {
+        if entry.action == "overwrite" {
+            writes.insert(entry.path.as_str(), ());
         }
     }
+    let mut wrote = false;
+    for path in writes.keys() {
+        if done.contains(*path) {
+            continue;
+        }
+        let Some(entry) = desired_map.get(path).copied() else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.is_symlink() {
+            write_symlink(replica, entry).map_err(SyncError::from)?;
+            continue;
+        }
+        let digest = entry
+            .digest
+            .clone()
+            .ok_or_else(|| format!("BLOB_MISSING entry {} has no digest", entry.path))?;
+        write_file_from_blob(
+            replica,
+            &entry.path,
+            &digest,
+            desired_mode(&entry.mode, 0o644),
+            mtime_watermark,
+        )
+        .map_err(SyncError::from)?;
+        if !wrote {
+            wrote = true;
+            fault("mid-writes")?;
+        }
+    }
+    skipped.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
     Ok(skipped)
 }
 
@@ -1855,8 +1828,10 @@ pub fn abort(state: &Path) -> Result<(), String> {
     match workspace::read_journal(state)? {
         None => Err("OPERATION_UNKNOWN no transaction".into()),
         Some(value) => {
+            workspace::ensure_journal_schema(&value)?;
             let record: TxnRecord =
                 serde_json::from_value(value).map_err(|error| error.to_string())?;
+            record.ensure_current()?;
             if record.phase == "applying" {
                 return Err("RECOVERY_REQUIRED commit already started; complete it".into());
             }
@@ -1869,10 +1844,18 @@ pub fn abort(state: &Path) -> Result<(), String> {
 pub fn inspect(state: &Path) -> Result<Option<TxnRecord>, String> {
     match workspace::read_journal(state)? {
         None => Ok(None),
-        Some(value) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| format!("STORE_CORRUPT journal is corrupt: {error}")),
+        Some(value) => {
+            workspace::ensure_journal_schema(&value)?;
+            let record: TxnRecord = serde_json::from_value(value)
+                .map_err(|error| format!("STORE_CORRUPT journal is corrupt: {error}"))?;
+            record.ensure_current()?;
+            Ok(Some(record))
+        }
     }
+}
+
+fn io_message(error: std::io::Error) -> String {
+    error.to_string()
 }
 
 #[cfg(test)]
@@ -1926,9 +1909,8 @@ mod tests {
             txn_id,
             claim_id,
             None,
-            None,
+            crate::model::matcher_digest_for(&[]).unwrap(),
             Vec::new(),
-            true,
         )
     }
 
@@ -2040,17 +2022,7 @@ mod tests {
         ] {
             put_blob(&replica, &digest, entry_content(&entry.path)).unwrap();
         }
-        let mut txn2 = begin(
-            &replica,
-            Policy {
-                delete_managed: true,
-                ..Policy::default()
-            },
-            1,
-            "t2",
-            "lease",
-        )
-        .unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, second.split_off(0), &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         let (generation, _, _) =
@@ -2226,38 +2198,6 @@ mod tests {
     }
 
     #[test]
-    fn deleted_entries_are_removed_but_preserved_paths_survive() {
-        let (root, state) = temp_workspace("delete");
-        let mut replica = replica(&root, &state);
-        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
-        let (a, da) = file_entry("a.txt", "a\n");
-        let (b, db) = file_entry("target/keep.bin", "keep\n");
-        add_entries(&mut txn, vec![a, b], &replica).unwrap();
-        let planned = plan(&mut txn, &replica).unwrap();
-        put_blob(&replica, &da, b"a\n").unwrap();
-        put_blob(&replica, &db, b"keep\n").unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
-
-        let policy = Policy {
-            excludes: vec![],
-            preserve: vec!["target/".into()],
-            delete_managed: true,
-        };
-        let mut txn2 = begin_sweep(&replica, policy, 1, "t2", "lease").unwrap();
-        add_entries(&mut txn2, vec![], &replica).unwrap();
-        let planned2 = plan(&mut txn2, &replica).unwrap();
-        let deleted: Vec<_> = planned2
-            .changes
-            .iter()
-            .map(|change| change.path.as_str())
-            .collect();
-        assert_eq!(deleted, vec!["a.txt"]);
-        commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
-        assert!(!root.join("a.txt").exists());
-        assert!(root.join("target/keep.bin").exists());
-    }
-
-    #[test]
     fn unsafe_entry_paths_are_rejected_before_apply() {
         let (root, state) = temp_workspace("unsafe");
         let replica = replica(&root, &state);
@@ -2302,11 +2242,20 @@ mod tests {
             link: None,
         };
         add_entries(&mut txn2, vec![file], &replica).unwrap();
-        let planned2 = plan(&mut txn2, &replica).unwrap();
+        let outside = state.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
         put_blob(&replica, &digest, b"x").unwrap();
-        std::os::unix::fs::symlink(root.join("outside"), root.join("linkdir")).unwrap();
-        let error = commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap_err();
-        assert_eq!(error.code, "PATH_UNSAFE", "{error}");
+        // The foreign symlink ancestor is scheduled for removal by the ownership scan and is
+        // never followed; the desired directory is created in its place.
+        let planned2 = plan(&mut txn2, &replica).unwrap();
+        assert_eq!(planned2.ownership[0].path, "linkdir");
+        assert_eq!(planned2.ownership[0].action, "delete");
+        commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
+        assert_eq!(fs::read(outside.join("file")).unwrap(), b"outside");
+        assert!(root.join("linkdir").is_dir());
+        assert_eq!(fs::read(root.join("linkdir/file")).unwrap(), b"x");
     }
 
     #[test]
@@ -2543,7 +2492,12 @@ mod tests {
         let mut link_desired = link;
         link_desired.link = Some("two".into());
         let mut third = begin_sweep(&replica, Policy::default(), 1, "t3", "lease").unwrap();
-        add_entries(&mut third, vec![link_desired], &replica).unwrap();
+        add_entries(
+            &mut third,
+            vec![dir_entry("d", "0755"), link_desired],
+            &replica,
+        )
+        .unwrap();
         let third_plan = plan(&mut third, &replica).unwrap();
         assert_eq!(third_plan.changes.len(), 1);
         assert_eq!(third_plan.changes[0].action, "update");
@@ -2828,8 +2782,6 @@ mod tests {
     fn set_replica_policy(replica: &mut Replica, policy: &Policy) {
         replica.policy = Some(AppliedPolicy {
             excludes: policy.excludes.clone(),
-            preserve: policy.preserve.clone(),
-            delete_managed: policy.delete_managed,
             matcher_digest: crate::model::matcher_digest_for(&policy.excludes).unwrap(),
         });
         replica.policy_digest = Some(policy_digest(policy).unwrap());
@@ -2845,14 +2797,11 @@ mod tests {
     fn scan_now(replica: &Replica, desired: &Manifest, policy: &Policy) -> OwnershipScan {
         let compiled = policy.compile().unwrap();
         let probe = probe::probe_root(&replica.root);
-        classify_ownership(replica, desired, policy, &compiled, &probe, true).unwrap()
+        classify_ownership(replica, desired, policy, &compiled, &probe).unwrap()
     }
 
     fn managed_policy() -> Policy {
-        Policy {
-            delete_managed: true,
-            ..Policy::default()
-        }
+        Policy::default()
     }
 
     #[test]
@@ -2975,9 +2924,11 @@ mod tests {
         let mut replica = loaded;
         let mut second = begin_sweep(&replica, managed_policy(), 1, "root-2", "lease").unwrap();
         add_entries(&mut second, vec![entry], &replica).unwrap();
-        let planned2 = plan(&mut second, &replica).unwrap();
-        let error = commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap_err();
+        // The ownership scan is the earliest writer-adjacent step, so it refuses a replaced root
+        // before a plan can be applied.
+        let error = plan(&mut second, &replica).unwrap_err();
         assert_eq!(error.code, "ROOT_MISMATCH", "{error}");
+        workspace::clear_journal(&replica.state).unwrap();
         assert!(
             state.join("test/state.json").exists(),
             "state must not be wiped"
@@ -3359,11 +3310,10 @@ mod tests {
             txn_id: "preview".into(),
             workspace: "test".into(),
             base_generation: 0,
+            schema: SCHEMA,
             phase: "entries".into(),
             policy: policy.clone(),
-            matcher_digest: None,
-            sweep: true,
-            lease_id: String::new(),
+            matcher_digest: crate::model::matcher_digest_for(&[]).unwrap(),
             claim_id: String::new(),
             replica_id: 0,
             source_manifest: None,
@@ -3377,6 +3327,7 @@ mod tests {
             ownership_required: false,
             ownership_grant: None,
             retained: Vec::new(),
+            transitions: Vec::new(),
             started_at: 0,
         };
         record.entries = Vec::new();
@@ -3416,57 +3367,6 @@ mod tests {
             "replacement mtime {after} must exceed the previous {future}"
         );
         assert_eq!(fs::read(&target).unwrap(), b"two");
-    }
-
-    #[test]
-    fn a_claim_transaction_never_sweeps_and_never_requires_a_grant() {
-        let (root, state) = temp_workspace("claim-no-sweep");
-        let mut replica = adopted_replica(&root, &state, &[("kept.txt", "keep")]);
-        let policy = managed_policy();
-        let (keep, keep_digest) = file_entry("kept.txt", "keep");
-        put_blob(&replica, &keep_digest, b"keep").unwrap();
-        let mut first = begin(&replica, policy.clone(), 0, "claim-1", "lease").unwrap();
-        add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
-        let planned = plan(&mut first, &replica).unwrap();
-        assert!(planned.ownership.is_empty());
-        let (generation, _, _) =
-            commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
-
-        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
-        let mut second = begin(&replica, policy.clone(), generation, "claim-2", "lease").unwrap();
-        add_entries(&mut second, vec![keep], &replica).unwrap();
-        let planned2 = plan(&mut second, &replica).unwrap();
-        assert!(planned2.changes.is_empty());
-        assert!(planned2.ownership.is_empty());
-        assert!(!planned2.ownership_required);
-        let (generation2, _, skipped) =
-            commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap();
-        assert_eq!(
-            generation2, generation,
-            "a claim sync has no changes to commit"
-        );
-        assert!(skipped.is_empty());
-        assert!(
-            root.join("foreign.txt").exists(),
-            "a claim transaction never sweeps a foreign path"
-        );
-    }
-
-    #[test]
-    fn a_claim_commit_still_checks_the_root_identity() {
-        let (root, state) = temp_workspace("claim-root-mismatch");
-        let mut replica = adopted_replica(&root, &state, &[]);
-        let (entry, digest) = file_entry("a.txt", "one");
-        put_blob(&replica, &digest, b"one").unwrap();
-        let mut txn = begin(&replica, managed_policy(), 0, "claim-root", "lease").unwrap();
-        add_entries(&mut txn, vec![entry], &replica).unwrap();
-        let planned = plan(&mut txn, &replica).unwrap();
-        let replacement = state.join("replacement-root");
-        fs::create_dir(&replacement).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-        fs::rename(&replacement, &root).unwrap();
-        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
-        assert_eq!(error.code, "ROOT_MISMATCH", "{error}");
     }
 
     #[test]
@@ -3716,8 +3616,4 @@ mod tests {
             "a replaced target is never overwritten"
         );
     }
-}
-
-fn io_message(error: std::io::Error) -> String {
-    error.to_string()
 }

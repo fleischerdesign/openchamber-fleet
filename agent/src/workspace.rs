@@ -52,13 +52,12 @@ pub struct OwnershipGrant {
 /// The policy that produced the current committed manifest.
 ///
 /// It is stored on every commit so a later sync can tell that an exclusion was removed and an
-/// existing path would be overwritten.
+/// existing path would be overwritten. A pre-0.13 state may still carry `preserve` and
+/// `deleteManaged`; those keys are ignored when the state loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppliedPolicy {
     pub excludes: Vec<String>,
-    pub preserve: Vec<String>,
-    pub delete_managed: bool,
     pub matcher_digest: String,
 }
 
@@ -95,18 +94,6 @@ pub struct WorkspaceState {
     /// The root `(dev, ino)` recorded at adoption and at every commit. A mismatch is fatal.
     #[serde(default, rename = "rootIdentity")]
     pub root_identity: Option<RootIdentity>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LeaseMeta {
-    #[serde(rename = "operationId")]
-    pub operation_id: String,
-    #[serde(rename = "connectionId")]
-    pub connection_id: String,
-    #[serde(rename = "acquiredAt")]
-    pub acquired_at: u64,
-    #[serde(rename = "expiresAt")]
-    pub expires_at: u64,
 }
 
 /// One materialized tree: replica 0 (the configured root, whose state lives in the workspace
@@ -159,14 +146,6 @@ impl Replica {
 
     pub fn claim_meta(&self) -> PathBuf {
         self.state.join("claim.json")
-    }
-
-    pub fn legacy_meta(&self) -> Option<PathBuf> {
-        if self.id == 0 {
-            Some(self.state.join("lease.json"))
-        } else {
-            None
-        }
     }
 
     pub fn meta_file(&self) -> PathBuf {
@@ -345,6 +324,32 @@ pub fn replica_state(state: &Path, id: u64) -> PathBuf {
 /// Whether a journal file exists. A journal alone does not mean RECOVERY (see `recovery_for`).
 pub fn journal_exists(state: &Path) -> bool {
     state.join("journal.json").exists()
+}
+
+/// The journal schema this agent writes and resumes. A journal without it is from a pre-0.13
+/// agent and is never resumed, wiped or deleted by this agent.
+pub const JOURNAL_SCHEMA: u64 = 2;
+
+/// Refuse a pre-0.13 journal before any caller can resume or discard it.
+///
+/// The clean break has one sync contract; an old journal encodes a different one. The only safe
+/// outcomes are finishing or aborting it with 0.12, or removing/re-adopting the workspace
+/// deliberately. This function never mutates the state directory.
+pub fn ensure_journal_schema(value: &serde_json::Value) -> Result<(), String> {
+    let schema = value
+        .get("schema")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    let has_matcher = value
+        .get("matcherDigest")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|digest| !digest.is_empty());
+    if schema != JOURNAL_SCHEMA || !has_matcher {
+        return Err(format!(
+            "STATE_TOO_OLD this journal was written before protocol 1.3 (schema {schema}, matcher {has_matcher}); finish or abort it with fleet-agent 0.12 before upgrading, or remove the workspace state and re-adopt the root"
+        ));
+    }
+    Ok(())
 }
 
 /// Probe a claim lock without creating it or waiting. `true` means the replica is free.
@@ -924,6 +929,12 @@ pub fn open_workspace(
         // Failure to backfill is not an error: the next sync republishes it.
         let _ = crate::store::backfill(&state, &manifest);
         let stale_journal = recovery_for(&state, &state.join("lease.lock"));
+        if stale_journal {
+            let value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&journal_file).map_err(io_message)?)
+                    .map_err(|error| format!("STORE_CORRUPT journal is corrupt: {error}"))?;
+            ensure_journal_schema(&value)?;
+        }
         let recovery = if stale_journal {
             Some(fs::read_to_string(&journal_file).map_err(io_message)?)
         } else {
@@ -1091,6 +1102,12 @@ pub fn preview_workspace(
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
             .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
     let stale_journal = recovery_for(&state, &state.join("lease.lock"));
+    if stale_journal {
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&journal_file).map_err(io_message)?)
+                .map_err(|error| format!("STORE_CORRUPT journal is corrupt: {error}"))?;
+        ensure_journal_schema(&value)?;
+    }
     let recovery = if stale_journal {
         Some(fs::read_to_string(&journal_file).map_err(io_message)?)
     } else {
@@ -1213,6 +1230,9 @@ pub fn preview_replica(id: &str, root_input: &str, replica_id: u64) -> Result<Re
     }
     let replica = Replica::load(id, replica_id, replica_root(&root, replica_id), state_dir)?;
     if recovery_for(&replica.state, &replica.claim_lock()) {
+        let value = read_journal(&replica.state)?
+            .ok_or_else(|| format!("RECOVERY_REQUIRED replica {replica_id} has a stale journal"))?;
+        ensure_journal_schema(&value)?;
         return Err(format!(
             "RECOVERY_REQUIRED replica {replica_id} has a stale journal; run fleet recover"
         ));

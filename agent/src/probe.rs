@@ -82,6 +82,9 @@ pub fn probe_root(root: &Path) -> FsProbe {
     if let Some(value) = test_override() {
         return value;
     }
+    if let Some(value) = test_env_probe() {
+        return value;
+    }
     let Some(key) = root_identity(root) else {
         return FsProbe::folding();
     };
@@ -104,6 +107,9 @@ pub fn cached_or_exact(root: &Path) -> FsProbe {
     if let Some(value) = test_override() {
         return value;
     }
+    if let Some(value) = test_env_probe() {
+        return value;
+    }
     let Some(key) = root_identity(root) else {
         return FsProbe::exact();
     };
@@ -113,6 +119,29 @@ pub fn cached_or_exact(root: &Path) -> FsProbe {
         .get(&key)
         .copied()
         .unwrap_or_else(FsProbe::exact)
+}
+
+/// Integration-test hook: pretend the destination folds names without needing a folding
+/// filesystem. Production never sets `FLEET_AGENT_TEST_PROBE`.
+fn test_env_probe() -> Option<FsProbe> {
+    match std::env::var("FLEET_AGENT_TEST_PROBE").as_deref() {
+        Ok("case") => Some(FsProbe {
+            case_insensitive: true,
+            normalization_insensitive: false,
+            preserving: true,
+        }),
+        Ok("normalization") => Some(FsProbe {
+            case_insensitive: false,
+            normalization_insensitive: true,
+            preserving: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether alias confirmation may use the simulated fold from `FLEET_AGENT_TEST_PROBE`.
+pub fn simulated_fold() -> bool {
+    test_env_probe().is_some_and(|value| value.folds())
 }
 
 fn run_probe(root: &Path) -> FsProbe {

@@ -182,6 +182,9 @@ impl PoolError {
                 | "RESOURCE_EXHAUSTED"
                 | "GENERATION_MISMATCH"
                 | "MANIFEST_MISMATCH"
+                | "PLAN_MISMATCH"
+                | "ROOT_MISMATCH"
+                | "STATE_TOO_OLD"
         );
         if known {
             Self::new(
@@ -198,6 +201,9 @@ impl PoolError {
                     "PERMISSION_DENIED" => "PERMISSION_DENIED",
                     "RESOURCE_EXHAUSTED" => "RESOURCE_EXHAUSTED",
                     "GENERATION_MISMATCH" => "GENERATION_MISMATCH",
+                    "PLAN_MISMATCH" => "PLAN_MISMATCH",
+                    "ROOT_MISMATCH" => "ROOT_MISMATCH",
+                    "STATE_TOO_OLD" => "STATE_TOO_OLD",
                     _ => "MANIFEST_MISMATCH",
                 },
                 message,
@@ -369,11 +375,7 @@ fn mark_released(state: &Path, id: u64, root: &Path) -> Result<(), String> {
 
 fn claim_meta_paths(workspace: &Workspace, id: u64) -> Vec<PathBuf> {
     let state = workspace::replica_state(&workspace.state, id);
-    let mut paths = vec![state.join("claim.json")];
-    if id == 0 {
-        paths.push(state.join("lease.json"));
-    }
-    paths
+    vec![state.join("claim.json")]
 }
 
 fn read_claim_meta(workspace: &Workspace, id: u64) -> Option<ClaimMeta> {
@@ -381,22 +383,6 @@ fn read_claim_meta(workspace: &Workspace, id: u64) -> Option<ClaimMeta> {
     if let Ok(text) = fs::read_to_string(state.join("claim.json")) {
         if let Ok(meta) = serde_json::from_str::<ClaimMeta>(&text) {
             return Some(meta);
-        }
-    }
-    if id == 0 {
-        if let Ok(text) = fs::read_to_string(state.join("lease.json")) {
-            if let Ok(meta) = serde_json::from_str::<workspace::LeaseMeta>(&text) {
-                return Some(ClaimMeta {
-                    claim_id: String::new(),
-                    workspace_id: workspace.id.clone(),
-                    replica_id: 0,
-                    operation_id: meta.operation_id,
-                    owner: meta.connection_id,
-                    connection_id: String::new(),
-                    acquired_at: meta.acquired_at,
-                    expires_at: meta.expires_at,
-                });
-            }
         }
     }
     None
@@ -423,16 +409,6 @@ fn write_claim_meta(
     let _lock = workspace::registry_lock().map_err(PoolError::other)?;
     let state = replica.state.clone();
     workspace::write_json_atomic(&state.join("claim.json"), &meta).map_err(PoolError::other)?;
-    if replica.id == 0 {
-        let legacy = workspace::LeaseMeta {
-            operation_id: request.operation_id.clone(),
-            connection_id: request.connection_id.clone(),
-            acquired_at: now,
-            expires_at: now.saturating_add(ttl_ms),
-        };
-        workspace::write_json_atomic(&state.join("lease.json"), &legacy)
-            .map_err(PoolError::other)?;
-    }
     let mut replica_meta = read_meta(workspace, replica.id);
     replica_meta.replica_id = replica.id;
     replica_meta.root = replica.root.to_string_lossy().to_string();
@@ -830,6 +806,10 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
             // A corrupt journal cannot be resumed safely.
             return wipe_replica(workspace, replica);
         };
+        if let Err(error) = workspace::ensure_journal_schema(&value) {
+            // A pre-0.13 journal encodes a different contract. Never resume, wipe or delete it.
+            return Err(error);
+        }
         if value.get("phase").and_then(Value::as_str) == Some("applying") {
             let mut current = replica.clone();
             match sync::recover_replica(&mut current) {
@@ -840,6 +820,21 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
                 Err(error) if error.code == "ROOT_MISMATCH" => {
                     // A replaced root is not damaged state; never wipe it.
                     return Err(format!("ROOT_MISMATCH {}", error.message));
+                }
+                Err(error) if error.code == "STATE_TOO_OLD" => {
+                    return Err(format!("STATE_TOO_OLD {}", error.message));
+                }
+                Err(error)
+                    if error.code == "PLAN_MISMATCH"
+                        && error
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.get("recoverable"))
+                            .and_then(Value::as_bool)
+                            == Some(true) =>
+                {
+                    // A blocked mandatory removal is not damaged state; keep the journal and tree.
+                    return Err(format!("PLAN_MISMATCH {}", error.message));
                 }
                 Err(_) => return wipe_replica(workspace, replica),
             }
@@ -1135,15 +1130,7 @@ pub fn busy_error(workspace: &Workspace) -> PoolError {
     let holder = read_claim_meta(workspace, 0);
     let text = holder
         .as_ref()
-        .map(|meta| {
-            serde_json::to_string(&workspace::LeaseMeta {
-                operation_id: meta.operation_id.clone(),
-                connection_id: meta.connection_id.clone(),
-                acquired_at: meta.acquired_at,
-                expires_at: meta.expires_at,
-            })
-            .unwrap_or_default()
-        })
+        .map(|meta| serde_json::to_string(meta).unwrap_or_default())
         .unwrap_or_default();
     PoolError::new("WORKSPACE_BUSY", text, true).with_data(json!({
         "replicaId": 0,
@@ -1578,7 +1565,7 @@ mod tests {
         seed_state(&ws, 0, &manifest);
         fs::write(
             ws.state.join("journal.json"),
-            json!({"txnId": "t", "phase": "planned"}).to_string(),
+            json!({"schema":2,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
 
@@ -1644,7 +1631,7 @@ mod tests {
         );
         fs::write(
             state1.join("journal.json"),
-            json!({"txnId": "t", "phase": "planned"}).to_string(),
+            json!({"schema":2,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
         let healed = claim(&ws, &request("owner-heal"), load_policy(&ws)).unwrap();
@@ -2206,7 +2193,6 @@ mod tests {
         assert_eq!(handle.replica_id, 0);
         assert_eq!(handle.generation, 3);
         assert_eq!(handle.root, ws.root);
-        assert!(ws.state.join("lease.json").exists());
         assert!(ws.state.join("claim.json").exists());
         let error = claim_replica_zero(&ws, "op2", "owner2", "conn", 60_000, false).unwrap_err();
         assert_eq!(error.code, "WORKSPACE_BUSY");
@@ -2292,7 +2278,7 @@ mod tests {
         let held = claim(&ws, &request("owner"), load_policy(&ws)).unwrap();
         fs::write(
             ws.state.join("journal.json"),
-            json!({"txnId": "t", "phase": "planned"}).to_string(),
+            json!({"schema":2,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
         let listing = list(&ws, 4, DEFAULT_IDLE_MS).unwrap();

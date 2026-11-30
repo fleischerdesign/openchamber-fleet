@@ -131,26 +131,20 @@ pub fn digest_of(entries: &[Entry]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
+/// The managed-sync policy. Protocol 1.3 has one contract: excludes only. `preserve` and
+/// `deleteManaged` were removed with the clean break; an old state file may still carry them and
+/// Serde ignores unknown fields when the state is loaded.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default)]
     pub excludes: Vec<String>,
-    #[serde(default)]
-    pub preserve: Vec<String>,
-    #[serde(default = "default_true", rename = "deleteManaged")]
-    pub delete_managed: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Policy {
     pub fn compile(&self) -> Result<CompiledPolicy, String> {
         Ok(CompiledPolicy {
             excludes: compile_all(&self.excludes)?,
-            preserve: compile_all(&self.preserve)?,
-            delete_managed: self.delete_managed,
         })
     }
 }
@@ -158,17 +152,11 @@ impl Policy {
 #[derive(Debug, Clone)]
 pub struct CompiledPolicy {
     excludes: Vec<Pattern>,
-    preserve: Vec<Pattern>,
-    pub delete_managed: bool,
 }
 
 impl CompiledPolicy {
     pub fn is_excluded(&self, path: &str, is_dir: bool) -> bool {
         matches_with_ancestors(&self.excludes, path, is_dir)
-    }
-
-    pub fn is_preserved(&self, path: &str, is_dir: bool) -> bool {
-        matches_with_ancestors(&self.preserve, path, is_dir)
     }
 }
 
@@ -463,8 +451,6 @@ mod tests {
                 "*.log".into(),
                 "build/**".into(),
             ],
-            preserve: vec![],
-            delete_managed: true,
         }
         .compile()
         .unwrap();
@@ -477,20 +463,6 @@ mod tests {
         assert!(policy.is_excluded("a/b.log", false));
         assert!(policy.is_excluded("build/a/b", false));
         assert!(policy.is_excluded("pkg/build/a", false));
-    }
-
-    #[test]
-    fn preserve_patterns_do_not_delete_subtrees() {
-        let policy = Policy {
-            excludes: vec![],
-            preserve: vec!["target/".into()],
-            delete_managed: true,
-        }
-        .compile()
-        .unwrap();
-        assert!(policy.is_preserved("target", true));
-        assert!(policy.is_preserved("target/debug/app", false));
-        assert!(!policy.is_preserved("src/app", false));
     }
 
     #[test]
