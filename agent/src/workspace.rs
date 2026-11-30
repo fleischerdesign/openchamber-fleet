@@ -516,6 +516,12 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// Whether a state file's stored root string names the same root path. Exposed so pool retention
+/// applies the same rule `Replica::load` uses.
+pub fn root_path_matches(value: &str, root: &Path) -> bool {
+    same_root(value, root)
+}
+
 fn same_root(value: &str, root: &Path) -> bool {
     let stored = Path::new(value);
     if stored == root {

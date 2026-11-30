@@ -44,8 +44,78 @@ impl Retention {
         }
     }
 
+    fn with_data(code: &'static str, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: Some(data),
+        }
+    }
+
     fn json(&self) -> Value {
         json!({"code": self.code, "message": self.message, "data": self.data})
+    }
+}
+
+/// Why a replica root must not be wiped even if its authoritative state looks disposable: the
+/// recorded `(dev, ino)` no longer matches the object at the root path, or the root cannot be read.
+/// A mismatch is never a wipe decision; the state and the journal belong to the object Fleet last
+/// committed, not to whatever now sits at the path.
+fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
+    let state_file = state.join("state.json");
+    if !state_file.exists() {
+        return None;
+    }
+    let Ok(text) = fs::read_to_string(&state_file) else {
+        // `retained` reports the unreadable state file itself as STORE_CORRUPT.
+        return None;
+    };
+    let Ok(value) = serde_json::from_str::<workspace::WorkspaceState>(&text) else {
+        return None;
+    };
+    let current = workspace::current_root_identity(root);
+    let Some(expected) = value.root_identity else {
+        // A legacy state without an identity cannot be compared. A root that is not a readable
+        // directory is still not a safe wipe target: the committed state outlives it.
+        return current.is_none().then(|| {
+            Retention::new(
+                "ROOT_MISMATCH",
+                format!(
+                    "the replica root {} is missing or not a readable directory",
+                    root.display()
+                ),
+            )
+        });
+    };
+    match current {
+        Some(actual) if actual == expected => None,
+        Some(actual) => Some(Retention::with_data(
+            "ROOT_MISMATCH",
+            format!(
+                "the root inode at {} changed; expected dev {} ino {}, found dev {} ino {}",
+                root.display(),
+                expected.dev,
+                expected.ino,
+                actual.dev,
+                actual.ino
+            ),
+            json!({
+                "root": root.to_string_lossy(),
+                "expected": {"dev": expected.dev, "ino": expected.ino},
+                "actual": {"dev": actual.dev, "ino": actual.ino},
+            }),
+        )),
+        None => Some(Retention::with_data(
+            "ROOT_MISMATCH",
+            format!(
+                "the replica root {} is missing or not a readable directory",
+                root.display()
+            ),
+            json!({
+                "root": root.to_string_lossy(),
+                "expected": {"dev": expected.dev, "ino": expected.ino},
+            }),
+        )),
     }
 }
 
@@ -53,9 +123,11 @@ impl Retention {
 ///
 /// Any journal is retained, whatever its schema and whether or not it parses: it is the only record
 /// of an interrupted transaction and a human may need it. `state.json`/`manifest.json` that exist
-/// but do not load are retained for the same reason. A never-committed materialization (no journal,
-/// no state) is not retained and may still be wiped.
-pub fn retained(state: &Path) -> Option<Retention> {
+/// but do not load are retained for the same reason. A state file that loads but records another
+/// root path, or records a root identity the object at `root` no longer has, is retained too: a
+/// wipe or eviction must never delete third-party content that replaced the root. A
+/// never-committed materialization (no journal, no state) is not retained and may still be wiped.
+pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     let journal = state.join("journal.json");
     if journal.exists() {
         let Ok(text) = fs::read_to_string(&journal) else {
@@ -112,12 +184,26 @@ pub fn retained(state: &Path) -> Option<Retention> {
         let parsed = fs::read_to_string(&state_file)
             .ok()
             .and_then(|text| serde_json::from_str::<workspace::WorkspaceState>(&text).ok());
-        if parsed.is_none() {
+        let Some(parsed) = parsed else {
             return Some(Retention::new(
                 "STORE_CORRUPT",
                 "the replica state file does not load",
             ));
+        };
+        if !workspace::root_path_matches(&parsed.root, root) {
+            return Some(Retention::with_data(
+                "ROOT_MISMATCH",
+                format!(
+                    "the replica state is registered at {} not {}",
+                    parsed.root,
+                    root.display()
+                ),
+                json!({"registeredRoot": parsed.root, "root": root.to_string_lossy()}),
+            ));
         }
+    }
+    if let Some(cause) = root_identity_retention(state, root) {
+        return Some(cause);
     }
     if manifest_exists {
         let parsed = fs::read_to_string(&manifest_file)
@@ -909,7 +995,7 @@ pub fn wipe_replica(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
     if replica.id == 0 {
         return Err("refusing to wipe replica 0".into());
     }
-    if let Some(cause) = retained(&replica.state) {
+    if let Some(cause) = retained(&replica.state, &replica.root) {
         return Err(format!("{} {}", cause.code, cause.message));
     }
     match fs::symlink_metadata(&replica.root) {
@@ -998,6 +1084,11 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
     if !replica.state.exists() {
         mkdir_private(&replica.state).map_err(HealFailure::from)?;
     }
+    // The root identity guards the whole heal, including discarding a journal that never reached
+    // `applying`: a replaced root means the journal may describe an object that no longer exists.
+    if let Some(cause) = root_identity_retention(&replica.state, &replica.root) {
+        return Err(HealFailure::Retained(cause));
+    }
     let journal = replica.state.join("journal.json");
     if journal.exists() {
         let text = fs::read_to_string(&journal).map_err(|_| {
@@ -1042,7 +1133,7 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
         let _lock = workspace::registry_lock().map_err(HealFailure::from)?;
         workspace::clear_journal(&replica.state).map_err(HealFailure::from)?;
     }
-    if let Some(cause) = retained(&replica.state) {
+    if let Some(cause) = retained(&replica.state, &replica.root) {
         return Err(HealFailure::Retained(cause));
     }
     match fs::symlink_metadata(&replica.root) {
@@ -1268,7 +1359,7 @@ pub fn claim(
         } else if !loaded {
             // A candidate that failed to load may still hold a journal or unloadable authoritative
             // state. Retain it; only a never-committed materialization is wiped.
-            if let Some(cause) = retained(&replica.state) {
+            if let Some(cause) = retained(&replica.state, &replica.root) {
                 drop(file);
                 if request.prefer == Some(id) {
                     return Err(recovery_required_retained(workspace, id, &cause));
@@ -1542,9 +1633,11 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             if id == 0 {
                 continue;
             }
-            // A journal or unloadable authoritative state is retained. Eviction would delete the
-            // only record of an interrupted transaction; the replica keeps its slot instead.
-            if retained(&entry.path()).is_some() {
+            let root = workspace::replica_root(&workspace.root, id);
+            // A journal, unloadable authoritative state or a replaced root is retained. Eviction
+            // would delete the only record of an interrupted transaction, or a third party's tree;
+            // the replica keeps its slot instead.
+            if retained(&entry.path(), &root).is_some() {
                 continue;
             }
             let meta = read_meta(workspace, id);
@@ -1559,8 +1652,10 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             let Ok(lock) = workspace::acquire_claim_lock(&lock_path) else {
                 continue;
             };
-            // Re-read after the non-blocking lock: a release may have refreshed idleness.
-            if retained(&entry.path()).is_some() {
+            // Re-read after the non-blocking lock: a release may have refreshed idleness, and the
+            // root or its state may have been replaced while the lock was being taken.
+            let root = workspace::replica_root(&workspace.root, id);
+            if retained(&entry.path(), &root).is_some() {
                 drop(lock);
                 continue;
             }
@@ -1573,7 +1668,6 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                 drop(lock);
                 continue;
             }
-            let root = workspace::replica_root(&workspace.root, id);
             let stamp = unique("trash");
             let mut root_trash: Option<PathBuf> = None;
             if root.exists() {
@@ -1698,7 +1792,7 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
         last_owner: meta.last_owner,
         last_used_at: meta.last_used_at.unwrap_or(0),
         journal_phase: phase,
-        recovery: retained(&state),
+        recovery: retained(&state, &root),
         entries: 0,
     })
     .map(|mut info| {
@@ -1971,6 +2065,36 @@ mod tests {
             "eviction removes the replica tree including untracked files"
         );
         assert!(exists(&ws, 0), "replica 0 is never evicted");
+    }
+
+    #[test]
+    fn an_idle_replica_with_a_replaced_root_is_not_evicted() {
+        let base = temp("evict-replaced-root");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let zero = claim(&ws, &request("owner"), idle_policy(3, 3_600_000)).unwrap();
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let aside = base.join("replaced-root-aside");
+        fs::rename(&root1, &aside).unwrap();
+        mkdir_private(&root1).unwrap();
+        fs::write(root1.join("THIRD"), b"third party").unwrap();
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 0);
+        assert_eq!(
+            fs::read(root1.join("THIRD")).unwrap(),
+            b"third party",
+            "a replaced root is never evicted"
+        );
+        assert!(state1.join("state.json").exists());
+        let info = replica_info(&ws, 1).unwrap();
+        assert_eq!(
+            info.recovery.as_ref().map(|cause| cause.code),
+            Some("ROOT_MISMATCH")
+        );
+        drop(zero);
     }
 
     #[test]
@@ -2257,67 +2381,135 @@ mod tests {
     }
 
     #[test]
-    fn a_derived_replica_with_a_missing_root_is_wiped_and_claimed() {
+    fn a_derived_replica_with_a_missing_root_is_retained_and_another_is_claimed() {
         let base = temp("claim-missing-root");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
-        let (_state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
         fs::remove_dir_all(&root1).unwrap();
         let mut hold = request("holder");
         hold.prefer = Some(0);
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
         assert_eq!(zero.replica_id, 0);
+
+        let mut prefer = request("victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        let data = error.data.unwrap();
+        assert_eq!(data["replicaId"], 1);
+        assert_eq!(data["cause"]["code"], "ROOT_MISMATCH");
+        assert!(state1.join("state.json").exists(), "the committed state is retained");
+
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.replica_id, 2, "the retained slot keeps the replica out of selection");
         assert_eq!(claimed.generation, 0);
-        assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
-        assert!(root1.is_dir(), "healing recreates the derived root");
+        assert!(state1.join("state.json").exists(), "the missing root never wipes the state");
+        assert!(!root1.exists(), "a retained replica is never recreated");
         drop(claimed);
         drop(zero);
     }
 
     #[test]
-    fn a_derived_root_replaced_by_a_file_is_wiped_and_claimed() {
+    fn a_derived_root_replaced_by_a_file_is_retained_and_another_is_claimed() {
         let base = temp("claim-root-file");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
-        let (_state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
         fs::remove_dir_all(&root1).unwrap();
         fs::write(&root1, b"not a directory").unwrap();
         let mut hold = request("holder");
         hold.prefer = Some(0);
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
         assert_eq!(zero.replica_id, 0);
+
+        let mut prefer = request("victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.as_ref().unwrap()["cause"]["code"], "ROOT_MISMATCH");
+
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 1);
-        assert_eq!(claimed.generation, 0);
-        assert!(root1.is_dir(), "a damaged root is recreated as a directory");
+        assert_eq!(claimed.replica_id, 2);
+        assert_eq!(fs::read(&root1).unwrap(), b"not a directory");
+        assert!(state1.join("state.json").exists());
         drop(claimed);
         drop(zero);
     }
 
     #[test]
-    fn a_derived_root_replaced_by_a_symlink_is_wiped_and_claimed() {
+    fn a_derived_root_replaced_by_a_symlink_is_retained_and_another_is_claimed() {
         let base = temp("claim-root-symlink");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
-        let (_state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
-        fs::remove_dir_all(&root1).unwrap();
+        // Allocate the target before the replica root so it cannot inherit the root's inode.
         let target = base.join("symlink-target");
         mkdir_private(&target).unwrap();
+        let (state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
+        fs::remove_dir_all(&root1).unwrap();
         std::os::unix::fs::symlink(&target, &root1).unwrap();
         let mut hold = request("holder");
         hold.prefer = Some(0);
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
         assert_eq!(zero.replica_id, 0);
+
+        let mut prefer = request("victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.as_ref().unwrap()["cause"]["code"], "ROOT_MISMATCH");
+
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 1);
-        assert_eq!(claimed.generation, 0);
+        assert_eq!(claimed.replica_id, 2);
         let metadata = fs::symlink_metadata(&root1).unwrap();
         assert!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "a symlinked root is wiped, not followed"
+            metadata.file_type().is_symlink(),
+            "a replaced root is neither followed nor deleted"
         );
+        assert_eq!(fs::read_link(&root1).unwrap(), target);
+        assert!(state1.join("state.json").exists());
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_derived_state_registered_at_another_root_is_retained_never_wiped() {
+        let base = temp("claim-root-registered");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(root1.join("precious"), b"untracked").unwrap();
+        let state_file = state1.join("state.json");
+        let mut value: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        value["root"] = json!("/somewhere/else");
+        workspace::write_json_atomic(&state_file, &value).unwrap();
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+
+        let mut prefer = request("victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        let data = error.data.unwrap();
+        assert_eq!(data["replicaId"], 1);
+        assert_eq!(data["cause"]["code"], "ROOT_MISMATCH");
+        assert_eq!(fs::read(root1.join("precious")).unwrap(), b"untracked");
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&state_file).unwrap()).unwrap()["root"],
+            json!("/somewhere/else"),
+            "the unloadable state is never rewritten"
+        );
+
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 2);
+        assert_eq!(fs::read(root1.join("precious")).unwrap(), b"untracked");
         drop(claimed);
         drop(zero);
     }

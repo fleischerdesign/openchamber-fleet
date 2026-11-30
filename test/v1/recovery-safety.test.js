@@ -14,6 +14,7 @@ import {
   connectProcess,
   inspectRecovery,
   openWorkspace,
+  poolStatus,
   recoverWorkspace,
   syncWorkspace,
 } from '../../dist/v1/operations.js';
@@ -181,6 +182,90 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
       } finally {
         await claim.release();
       }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a derived state whose root string differs is retained, never wiped', { timeout: 60_000 }, async () => {
+    const name = 'retained-root-string';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+      const stateFile = path.join(replicaStateOf(name, 1), 'state.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      state.root = '/somewhere/else';
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+      fs.writeFileSync(path.join(derived.root, 'precious'), 'untracked\n');
+
+      await assert.rejects(
+        acquireClaim(client, { ...options, prefer: 1, createDerived: false }),
+        (error) => {
+          assert.equal(error.code, 'RECOVERY_REQUIRED', String(error));
+          assert.equal(error.details.replicaId, 1, String(error));
+          assert.equal(error.details.cause.code, 'ROOT_MISMATCH', String(error));
+          return true;
+        },
+      );
+      assert.equal(fs.readFileSync(path.join(derived.root, 'precious'), 'utf8'), 'untracked\n');
+      assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).root, '/somewhere/else');
+    } finally {
+      client.close();
+    }
+  });
+
+  test('idle eviction never deletes a replaced derived root', { timeout: 60_000 }, async () => {
+    const name = 'idle-replaced-root';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+      const aside = `${derived.root}.replaced`;
+      fs.renameSync(derived.root, aside);
+      fs.mkdirSync(derived.root);
+      fs.writeFileSync(path.join(derived.root, 'THIRD'), 'third party\n');
+      const metaFile = path.join(replicaStateOf(name, 1), 'meta.json');
+      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      meta.lastUsedAt = 0;
+      fs.writeFileSync(metaFile, JSON.stringify(meta));
+
+      const claimed = await acquireClaim(client, { ...options, prefer: 0, idleMs: 1 });
+      try {
+        assert.equal(claimed.replicaId, 0);
+      } finally {
+        await claimed.release();
+      }
+      assert.equal(fs.readFileSync(path.join(derived.root, 'THIRD'), 'utf8'), 'third party\n');
+      assert.equal(fs.readFileSync(path.join(aside, 'k'), 'utf8'), 'k\n');
+      assert.ok(fs.existsSync(path.join(replicaStateOf(name, 1), 'state.json')));
+      const pool = await poolStatus(client, name, root);
+      const info = pool.replicas.find((replica) => replica.replicaId === 1);
+      assert.equal(info.recovery.code, 'ROOT_MISMATCH', JSON.stringify(pool));
     } finally {
       client.close();
     }
