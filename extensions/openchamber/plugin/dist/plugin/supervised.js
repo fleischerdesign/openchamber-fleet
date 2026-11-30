@@ -286,12 +286,13 @@ export class SupervisedJobRegistry {
             return;
         if (this.drainRequested.has(record.instance))
             return;
-        this.drainRequested.add(record.instance);
         try {
             this.store.requestDrain(record.instance);
+            this.drainRequested.add(record.instance);
             console.warn(`[openchamber-fleet] requested protocol-${record.protocol} supervisor ${record.pid} to drain; jobs run in-process until the handover`);
         }
         catch (error) {
+            // Do not mark it requested: the next tick retries a failed write.
             console.warn(`[openchamber-fleet] could not request supervisor ${record.pid} to drain: ${messageOf(error)}`);
         }
     }

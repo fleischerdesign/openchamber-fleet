@@ -521,8 +521,10 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
         }));
         const mode = begin.mode ?? 'entries';
         if (mode === 'noop') {
-            claim.markSynced(begin.generation ?? claim.generation, begin.manifestDigest ?? claim.manifestDigest);
-            return;
+            const generation = begin.generation ?? claim.generation;
+            const manifestDigest = begin.manifestDigest ?? claim.manifestDigest;
+            claim.markSynced(generation, manifestDigest);
+            return { generation, manifestDigest };
         }
         if (begin.txnId === undefined) {
             throw new AgentError('INTERNAL', 'sync.begin returned no transaction id');
@@ -542,6 +544,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
         }, 1_800_000));
         txnId = undefined;
         claim.markSynced(committed.generation, committed.manifestDigest);
+        return { generation: committed.generation, manifestDigest: committed.manifestDigest };
     }
     finally {
         if (txnId !== undefined) {
@@ -647,6 +650,7 @@ export async function startExecCommand(client, options) {
     let claim = options.claim;
     let ownClaim = false;
     let unmanaged = false;
+    let materialized;
     try {
         if (claim === undefined) {
             if (options.unmanaged === true && poolAgent) {
@@ -678,7 +682,7 @@ export async function startExecCommand(client, options) {
             && !activeClaim.synced
             && options.expectedManifestDigest !== undefined
             && options.expectedManifestDigest !== activeClaim.manifestDigest) {
-            await ensureReplica(client, activeClaim, options.expectedManifestDigest, options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true });
+            materialized = await ensureReplica(client, activeClaim, options.expectedManifestDigest, options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true });
         }
         if (options.assertOwnership !== undefined && !options.assertOwnership()) {
             throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
@@ -698,12 +702,13 @@ export async function startExecCommand(client, options) {
             }
             else {
                 startParams.claimId = activeClaim.id;
-                startParams.expectedManifestDigest = options.expectedManifestDigest ?? activeClaim.manifestDigest;
+                startParams.expectedManifestDigest =
+                    materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
                 // A self-owned claim may have materialized a different replica; the claim's
                 // generation is the one exec.start must compare against.
                 startParams.expectedGeneration = suppliedClaim
-                    ? options.expectedGeneration ?? activeClaim.generation
-                    : activeClaim.generation;
+                    ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
+                    : materialized?.generation ?? activeClaim.generation;
             }
         }
         else if (!unmanaged && options.expectedGeneration !== undefined) {
