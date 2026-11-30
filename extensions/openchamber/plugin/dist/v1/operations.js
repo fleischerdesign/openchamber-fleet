@@ -31,6 +31,9 @@ function requireCapability(client, name) {
 function operationId() {
     return crypto.randomBytes(6).toString('hex');
 }
+function isManifestDigest(value) {
+    return /^sha256:[0-9a-f]{64}$/.test(value);
+}
 function throwIfAborted(signal) {
     if (signal?.aborted)
         throw new AgentError('CANCELLED', 'operation cancelled');
@@ -677,12 +680,19 @@ export async function startExecCommand(client, options) {
             }
         }
         const activeClaim = claim;
-        if (activeClaim !== undefined
+        const desiredDigest = options.expectedManifestDigest ?? activeClaim?.manifestDigest ?? '';
+        const mustMaterialize = activeClaim !== undefined
             && !activeClaim.legacy
-            && !activeClaim.synced
-            && options.expectedManifestDigest !== undefined
-            && options.expectedManifestDigest !== activeClaim.manifestDigest) {
-            materialized = await ensureReplica(client, activeClaim, options.expectedManifestDigest, options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true });
+            && (options.syncPolicy !== undefined
+                // A supplied policy applies on every materialization, even when this is the same
+                // replica and the digests already match. An empty legacy manifest cannot be sent to
+                // sync.begin; a never-synced workspace must still execute on its empty root.
+                ? isManifestDigest(desiredDigest)
+                : (!activeClaim.synced
+                    && options.expectedManifestDigest !== undefined
+                    && options.expectedManifestDigest !== activeClaim.manifestDigest));
+        if (mustMaterialize) {
+            materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true });
         }
         if (options.assertOwnership !== undefined && !options.assertOwnership()) {
             throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
@@ -702,8 +712,9 @@ export async function startExecCommand(client, options) {
             }
             else {
                 startParams.claimId = activeClaim.id;
-                startParams.expectedManifestDigest =
-                    materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
+                const expectedManifest = materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
+                if (expectedManifest !== '')
+                    startParams.expectedManifestDigest = expectedManifest;
                 // A self-owned claim may have materialized a different replica; the claim's
                 // generation is the one exec.start must compare against.
                 startParams.expectedGeneration = suppliedClaim

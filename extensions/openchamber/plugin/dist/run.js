@@ -279,6 +279,9 @@ export async function runWorkspace(client, config, host, options, operations = d
             ...(options.owner === undefined ? {} : { owner: options.owner }),
             ...(sync?.generation === null || sync?.generation === undefined ? {} : { expectedGeneration: sync.generation }),
             ...(sync?.manifestDigest === null || sync?.manifestDigest === undefined ? {} : { expectedManifestDigest: sync.manifestDigest }),
+            ...(requested === 'never'
+                ? { syncPolicy: { excludes: excludesOf(config, options.excludes), preserve: [], deleteManaged: true } }
+                : {}),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),
         };
@@ -337,6 +340,9 @@ export async function runWorkspace(client, config, host, options, operations = d
             ...(options.owner === undefined ? {} : { owner: options.owner }),
             ...(sync?.generation === null || sync?.generation === undefined ? {} : { expectedGeneration: sync.generation }),
             ...(sync?.manifestDigest === null || sync?.manifestDigest === undefined ? {} : { expectedManifestDigest: sync.manifestDigest }),
+            ...(requested === 'never'
+                ? { syncPolicy: { excludes: excludesOf(config, options.excludes), preserve: [], deleteManaged: true } }
+                : {}),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),
         });

@@ -119,6 +119,7 @@ export async function acquireClaim(client, options) {
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
+            ...(options.verify === undefined ? {} : { verify: options.verify }),
         }));
         const claim = new Claim(client, {
             id: result.claimId,
