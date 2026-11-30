@@ -131,7 +131,7 @@ impl Replica {
         }
         let value: WorkspaceState =
             serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-                .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+                .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
         if !same_root(&value.root, &root) {
             return Err(format!(
                 "replica {id} of workspace {workspace_id} is registered at {} not {}",
@@ -141,7 +141,7 @@ impl Replica {
         }
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
-                .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+                .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
         Ok(Replica {
             workspace_id: workspace_id.to_string(),
             id,
@@ -657,7 +657,7 @@ pub(crate) fn reload_workspace_unlocked(workspace: &mut Workspace) -> Result<(),
     let manifest_file = workspace.state.join("manifest.json");
     let value: WorkspaceState =
         serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-            .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+            .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
     if !same_root(&value.root, &workspace.root) {
         return Err(format!(
             "workspace {} is registered at {} not {}",
@@ -669,7 +669,7 @@ pub(crate) fn reload_workspace_unlocked(workspace: &mut Workspace) -> Result<(),
     workspace.generation = value.generation;
     workspace.manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
-            .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+            .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
     let stale = recovery_for(&workspace.state, &workspace.state.join("lease.lock"));
     workspace.recovery = if stale { Some("applying".into()) } else { None };
     workspace.state_label = if stale { "RECOVERY" } else { "READY" };
@@ -697,7 +697,7 @@ pub fn probe_workspace(id: &str, root_input: &str) -> Result<WorkspaceProbe, Str
 
     let value: WorkspaceState =
         serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-            .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+            .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
     if !same_root(&value.root, &root) {
         return Err(format!(
             "workspace {id} is registered at {} not {}",
@@ -707,7 +707,7 @@ pub fn probe_workspace(id: &str, root_input: &str) -> Result<WorkspaceProbe, Str
     }
     let manifest: Manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
-            .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+            .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
     // S7: a held journal is a live sync, not a crash. Only a journal with a free claim is RECOVERY.
     let recovery = recovery_for(&state, &state.join("lease.lock"));
     Ok(WorkspaceProbe {
@@ -806,7 +806,7 @@ pub fn open_workspace(
     if state_file.exists() {
         let value: WorkspaceState =
             serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-                .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+                .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
         if !same_root(&value.root, &root) {
             return Err(format!(
                 "workspace {id} is registered at {} not {}",
@@ -816,7 +816,7 @@ pub fn open_workspace(
         }
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
-                .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+                .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
         // Backfill the legacy manifest into the content-addressed store when all its blobs exist.
         // Failure to backfill is not an error: the next sync republishes it.
         let _ = crate::store::backfill(&state, &manifest);
@@ -926,7 +926,7 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
     }
     let value: WorkspaceState =
         serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-            .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+            .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
     if !same_root(&value.root, &root) {
         return Err(format!(
             "workspace {id} is registered at {} not {}",
@@ -936,7 +936,7 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
     }
     let manifest: Manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
-            .map_err(|error| format!("workspace manifest is corrupt: {error}"))?;
+            .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
     let stale_journal = recovery_for(&state, &state.join("lease.lock"));
     let recovery = if stale_journal {
         Some(fs::read_to_string(&journal_file).map_err(io_message)?)
@@ -974,7 +974,7 @@ pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
         }
         let value: WorkspaceState =
             serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-                .map_err(|error| format!("workspace state is corrupt: {error}"))?;
+                .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
         if !same_root(&value.root, &root) {
             return Err(format!(
                 "WORKSPACE_MANAGED scratch workspace {id} is registered at {} not {}",
@@ -1104,7 +1104,7 @@ pub fn read_journal(state: &Path) -> Result<Option<serde_json::Value>, String> {
     let text = fs::read_to_string(&file).map_err(io_message)?;
     serde_json::from_str(&text)
         .map(Some)
-        .map_err(|error| format!("journal is corrupt: {error}"))
+        .map_err(|error| format!("STORE_CORRUPT journal is corrupt: {error}"))
 }
 
 pub fn write_journal(state: &Path, value: &serde_json::Value) -> Result<(), String> {

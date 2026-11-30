@@ -1003,10 +1003,22 @@ impl Session {
                 .map(|digest| store::blob_path(&replica.store, digest).exists())
                 .unwrap_or(true)
         });
+        let compiled = match policy.compile() {
+            Ok(policy) => policy,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        // A manifest that still contains a path excluded by the current policy must go through
+        // plan/commit so the managed set is filtered; an excluded local file is never adopted.
+        let manifest_clean = replica
+            .manifest
+            .entries
+            .iter()
+            .all(|entry| !compiled.is_excluded(&entry.path, entry.is_dir()));
         if let Some(digest) = desired.as_deref() {
             if digest == replica.manifest.digest
                 && replica.policy_digest.as_deref() == Some(policy_digest.as_str())
                 && store_complete
+                && manifest_clean
             {
                 // A no-op is a point of use: verify even after a commit under this claim, because
                 // a command may have changed the tree since then. A missing store blob skips the
