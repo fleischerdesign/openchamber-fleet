@@ -253,7 +253,9 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 - Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (only
   when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`. Before selection one
   best-effort idle sweep runs; it never waits, skips replica 0 and held replicas, and refreshes
-  `lastUsedAt` at release.
+  `lastUsedAt` at release. The sweep also skips a replica retained by the healing table: a journal,
+  unloadable authoritative state or a root that no longer matches the recorded `rootIdentity` is
+  never renamed to trash or deleted.
   `createDerived:false` never creates an empty derived fallback.
 - Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
   to replica 0, or no usable alternative after selection/creation/eviction returns
