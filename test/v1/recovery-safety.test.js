@@ -279,52 +279,126 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     }
   });
 
-  test('exec.start checks the root identity even when the claim is synced', { timeout: 60_000 }, async () => {
-    const name = 'exec-root-check';
+  test('exec.start checks the root identity even when the claim is synced', { timeout: 90_000 }, async () => {
+    for (const mode of ['dir', 'missing', 'file']) {
+      const name = `exec-root-${mode}`;
+      const root = rootFor(name);
+      const source = sourceTree(name, { app: 'payload\n' });
+      let client = await connectProcess(binary);
+      try {
+        await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      } finally {
+        client.close();
+      }
+      client = await connectProcess(binary);
+      try {
+        await openWorkspace(client, name, root);
+        const matcherDigest = await compileMatcherDigest(client, []);
+        const claim = await acquireClaim(client, {
+          workspaceId: name,
+          root,
+          excludes: [],
+          matcherDigest,
+          prefer: 0,
+          createDerived: false,
+        });
+        try {
+          const applied = await syncWorkspace(client, {
+            workspaceId: name,
+            source,
+            root,
+            excludes: [],
+            mode: 'apply',
+            claim,
+          });
+          assert.ok(applied.generation >= 1);
+          fs.renameSync(root, `${root}.old`);
+          if (mode === 'dir') fs.mkdirSync(root);
+          if (mode === 'file') fs.writeFileSync(root, 'not a directory\n');
+          await assert.rejects(
+            client.request('exec.start', {
+              workspaceId: name,
+              claimId: claim.id,
+              argv: ['true'],
+            }),
+            (error) => error.code === 'ROOT_MISMATCH',
+            `${mode}: a missing, non-directory or replaced root is ROOT_MISMATCH`,
+          );
+          if (mode === 'dir') assert.deepEqual(fs.readdirSync(root), [], 'the replacement root is not written');
+          if (mode === 'file') assert.equal(fs.readFileSync(root, 'utf8'), 'not a directory\n', 'a file at the root is not written');
+          if (mode === 'missing') assert.equal(fs.existsSync(root), false, 'a missing root is not recreated');
+        } finally {
+          await claim.release().catch(() => {});
+        }
+      } finally {
+        client.close();
+      }
+    }
+  });
+
+  test('a verify:true claim on a replaced root reports ROOT_MISMATCH and writes nothing', { timeout: 60_000 }, async () => {
+    const name = 'verify-replaced-root';
     const root = rootFor(name);
-    const source = sourceTree(name, { app: 'payload\n' });
-    let client = await connectProcess(binary);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
     try {
       await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      fs.renameSync(root, `${root}.old`);
+      fs.mkdirSync(root);
+      await openWorkspace(client, name, root);
+      const matcherDigest = await compileMatcherDigest(client, []);
+      await assert.rejects(
+        acquireClaim(client, {
+          workspaceId: name,
+          root,
+          excludes: [],
+          matcherDigest,
+          prefer: 0,
+          createDerived: false,
+          verify: true,
+        }),
+        (error) => error.code === 'ROOT_MISMATCH',
+        'the claim reports ROOT_MISMATCH, not INTERNAL with a prefixed message',
+      );
+      assert.deepEqual(fs.readdirSync(root), [], 'the replacement root is not written');
     } finally {
       client.close();
     }
-    client = await connectProcess(binary);
+  });
+
+  test('recovery status reports a blocked derived replica instead of READY', { timeout: 60_000 }, async () => {
+    const name = 'recovery-blocked-derived';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
     try {
-      await openWorkspace(client, name, root);
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
       const matcherDigest = await compileMatcherDigest(client, []);
-      const claim = await acquireClaim(client, {
-        workspaceId: name,
-        root,
-        excludes: [],
-        matcherDigest,
-        prefer: 0,
-        createDerived: false,
-      });
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
       try {
-        const applied = await syncWorkspace(client, {
-          workspaceId: name,
-          source,
-          root,
-          excludes: [],
-          mode: 'apply',
-          claim,
-        });
-        assert.ok(applied.generation >= 1);
-        fs.renameSync(root, `${root}.old`);
-        fs.mkdirSync(root);
-        await assert.rejects(
-          client.request('exec.start', {
-            workspaceId: name,
-            claimId: claim.id,
-            argv: ['true'],
-          }),
-          (error) => error.code === 'ROOT_MISMATCH',
-        );
-        assert.deepEqual(fs.readdirSync(root), [], 'the replacement root is not written');
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
       } finally {
-        await claim.release().catch(() => {});
+        await derived.release();
+        await zero.release();
       }
+      const stateFile = path.join(replicaStateOf(name, 1), 'state.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      state.root = '/somewhere/else';
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+
+      const inspected = await inspectRecovery(client, name, root);
+      assert.equal(inspected.state, 'RECOVERY', JSON.stringify(inspected));
+      assert.equal(inspected.txnId, undefined);
+      assert.equal(inspected.blocked.length, 1, JSON.stringify(inspected));
+      assert.equal(inspected.blocked[0].replicaId, 1);
+      assert.equal(inspected.blocked[0].code, 'ROOT_MISMATCH');
+      const recovered = await recoverWorkspace(client, name, root);
+      assert.equal(recovered.state, 'RECOVERY', JSON.stringify(recovered));
+      assert.equal(recovered.recovered, undefined);
+      assert.equal(recovered.blocked[0].replicaId, 1);
     } finally {
       client.close();
     }

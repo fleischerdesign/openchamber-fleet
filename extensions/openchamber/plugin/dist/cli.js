@@ -363,11 +363,20 @@ async function cmdRecover(parsed) {
             process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
             return;
         }
-        if (result.state === 'READY' && !result.recovered) {
+        const blocked = result.blocked ?? [];
+        if (result.recovered) {
+            process.stdout.write(`${workspaceLabel(config)}@${host.alias}: recovered generation ${result.generation ?? 'unknown'} ${result.manifestDigest ?? ''}\n`);
+        }
+        else if (result.state === 'READY' && blocked.length === 0) {
             process.stdout.write(`${workspaceLabel(config)}@${host.alias}: READY\n`);
             return;
         }
-        process.stdout.write(`${workspaceLabel(config)}@${host.alias}: recovered generation ${result.generation ?? 'unknown'} ${result.manifestDigest ?? ''}\n`);
+        else {
+            process.stdout.write(`${workspaceLabel(config)}@${host.alias}: RECOVERY\n`);
+        }
+        for (const replica of blocked) {
+            process.stdout.write(`  replica ${replica.replicaId}: ${replica.code}: ${replica.message}\n`);
+        }
     }
     finally {
         client.close();

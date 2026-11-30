@@ -211,3 +211,8 @@ my-project: generation 7 sha256:41ab…
 `RECOVERY` appears when an interrupted transaction needs resolution. `fleet recover --host <alias>`
 inspects the journal and completes an interrupted apply. `--abort` is only valid before apply has
 started; the agent refuses it once an apply needs forward recovery.
+
+Recovery also reports every replica the pool retains, with its id and cause, for example
+`replica 1: ROOT_MISMATCH: …`. A workspace with a blocked derived replica is not `READY`; when
+replica 0 has no journal there is nothing for `fleet recover` to resume, but the blocked lines and
+the non-READY status remain. `--json` carries the same list as `blocked:[{replicaId,root,code,message}]`.

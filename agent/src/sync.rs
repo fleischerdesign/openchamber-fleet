@@ -716,9 +716,27 @@ fn root_mismatch(replica: &Replica, expected: RootIdentity, actual: RootIdentity
 /// sync already established the invariant.
 pub(crate) fn check_root_identity(replica: &Replica) -> Result<Option<RootIdentity>, SyncError> {
     let current = workspace::current_root_identity(&replica.root);
-    if let (Some(expected), Some(actual)) = (replica.root_identity, current) {
-        if expected != actual {
-            return Err(root_mismatch(replica, expected, actual));
+    if let Some(expected) = replica.root_identity {
+        match current {
+            Some(actual) if actual != expected => {
+                return Err(root_mismatch(replica, expected, actual))
+            }
+            Some(_) => {}
+            // A recorded root that is missing, not a directory or unreadable is as fatal as a
+            // different inode: a point of use must refuse instead of failing later with ENOENT.
+            None => {
+                return Err(SyncError::with_data(
+                    "ROOT_MISMATCH",
+                    format!(
+                        "the replica root {} is missing or not a readable directory",
+                        replica.root.display()
+                    ),
+                    json!({
+                        "root": replica.root.to_string_lossy(),
+                        "expected": {"dev": expected.dev, "ino": expected.ino},
+                    }),
+                ))
+            }
         }
     }
     Ok(current)

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { defaultWorkspaceName } from '../../dist/config.js';
+import { acquireClaim } from '../../dist/v1/claim.js';
+import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/v1/operations.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cli-'));
 const cli = path.resolve('bin/fleet.js');
@@ -278,5 +280,92 @@ describe('CLI workspaces own through a local transport', { skip: !fs.existsSync(
     assert.equal(clean.status, 0, clean.stderr);
     assert.match(clean.stdout, /foreign 0 path/);
     assert.match(clean.stdout, /no grant required/);
+  });
+});
+
+
+describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('reports every blocked replica instead of READY', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'recover-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'recover-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'recover-cli',
+        source: path.join(project),
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: 'recover-cli', root: remoteRoot, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, {
+          workspaceId: 'recover-cli',
+          source: path.join(project),
+          root: remoteRoot,
+          excludes: [],
+          mode: 'apply',
+          claim: derived,
+        });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+      // A state file that parses but records another root blocks the derived replica.
+      const stateFile = path.join(stateDir, 'recover-cli', 'replicas', '1', 'state.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      state.root = '/somewhere/else';
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+
+    const text = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /RECOVERY/);
+    assert.doesNotMatch(text.stdout, /READY/);
+    assert.match(text.stdout, /replica 1: ROOT_MISMATCH/);
+
+    const json = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(json.status, 0, json.stderr);
+    const result = JSON.parse(json.stdout);
+    assert.equal(result.state, 'RECOVERY');
+    assert.equal(result.blocked.length, 1);
+    assert.equal(result.blocked[0].replicaId, 1);
+    assert.equal(result.blocked[0].code, 'ROOT_MISMATCH');
   });
 });

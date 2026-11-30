@@ -2638,6 +2638,27 @@ impl Session {
         if let Err(error) = sync::check_root_identity(&replica) {
             return Action::Reply(sync_error_response(&request.id, error));
         }
+        // A root with no recorded identity (scratch, or a legacy state) still must exist and be a
+        // directory before a command starts. Refuse as ROOT_MISMATCH, never as an INTERNAL spawn
+        // error; nothing has been written at this point.
+        if !fs::metadata(&replica.root)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Action::Reply(rpc::error_data(
+                &request.id,
+                "ROOT_MISMATCH",
+                &format!(
+                    "the workspace root {} is missing or not a readable directory",
+                    replica.root.display()
+                ),
+                false,
+                json!({
+                    "replicaId": replica.id,
+                    "root": replica.root.to_string_lossy(),
+                }),
+            ));
+        }
         let Some(argv) = request.params.get("argv").and_then(Value::as_array) else {
             return usage_error(request, "argv is required");
         };
@@ -3032,7 +3053,8 @@ fn excludes_param(params: &Value) -> Result<Vec<String>, String> {
 
 fn error_response(id: &Value, message: &str) -> String {
     let mut parts = message.splitn(2, ' ');
-    let candidate = parts.next().unwrap_or("INTERNAL");
+    // `SyncError::to_string` is `CODE: message`; the colon is not part of the code.
+    let candidate = parts.next().unwrap_or("INTERNAL").trim_end_matches(':');
     let rest = parts.next().unwrap_or(message);
     let known = [
         "WORKSPACE_UNKNOWN",

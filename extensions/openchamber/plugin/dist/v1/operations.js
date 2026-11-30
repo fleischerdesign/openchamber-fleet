@@ -676,19 +676,48 @@ export async function unpinManifest(client, options) {
     throwIfAborted(options.signal);
     return result.released === true;
 }
+/** Read the pool's retained replicas. A pool read is advisory here and never fails recovery. */
+async function blockedReplicas(client, workspaceId, root, signal) {
+    try {
+        const pool = await poolStatus(client, workspaceId, root, signal);
+        return (pool?.replicas ?? [])
+            .filter((replica) => replica.recovery !== undefined)
+            .map((replica) => ({
+            replicaId: replica.replicaId,
+            root: replica.root,
+            code: replica.recovery?.code ?? 'RECOVERY_REQUIRED',
+            message: replica.recovery?.message ?? 'the replica needs recovery',
+            ...(replica.recovery?.data === undefined ? {} : { data: replica.recovery.data }),
+        }));
+    }
+    catch {
+        // An older agent or an absent workspace has no pool to report; the replica-0 status stands.
+        return [];
+    }
+}
 export async function inspectRecovery(client, workspaceId, root, signal) {
     // The agent reads the journal for this root directly; a read must never
     // provision a missing state directory.
     const result = (await client.request('sync.inspect', { workspaceId, root }));
+    const blocked = await blockedReplicas(client, workspaceId, root, signal);
     throwIfAborted(signal);
-    return result;
+    return {
+        ...result,
+        state: result.state === 'READY' && blocked.length > 0 ? 'RECOVERY' : result.state,
+        blocked,
+    };
 }
 export async function recoverWorkspace(client, workspaceId, root, mode = 'recover', signal) {
     const inspected = await inspectRecovery(client, workspaceId, root, signal);
     if (inspected.state === 'READY')
         return inspected;
-    if (!inspected.txnId)
+    if (!inspected.txnId) {
+        // A derived replica can be blocked while replica 0 has no orphan journal. There is nothing
+        // for `fleet recover` to resume, but the workspace is not READY and the cause is reported.
+        if ((inspected.blocked?.length ?? 0) > 0)
+            return inspected;
         throw new AgentError('OPERATION_UNKNOWN', 'recovery state has no transaction id');
+    }
     throwIfAborted(signal);
     await openWorkspace(client, workspaceId, root, false, signal);
     const operation = operationId();
@@ -703,12 +732,18 @@ export async function recoverWorkspace(client, workspaceId, root, mode = 'recove
     try {
         if (mode === 'abort') {
             await client.request('sync.abort', { txnId: inspected.txnId, leaseId: lease });
-            const current = await status(client, workspaceId, root, signal);
-            return { ...inspected, recovered: true, generation: current.generation, manifestDigest: current.manifestDigest, state: 'READY' };
+            const after = await inspectRecovery(client, workspaceId, root, signal);
+            return { ...after, recovered: true };
         }
         const resumed = (await client.request('sync.recover', { txnId: inspected.txnId, leaseId: lease }, 1_800_000));
         throwIfAborted(signal);
-        return { ...inspected, recovered: true, state: 'READY', generation: resumed.generation, manifestDigest: resumed.manifestDigest };
+        const after = await inspectRecovery(client, workspaceId, root, signal);
+        return {
+            ...after,
+            recovered: true,
+            generation: resumed.generation,
+            manifestDigest: resumed.manifestDigest,
+        };
     }
     finally {
         try {

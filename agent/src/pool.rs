@@ -57,13 +57,19 @@ impl Retention {
     }
 }
 
+fn entry_exists(path: &Path) -> bool {
+    // `Path::exists` follows a symlink; a dangling journal or state symlink is still an entry that
+    // must be retained rather than treated as absent.
+    fs::symlink_metadata(path).is_ok()
+}
+
 /// Why a replica root must not be wiped even if its authoritative state looks disposable: the
 /// recorded `(dev, ino)` no longer matches the object at the root path, or the root cannot be read.
 /// A mismatch is never a wipe decision; the state and the journal belong to the object Fleet last
 /// committed, not to whatever now sits at the path.
 fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
     let state_file = state.join("state.json");
-    if !state_file.exists() {
+    if !entry_exists(&state_file) {
         return None;
     }
     let Ok(text) = fs::read_to_string(&state_file) else {
@@ -73,7 +79,15 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
     let Ok(value) = serde_json::from_str::<workspace::WorkspaceState>(&text) else {
         return None;
     };
-    let current = workspace::current_root_identity(root);
+    // Compare the object at the path without following a symlink: a symlinked root is a different
+    // object even when it resolves to the recorded directory, and wiping would replace it.
+    let current = fs::symlink_metadata(root)
+        .ok()
+        .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        .map(|metadata| workspace::RootIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        });
     let Some(expected) = value.root_identity else {
         // A legacy state without an identity cannot be compared. A root that is not a readable
         // directory is still not a safe wipe target: the committed state outlives it.
@@ -129,7 +143,7 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
 /// never-committed materialization (no journal, no state) is not retained and may still be wiped.
 pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     let journal = state.join("journal.json");
-    if journal.exists() {
+    if entry_exists(&journal) {
         let Ok(text) = fs::read_to_string(&journal) else {
             return Some(Retention::new(
                 "STORE_CORRUPT",
@@ -175,8 +189,8 @@ pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     }
     let state_file = state.join("state.json");
     let manifest_file = state.join("manifest.json");
-    let state_exists = state_file.exists();
-    let manifest_exists = manifest_file.exists();
+    let state_exists = entry_exists(&state_file);
+    let manifest_exists = entry_exists(&manifest_file);
     if !state_exists && !manifest_exists {
         return None;
     }
@@ -229,7 +243,7 @@ pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
 /// is left to `heal_derived`, which may still discard one that never reached `applying`.
 fn candidate_retention(state: &Path) -> Option<Retention> {
     let journal = state.join("journal.json");
-    if !journal.exists() {
+    if !entry_exists(&journal) {
         return None;
     }
     let Ok(text) = fs::read_to_string(&journal) else {
@@ -414,7 +428,13 @@ impl PoolError {
     /// to INTERNAL.
     pub fn from_message(message: impl Into<String>) -> Self {
         let message = message.into();
-        let candidate = message.split_whitespace().next().unwrap_or("").to_string();
+        // `SyncError::to_string` is `CODE: message`; the colon is not part of the code.
+        let candidate = message
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(':')
+            .to_string();
         let known = matches!(
             candidate.as_str(),
             "BLOB_MISSING"
@@ -1090,7 +1110,7 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
         return Err(HealFailure::Retained(cause));
     }
     let journal = replica.state.join("journal.json");
-    if journal.exists() {
+    if entry_exists(&journal) {
         let text = fs::read_to_string(&journal).map_err(|_| {
             HealFailure::Retained(Retention::new(
                 "STORE_CORRUPT",
@@ -2400,12 +2420,21 @@ mod tests {
         let data = error.data.unwrap();
         assert_eq!(data["replicaId"], 1);
         assert_eq!(data["cause"]["code"], "ROOT_MISMATCH");
-        assert!(state1.join("state.json").exists(), "the committed state is retained");
+        assert!(
+            state1.join("state.json").exists(),
+            "the committed state is retained"
+        );
 
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 2, "the retained slot keeps the replica out of selection");
+        assert_eq!(
+            claimed.replica_id, 2,
+            "the retained slot keeps the replica out of selection"
+        );
         assert_eq!(claimed.generation, 0);
-        assert!(state1.join("state.json").exists(), "the missing root never wipes the state");
+        assert!(
+            state1.join("state.json").exists(),
+            "the missing root never wipes the state"
+        );
         assert!(!root1.exists(), "a retained replica is never recreated");
         drop(claimed);
         drop(zero);
@@ -2429,7 +2458,10 @@ mod tests {
         prefer.create_derived = false;
         let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
         assert_eq!(error.code, "RECOVERY_REQUIRED");
-        assert_eq!(error.data.as_ref().unwrap()["cause"]["code"], "ROOT_MISMATCH");
+        assert_eq!(
+            error.data.as_ref().unwrap()["cause"]["code"],
+            "ROOT_MISMATCH"
+        );
 
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
         assert_eq!(claimed.replica_id, 2);
@@ -2460,7 +2492,10 @@ mod tests {
         prefer.create_derived = false;
         let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
         assert_eq!(error.code, "RECOVERY_REQUIRED");
-        assert_eq!(error.data.as_ref().unwrap()["cause"]["code"], "ROOT_MISMATCH");
+        assert_eq!(
+            error.data.as_ref().unwrap()["cause"]["code"],
+            "ROOT_MISMATCH"
+        );
 
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
         assert_eq!(claimed.replica_id, 2);
@@ -2483,7 +2518,8 @@ mod tests {
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
         fs::write(root1.join("precious"), b"untracked").unwrap();
         let state_file = state1.join("state.json");
-        let mut value: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        let mut value: Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
         value["root"] = json!("/somewhere/else");
         workspace::write_json_atomic(&state_file, &value).unwrap();
 
@@ -2502,7 +2538,8 @@ mod tests {
         assert_eq!(data["cause"]["code"], "ROOT_MISMATCH");
         assert_eq!(fs::read(root1.join("precious")).unwrap(), b"untracked");
         assert_eq!(
-            serde_json::from_str::<Value>(&fs::read_to_string(&state_file).unwrap()).unwrap()["root"],
+            serde_json::from_str::<Value>(&fs::read_to_string(&state_file).unwrap()).unwrap()
+                ["root"],
             json!("/somewhere/else"),
             "the unloadable state is never rewritten"
         );
@@ -2924,7 +2961,10 @@ mod tests {
         assert_eq!(handle.generation, 1);
         assert_eq!(handle.manifest_digest, manifest.digest);
         assert_eq!(fs::read(ws.state.join("state.json")).unwrap(), state_before);
-        assert_eq!(fs::read(ws.state.join("manifest.json")).unwrap(), manifest_before);
+        assert_eq!(
+            fs::read(ws.state.join("manifest.json")).unwrap(),
+            manifest_before
+        );
     }
 
     #[test]

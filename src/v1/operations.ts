@@ -353,6 +353,11 @@ export interface ReplicaInfo {
   readonly lastOwner?: string;
   readonly lastUsedAt: number;
   readonly journalPhase?: string;
+  readonly recovery?: {
+    readonly code: string;
+    readonly message: string;
+    readonly data?: unknown;
+  };
   readonly entries: number;
 }
 
@@ -986,6 +991,16 @@ export async function unpinManifest(
   return result.released === true;
 }
 
+/** A replica the agent retains from wiping, claiming or eviction and a human must resolve. */
+export interface BlockedReplica {
+  readonly replicaId: number;
+  readonly root: string;
+  readonly statePath?: string;
+  readonly code: string;
+  readonly message: string;
+  readonly data?: unknown;
+}
+
 export interface RecoveryInfo {
   readonly state: 'READY' | 'RECOVERY';
   readonly txnId?: string;
@@ -995,6 +1010,32 @@ export interface RecoveryInfo {
   readonly generation?: number;
   readonly manifestDigest?: string;
   readonly recovered?: boolean;
+  /** Every replica the pool refuses to wipe, claim or evict, replica 0 included. */
+  readonly blocked?: readonly BlockedReplica[];
+}
+
+/** Read the pool's retained replicas. A pool read is advisory here and never fails recovery. */
+async function blockedReplicas(
+  client: AgentClient,
+  workspaceId: string,
+  root: string | undefined,
+  signal?: AbortSignal,
+): Promise<BlockedReplica[]> {
+  try {
+    const pool = await poolStatus(client, workspaceId, root, signal);
+    return (pool?.replicas ?? [])
+      .filter((replica) => replica.recovery !== undefined)
+      .map((replica) => ({
+        replicaId: replica.replicaId,
+        root: replica.root,
+        code: replica.recovery?.code ?? 'RECOVERY_REQUIRED',
+        message: replica.recovery?.message ?? 'the replica needs recovery',
+        ...(replica.recovery?.data === undefined ? {} : { data: replica.recovery.data }),
+      }));
+  } catch {
+    // An older agent or an absent workspace has no pool to report; the replica-0 status stands.
+    return [];
+  }
 }
 
 export async function inspectRecovery(
@@ -1006,8 +1047,13 @@ export async function inspectRecovery(
   // The agent reads the journal for this root directly; a read must never
   // provision a missing state directory.
   const result = (await client.request('sync.inspect', { workspaceId, root })) as RecoveryInfo;
+  const blocked = await blockedReplicas(client, workspaceId, root, signal);
   throwIfAborted(signal);
-  return result;
+  return {
+    ...result,
+    state: result.state === 'READY' && blocked.length > 0 ? 'RECOVERY' : result.state,
+    blocked,
+  };
 }
 
 export async function recoverWorkspace(
@@ -1019,7 +1065,12 @@ export async function recoverWorkspace(
 ): Promise<RecoveryInfo> {
   const inspected = await inspectRecovery(client, workspaceId, root, signal);
   if (inspected.state === 'READY') return inspected;
-  if (!inspected.txnId) throw new AgentError('OPERATION_UNKNOWN', 'recovery state has no transaction id');
+  if (!inspected.txnId) {
+    // A derived replica can be blocked while replica 0 has no orphan journal. There is nothing
+    // for `fleet recover` to resume, but the workspace is not READY and the cause is reported.
+    if ((inspected.blocked?.length ?? 0) > 0) return inspected;
+    throw new AgentError('OPERATION_UNKNOWN', 'recovery state has no transaction id');
+  }
   throwIfAborted(signal);
   await openWorkspace(client, workspaceId, root, false, signal);
   const operation = operationId();
@@ -1034,15 +1085,21 @@ export async function recoverWorkspace(
   try {
     if (mode === 'abort') {
       await client.request('sync.abort', { txnId: inspected.txnId, leaseId: lease });
-      const current = await status(client, workspaceId, root, signal);
-      return { ...inspected, recovered: true, generation: current.generation, manifestDigest: current.manifestDigest, state: 'READY' };
+      const after = await inspectRecovery(client, workspaceId, root, signal);
+      return { ...after, recovered: true };
     }
     const resumed = (await client.request('sync.recover', { txnId: inspected.txnId, leaseId: lease }, 1_800_000)) as {
       generation: number;
       manifestDigest: string;
     };
     throwIfAborted(signal);
-    return { ...inspected, recovered: true, state: 'READY', generation: resumed.generation, manifestDigest: resumed.manifestDigest };
+    const after = await inspectRecovery(client, workspaceId, root, signal);
+    return {
+      ...after,
+      recovered: true,
+      generation: resumed.generation,
+      manifestDigest: resumed.manifestDigest,
+    };
   } finally {
     try { await client.request('workspace.release', { leaseId: lease }); } catch { /* connection gone */ }
   }
