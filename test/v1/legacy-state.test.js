@@ -400,6 +400,106 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
     }
   });
 
+  test('foreground never runs on an old-agent adopted workspace without a store', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-adopt-never';
+    const root = rootFor('legacy-adopt-never');
+    const source = sourceTree('legacy-adopt-never', { 'keep.txt': 'adopted content\n' });
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'keep.txt'), 'adopted content\n');
+    const old = await connectProcess(oldBinary);
+    try {
+      await syncWorkspace(old, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+    } finally {
+      old.close();
+    }
+    const generation = generationOf(workspaceId);
+    const fresh = await connectProcess(binary);
+    try {
+      const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
+      const result = await runWorkspace(fresh, config, hostFor(root), {
+        argv: ['cat', 'keep.txt'], sync: 'never', owner: 'session:adopt-never',
+      });
+      assert.equal(result.state, 'succeeded');
+      assert.equal(result.exec.stdout.toString('utf8'), 'adopted content\n');
+      assert.equal(generationOf(workspaceId), generation);
+      const full = await syncWorkspace(fresh, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: ['.env'], adopt: true,
+      });
+      assert.equal(full.generation, generation);
+      assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'adopted content\n');
+    } finally {
+      fresh.close();
+    }
+  });
+
+  test('foreground never succeeds with a legacy digest manifest and no store', { timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-digest-unpublished';
+    const root = rootFor('legacy-digest-unpublished');
+    const source = sourceTree('legacy-digest-unpublished', { 'keep.txt': 'digest content\n' });
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'keep.txt'), 'digest content\n');
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      const stateDir = stateOf(workspaceId);
+      fs.rmSync(path.join(stateDir, 'blobs'), { recursive: true, force: true });
+      fs.rmSync(path.join(stateDir, 'manifests'), { recursive: true, force: true });
+      const stateFile = path.join(stateDir, 'state.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      delete state.policyDigest;
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+      const generation = state.generation;
+      const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
+      const result = await runWorkspace(client, config, hostFor(root), {
+        argv: ['cat', 'keep.txt'], sync: 'never', owner: 'session:digest-never',
+      });
+      assert.equal(result.state, 'succeeded');
+      assert.equal(result.exec.stdout.toString('utf8'), 'digest content\n');
+      assert.equal(generationOf(workspaceId), generation);
+      const full = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: ['.env'], adopt: true,
+      });
+      assert.equal(full.generation, generation);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('foreground never on excluded, unpublished state requires a full sync', { timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-excluded-never';
+    const root = rootFor('legacy-excluded-never');
+    const source = sourceTree('legacy-excluded-never', { 'keep.txt': 'keep\n', '.env': 'PINNED' });
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      const stateDir = stateOf(workspaceId);
+      fs.rmSync(path.join(stateDir, 'blobs'), { recursive: true, force: true });
+      fs.rmSync(path.join(stateDir, 'manifests'), { recursive: true, force: true });
+      const stateFile = path.join(stateDir, 'state.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      delete state.policyDigest;
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+      fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
+      const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
+      await assert.rejects(runWorkspace(client, config, hostFor(root), {
+        argv: ['cat', 'keep.txt'], sync: 'never', owner: 'session:excluded-never',
+      }), (error) => {
+        assert.equal(error.code, 'SYNC_REQUIRED');
+        assert.match(error.message, /full sync once/);
+        return true;
+      });
+      assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
+    } finally {
+      client.close();
+    }
+  });
+
   test('background sync=never refuses a legacy unpublished manifest', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
     const workspaceId = 'legacy-unpublished';
     const root = rootFor('legacy-unpublished');

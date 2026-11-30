@@ -111,6 +111,8 @@ export function friendlyErrorMessage(error: unknown): string {
         return 'The remote agent denied this operation.';
       case 'REPLICA_REQUIRED':
         return 'This workspace has more than one replica; pass a replica id to choose one.';
+      case 'SYNC_REQUIRED':
+        return 'This replica cannot materialize without a source; run a full sync once.';
       case 'CANCELLED':
         return 'The operation was cancelled.';
       case 'RESOURCE_EXHAUSTED':

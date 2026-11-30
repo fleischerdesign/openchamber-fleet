@@ -18,7 +18,7 @@ import {
   unpinManifest,
   uploadFile,
 } from '../../dist/v1/operations.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
+import { manifestDigest, scanWorkspace } from '../../dist/v1/workspace.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 import { FleetJobRegistry } from '../../dist/plugin/jobs.js';
 
@@ -1067,6 +1067,97 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       }
     } finally {
       client.close();
+    }
+  });
+
+  test('a claim racing an idle sweep never returns a recreated empty replica', { timeout: 120_000 }, async () => {
+    const workspaceId = 'pool-sweep-identity';
+    const root = rootFor('sweep-identity');
+    const entries = Array.from({ length: 50000 }, (_, index) => ({
+      path: `f-${index}.txt`,
+      type: 'file',
+      mode: '0644',
+      size: 1,
+      mtimeMs: 0,
+      digest: `sha256:${'a'.repeat(64)}`,
+      link: null,
+    }));
+    const pinnedDigest = manifestDigest(entries);
+    const emptyDigest = manifestDigest([]);
+    const stateRoot = path.join(state, workspaceId);
+    const stateOne = path.join(stateRoot, 'replicas', '1');
+    const rootOne = `${root}.fleet/replicas/1`;
+    const client = await connectProcess(binary);
+    const claimer = await connectProcess(binary);
+    const sweeper = await connectProcess(binary);
+    const writeState = (directory, replicaRoot, generation, digest, manifestEntries) => {
+      fs.mkdirSync(replicaRoot, { recursive: true });
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'state.json'), JSON.stringify({
+        root: replicaRoot,
+        generation,
+        manifestDigest: digest,
+      }));
+      fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({
+        entries: manifestEntries,
+        digest,
+      }));
+    };
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      fs.mkdirSync(stateOne, { recursive: true });
+      writeState(stateRoot, root, 0, emptyDigest, []);
+      await openWorkspace(client, workspaceId, root);
+      await openWorkspace(claimer, workspaceId, root);
+      await openWorkspace(sweeper, workspaceId, root);
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        writeState(stateOne, rootOne, 1, pinnedDigest, entries);
+        fs.writeFileSync(path.join(stateOne, 'meta.json'), JSON.stringify({
+          replicaId: 1,
+          root: rootOne,
+          createdAt: 1,
+          lastUsedAt: 0,
+        }));
+        const holdZero = await acquireClaim(client, {
+          workspaceId, root, owner: `session:race-zero-${attempt}`, prefer: 0, maxReplicas: 2,
+        });
+        const first = acquireClaim(claimer, {
+          workspaceId, root, owner: `session:race-a-${attempt}`, prefer: 1, createDerived: false, maxReplicas: 2, idleMs: 1,
+        }).then((claim) => ({ claim, error: null }), (error) => ({ claim: null, error }));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const sweepers = Array.from({ length: 4 }, (_, index) => acquireClaim(sweeper, {
+          workspaceId,
+          root,
+          owner: `session:race-b-${attempt}-${index}`,
+          maxReplicas: 2,
+          idleMs: 1,
+          createDerived: false,
+        }).then((claim) => ({ claim, error: null }), (error) => ({ claim: null, error })));
+        const [a, ...b] = await Promise.all([first, ...sweepers]);
+        try {
+          if (a.claim !== null) {
+            assert.equal(
+              a.claim.manifestDigest,
+              pinnedDigest,
+              'a claim that raced the sweep must not return a recreated empty replica',
+            );
+          }
+        } finally {
+          if (a.claim !== null) await a.claim.release();
+          for (const result of b) if (result.claim !== null) await result.claim.release();
+          await holdZero.release();
+        }
+        // Reset for the next attempt; a sweeper may have claimed a fresh empty replica.
+        const current = await poolStatus(client, workspaceId, root);
+        if (!current.replicas.some((replica) => replica.replicaId === 1)) {
+          writeState(stateOne, rootOne, 1, pinnedDigest, entries);
+        }
+      }
+    } finally {
+      client.close();
+      claimer.close();
+      sweeper.close();
     }
   });
 

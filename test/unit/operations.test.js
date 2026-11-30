@@ -269,6 +269,7 @@ describe('supplied claim lifecycle', () => {
     const begin = calls.find(([method]) => method === 'sync.begin')[1];
     assert.equal(begin.claimId, 'claim-1');
     assert.equal(begin.leaseId, undefined);
+    assert.equal(begin.verifyOnly, undefined);
     assert.equal(typeof begin.desiredManifestDigest, 'string');
     for (const method of ['sync.entries', 'sync.plan', 'sync.planPage', 'sync.commit']) {
       const entry = calls.find(([name]) => name === method);
@@ -395,6 +396,7 @@ describe('ensureReplica', () => {
     const policy = { excludes: ['secret/'], preserve: [], deleteManaged: true };
     await ensureReplica(client, active, 'sha256:desired', policy);
     assert.deepEqual(calls[0][1].policy, policy);
+    assert.equal(calls[0][1].verifyOnly, true);
   });
 
   test('known plans and commits from the store', async () => {
@@ -421,7 +423,7 @@ describe('ensureReplica', () => {
     assert.equal(active.synced, true);
   });
 
-  test('entries mode is STORE_CORRUPT and aborts its transaction', async () => {
+  test('entries mode is SYNC_REQUIRED and aborts its transaction', async () => {
     const calls = [];
     const active = claim();
     const client = {
@@ -434,7 +436,7 @@ describe('ensureReplica', () => {
     };
     await assert.rejects(
       ensureReplica(client, active, 'sha256:missing'),
-      (error) => error.code === 'STORE_CORRUPT' && error.details.replicaId === 1,
+      (error) => error.code === 'SYNC_REQUIRED' && error.details.replicaId === 1,
     );
     assert.deepEqual(calls, ['sync.begin', 'sync.abort']);
     assert.equal(active.synced, false);
