@@ -113,11 +113,18 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
-- Candidate enumeration captures `(generation, manifestDigest)` and state/root `(dev, ino)`;
-  after the claim lock, the candidate is rechecked under the registry lock. A swept or recreated
-  replica is skipped, never claimed empty. A slot that still exists remains a candidate even when
-  it fails to load: a damaged derived replica is wiped and claimed, and a corrupt replica 0 returns
-  `STORE_CORRUPT` instead of falling through to another replica.
+- Candidate enumeration captures state `(dev, ino)` (required), optional root `(dev, ino)`
+  (absent when the root is missing), and optional content `(generation, state.json manifestDigest)`
+  (absent when `state.json` cannot supply it).
+- Under the registry lock, before taking the claim lock, the claim checks state and root identity
+  and compares content when present. A state or root identity mismatch is skipped; content that
+  changed on the same state inode is `Changed`. After taking the claim lock it rechecks only state
+  and root `(dev, ino)`.
+- A swept or recreated replica is therefore skipped, never claimed empty. A slot that still exists
+  remains a candidate even when it fails to load: a damaged derived replica is wiped and claimed (a
+  load failure wipes directly, never resuming its journal), and when selection reaches replica 0,
+  the claim returns `STORE_CORRUPT` and does not continue to the next candidate. `Changed` makes the
+  claim re-enumerate the candidates once and retry.
 - A contended replica is skipped, never waited for.
 - Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (only
   when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`. Before selection one

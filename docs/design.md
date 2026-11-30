@@ -211,9 +211,10 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
 - Idle eviction is opportunistic at the start of a claim, not a timer: the sweep takes each
   derived replica's claim lock non-blocking, re-reads release-refreshed idleness, skips held
   replicas and replica 0, and removes the replica tree including untracked files. Leftover trash is
-  reclaimed by later sweeps. A claim racing the sweep rechecks its enumerated
-  `(generation, manifestDigest, state/root dev+ino)` under the registry lock and skips the vanished
-  replica, never an empty replacement. Deletion stays synchronous inside the claim: measured cost is
+  reclaimed by later sweeps. A claim racing the sweep rechecks state/root `(dev, ino)` under the
+  registry lock and, before taking the claim lock, compares optional `state.json` content; a swept
+  or recreated slot is skipped, never an empty replacement, and content that changed on the same
+  state inode makes the claim re-enumerate the candidates once and retry. Deletion stays synchronous inside the claim: measured cost is
   about 2.6 s per 100,000 files, bounded by the number of evicted replicas and any leftover trash. A
   very large deletion can exceed the controller request timeout; the slot is already renamed to
   trash, but the retry's claim-start sweep reclaims that trash synchronously and may spend the
@@ -295,10 +296,10 @@ usable; an explicit `prefer:0`, a pool limited to replica 0, or no usable altern
 instruction. The legacy lease still claims replica 0 and reports recovery; derived replicas heal
 under a new claim, and manual `fleet_recover` keeps working on replica 0. A corrupt or stale stat
 cache never wipes a derived replica or its untracked files; verification rebuilds it. A damaged but
-existing replica stays selectable: authoritative derived state/manifest corruption or an
-unresumable journal triggers a wipe and the claim continues empty, a missing derived root is
-recreated the same way, and a corrupt replica 0 manifest is `STORE_CORRUPT` rather than a silent
-replica 1 claim.
+existing replica stays selectable: a failed derived load or an unresumable journal triggers a wipe
+and the claim continues empty, a missing, non-directory or symlinked derived root is recreated the
+same way, and when selection reaches replica 0, a corrupt replica 0 manifest returns `STORE_CORRUPT`
+and does not continue to the next candidate.
 
 ## 9. Non-goals for v1
 

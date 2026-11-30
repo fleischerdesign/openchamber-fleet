@@ -96,11 +96,12 @@ agent". A contended replica is skipped, not queued.
   before `applying`, resume an `applying` journal forward, wipe a never-committed materialization.
   The stat cache is derived data: a corrupt or stale cache is kept (with untracked files) and
   rebuilt by verification, never a reason to wipe a committed replica. A corrupt authoritative
-  `state.json`/`manifest.json` or an unresumable journal still wipes.
+  `state.json`/`manifest.json` or an unresumable journal still wipes a derived replica; replica 0
+  reports `STORE_CORRUPT` when selection reaches it.
 - Eviction runs only at claim time, not from a background timer. It renames the root to
-  `<root>.fleet/trash/<id>-<timestamp>` before deleting. A claim that races the sweep rechecks the
-  enumerated `(generation, manifestDigest)` and state/root `(dev, ino)` under the registry lock,
-  skips a vanished candidate, and never claims a recreated empty tree. Only free, idle,
+  `<root>.fleet/trash/<id>-<timestamp>` before deleting. A claim checks state/root `(dev, ino)` and
+  optional `state.json` content under the registry lock, skips a vanished candidate, re-enumerates
+  once when content changed on the same state inode, and never claims a recreated empty tree. Only free, idle,
   Fleet-created replicas `k>=1` are candidates; a just-released replica is protected by the
   release-time `lastUsedAt`, and a held replica is never touched. Idle time counts from the last
   recorded claim or release: if the agent process is killed before it records the release, the claim

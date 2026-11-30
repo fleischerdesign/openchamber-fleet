@@ -152,7 +152,7 @@ exit 0
 A plain `fleet exec` (the `fleet_exec` tool) takes no source and no sync policy. It verifies the
 claimed replica against its last committed managed manifest and may restore missing managed files
 from the store, so a path that the current configuration excludes can still be restored by a plain
-exec. Policy materialization applies the excludes on background and foreground `never` runs; a
+exec when the committed manifest still manages it. Policy materialization applies the excludes on background and foreground `never` runs; a
 changed exclude takes effect on the next sync (`fleet sync` or `fleet run` with sync) or a `never`
 run.
 
