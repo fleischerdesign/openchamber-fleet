@@ -594,7 +594,9 @@ fn enumerate_candidates(workspace: &Workspace, request: &ClaimRequest, max: u64)
 }
 
 enum CandidateLock {
-    Locked(File, Replica),
+    /// Claim lock, loaded replica, and whether `Replica::load` succeeded. A load failure on a
+    /// derived candidate yields an empty placeholder that the claim wipes without journal recovery.
+    Locked(File, Replica, bool),
     Skipped,
     Changed,
 }
@@ -663,7 +665,7 @@ fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<Ca
     }
     drop(registry);
     match Replica::load(&workspace.id, candidate.id, root.clone(), state.clone()) {
-        Ok(replica) => Ok(CandidateLock::Locked(file, replica)),
+        Ok(replica) => Ok(CandidateLock::Locked(file, replica, true)),
         Err(_) if candidate.id != 0 => Ok(CandidateLock::Locked(
             file,
             Replica {
@@ -676,6 +678,7 @@ fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<Ca
                 manifest: Manifest::empty(),
                 policy_digest: None,
             },
+            false,
         )),
         Err(error) => {
             drop(file);
@@ -775,8 +778,15 @@ pub fn wipe_replica(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
         replica.state.join("journal.json"),
         replica.state.join("stat.json"),
     ] {
-        if file.exists() {
-            let _ = fs::remove_file(file);
+        match fs::symlink_metadata(&file) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                fs::remove_dir_all(&file).map_err(|error| error.to_string())?;
+            }
+            Ok(_) => {
+                fs::remove_file(&file).map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
         }
     }
     *replica = Replica::load(
@@ -795,8 +805,12 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
     if !replica.state.exists() {
         mkdir_private(&replica.state)?;
     }
-    if !replica.root.exists() {
-        return wipe_replica(workspace, replica);
+    match fs::symlink_metadata(&replica.root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        // A missing, non-directory or symlinked root is damaged. Wiping removes a file or symlink
+        // without following it and recreates a real directory; claiming the path as-is would give
+        // exec a root the agent itself refuses to create.
+        _ => return wipe_replica(workspace, replica),
     }
     let state_file = replica.state.join("state.json");
     let manifest_file = replica.state.join("manifest.json");
@@ -967,7 +981,7 @@ pub fn claim(
     while index < candidates.len() {
         let candidate = candidates[index].clone();
         let id = candidate.id;
-        let (file, mut replica) = match lock_candidate(workspace, &candidate)? {
+        let (file, mut replica, loaded) = match lock_candidate(workspace, &candidate)? {
             CandidateLock::Skipped => {
                 index += 1;
                 continue;
@@ -985,7 +999,7 @@ pub fn claim(
                 index = 0;
                 continue;
             }
-            CandidateLock::Locked(file, replica) => (file, replica),
+            CandidateLock::Locked(file, replica, loaded) => (file, replica, loaded),
         };
         if id == 0 {
             if workspace::journal_exists(&replica.state) {
@@ -997,6 +1011,14 @@ pub fn claim(
                 c0_stale = true;
                 index += 1;
                 continue;
+            }
+        } else if !loaded {
+            // A candidate that failed to load is a failed materialization. Wipe it directly: a
+            // valid `applying` journal belongs to the damaged state and must not be resumed on an
+            // empty placeholder.
+            if let Err(error) = wipe_replica(workspace, &mut replica) {
+                drop(file);
+                return Err(PoolError::from_message(error));
             }
         } else if let Err(error) = heal_derived(workspace, &mut replica) {
             drop(file);
@@ -1733,7 +1755,7 @@ mod tests {
         ));
         assert!(matches!(
             lock_candidate(&ws, &recreated).unwrap(),
-            CandidateLock::Locked(_, _)
+            CandidateLock::Locked(_, _, _)
         ));
     }
 
@@ -1769,7 +1791,7 @@ mod tests {
         let fresh = candidate_identity(&ws, 1).unwrap();
         assert!(matches!(
             lock_candidate(&ws, &fresh).unwrap(),
-            CandidateLock::Locked(_, _)
+            CandidateLock::Locked(_, _, _)
         ));
     }
 
@@ -1813,6 +1835,114 @@ mod tests {
         assert_eq!(claimed.generation, 0);
         assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
         assert!(root1.is_dir(), "healing recreates the derived root");
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_derived_root_replaced_by_a_file_is_wiped_and_claimed() {
+        let base = temp("claim-root-file");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (_state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
+        fs::remove_dir_all(&root1).unwrap();
+        fs::write(&root1, b"not a directory").unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        assert!(root1.is_dir(), "a damaged root is recreated as a directory");
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_derived_root_replaced_by_a_symlink_is_wiped_and_claimed() {
+        let base = temp("claim-root-symlink");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (_state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
+        fs::remove_dir_all(&root1).unwrap();
+        let target = base.join("symlink-target");
+        mkdir_private(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &root1).unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        let metadata = fs::symlink_metadata(&root1).unwrap();
+        assert!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "a symlinked root is wiped, not followed"
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_state_json_directory_is_wiped_and_claimed() {
+        let base = temp("claim-state-dir");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, _root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
+        fs::remove_file(state1.join("state.json")).unwrap();
+        mkdir_private(&state1.join("state.json")).unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
+        assert!(
+            !state1.join("state.json").exists(),
+            "a state.json directory is wiped, not reported as INTERNAL"
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_corrupt_manifest_with_an_applying_journal_is_wiped_not_recovered() {
+        let base = temp("claim-applying-journal");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, _root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
+        fs::write(state1.join("manifest.json"), b"junk").unwrap();
+        fs::write(
+            state1.join("journal.json"),
+            json!({
+                "txnId": "txn-damaged",
+                "workspace": ws.id,
+                "baseGeneration": 3,
+                "phase": "applying",
+                "policy": {"excludes": [], "preserve": [], "deleteManaged": true},
+                "startedAt": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
+        assert!(
+            !state1.join("state.json").exists(),
+            "a load-failed replica is wiped, not committed by journal recovery"
+        );
+        assert!(!state1.join("manifest.json").exists());
+        assert!(!state1.join("journal.json").exists());
         drop(claimed);
         drop(zero);
     }
@@ -1884,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_state_rename_undoes_the_root_rename_and_continues() {
+    fn a_failed_state_rename_undoes_the_root_rename_and_keeps_other_candidates() {
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipping: permissions do not fail for root");
             return;
