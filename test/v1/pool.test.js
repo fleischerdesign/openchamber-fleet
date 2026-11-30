@@ -1073,7 +1073,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
   test('a claim racing an idle sweep never returns a recreated empty replica', { timeout: 120_000 }, async () => {
     const workspaceId = 'pool-sweep-identity';
     const root = rootFor('sweep-identity');
-    const entries = Array.from({ length: 50000 }, (_, index) => ({
+    const entries = Array.from({ length: 200000 }, (_, index) => ({
       path: `f-${index}.txt`,
       type: 'file',
       mode: '0644',
@@ -1087,8 +1087,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     const stateRoot = path.join(state, workspaceId);
     const stateOne = path.join(stateRoot, 'replicas', '1');
     const rootOne = `${root}.fleet/replicas/1`;
-    const client = await connectProcess(binary);
-    const claimer = await connectProcess(binary);
+    const setup = await connectProcess(binary);
+    const victimClient = await connectProcess(binary);
     const sweeper = await connectProcess(binary);
     const writeState = (directory, replicaRoot, generation, digest, manifestEntries) => {
       fs.mkdirSync(replicaRoot, { recursive: true });
@@ -1107,56 +1107,85 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       fs.mkdirSync(root, { recursive: true });
       fs.mkdirSync(stateOne, { recursive: true });
       writeState(stateRoot, root, 0, emptyDigest, []);
-      await openWorkspace(client, workspaceId, root);
-      await openWorkspace(claimer, workspaceId, root);
+      await openWorkspace(setup, workspaceId, root);
+      await openWorkspace(victimClient, workspaceId, root);
       await openWorkspace(sweeper, workspaceId, root);
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        writeState(stateOne, rootOne, 1, pinnedDigest, entries);
-        fs.writeFileSync(path.join(stateOne, 'meta.json'), JSON.stringify({
-          replicaId: 1,
-          root: rootOne,
-          createdAt: 1,
-          lastUsedAt: 0,
-        }));
-        const holdZero = await acquireClaim(client, {
-          workspaceId, root, owner: `session:race-zero-${attempt}`, prefer: 0, maxReplicas: 2,
-        });
-        const first = acquireClaim(claimer, {
-          workspaceId, root, owner: `session:race-a-${attempt}`, prefer: 1, createDerived: false, maxReplicas: 2, idleMs: 1,
-        }).then((claim) => ({ claim, error: null }), (error) => ({ claim: null, error }));
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        const sweepers = Array.from({ length: 4 }, (_, index) => acquireClaim(sweeper, {
+      writeState(stateOne, rootOne, 1, pinnedDigest, entries);
+      fs.writeFileSync(path.join(stateOne, 'meta.json'), JSON.stringify({
+        replicaId: 1,
+        root: rootOne,
+        createdAt: 1,
+        lastUsedAt: Date.now(),
+      }));
+      const holder = await acquireClaim(setup, {
+        workspaceId, root, owner: 'session:race-holder', prefer: 0, maxReplicas: 2,
+      });
+      try {
+        const beforeVictim = await poolStatus(setup, workspaceId, root);
+        assert.ok(
+          beforeVictim.replicas.some((replica) => replica.replicaId === 1),
+          'the victim candidate must exist before the victim claim starts',
+        );
+        let victimSettled = false;
+        const victimRun = acquireClaim(victimClient, {
           workspaceId,
           root,
-          owner: `session:race-b-${attempt}-${index}`,
-          maxReplicas: 2,
-          idleMs: 1,
+          owner: 'session:race-victim',
+          prefer: 1,
           createDerived: false,
-        }).then((claim) => ({ claim, error: null }), (error) => ({ claim: null, error })));
-        const [a, ...b] = await Promise.all([first, ...sweepers]);
+          maxReplicas: 2,
+          // Large enough that the victim's own claim-start sweep cannot remove the candidate.
+          idleMs: 3_600_000,
+        }).then((claim) => {
+          victimSettled = true;
+          return { claim, error: null };
+        }, (error) => {
+          victimSettled = true;
+          return { claim: null, error };
+        });
+        // 200k entries keep the victim enumerating while the sweeper lands. The sweep must start
+        // immediately after this check; no extra round trip may give the victim time to win.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(victimSettled, false, 'the victim settled before the race window; the test is invalid');
+
+        const sweepRun = acquireClaim(sweeper, {
+          workspaceId,
+          root,
+          owner: 'session:race-sweeper',
+          createDerived: false,
+          maxReplicas: 2,
+          idleMs: 10,
+        }).then((claim) => ({ claim, error: null }), (error) => ({ claim: null, error }));
+        const [victim, swept] = await Promise.all([victimRun, sweepRun]);
         try {
-          if (a.claim !== null) {
+          if (victim.claim !== null) {
             assert.equal(
-              a.claim.manifestDigest,
+              victim.claim.manifestDigest,
               pinnedDigest,
               'a claim that raced the sweep must not return a recreated empty replica',
             );
+          } else {
+            assert.equal(victim.error.code, 'REPLICA_POOL_EXHAUSTED');
           }
+          if (swept.claim !== null) assert.equal(swept.claim.manifestDigest, pinnedDigest);
         } finally {
-          if (a.claim !== null) await a.claim.release();
-          for (const result of b) if (result.claim !== null) await result.claim.release();
-          await holdZero.release();
+          if (victim.claim !== null) await victim.claim.release();
+          if (swept.claim !== null) await swept.claim.release();
         }
-        // Reset for the next attempt; a sweeper may have claimed a fresh empty replica.
-        const current = await poolStatus(client, workspaceId, root);
-        if (!current.replicas.some((replica) => replica.replicaId === 1)) {
-          writeState(stateOne, rootOne, 1, pinnedDigest, entries);
-        }
+        const after = await poolStatus(setup, workspaceId, root);
+        const victimWon = victim.claim !== null;
+        assert.equal(
+          after.replicas.some((replica) => replica.replicaId === 1),
+          victimWon,
+          'without a winning victim the swept candidate must be gone, not recreated empty',
+        );
+      } finally {
+        await holder.release();
       }
     } finally {
-      client.close();
-      claimer.close();
+      setup.close();
+      victimClient.close();
       sweeper.close();
     }
   });
