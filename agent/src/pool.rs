@@ -426,6 +426,9 @@ pub struct ClaimRequest {
     pub max_replicas: Option<u64>,
     pub idle_ms: Option<u64>,
     pub verify: bool,
+    /// The claim policy. `verify:true` verifies and repairs the committed manifest filtered by it,
+    /// never the unfiltered manifest: an excluded local file is not a drift.
+    pub policy: crate::model::Policy,
     /// When false, only replicas that already exist are candidates. Replica 0 may still be
     /// created by a managed workspace open; a derived replica is never created.
     pub create_derived: bool,
@@ -1303,7 +1306,10 @@ pub fn claim(
         }
         let mut verified = false;
         if request.verify {
-            sync::verify_and_repair(&mut replica).map_err(PoolError::from_message)?;
+            let filtered = sync::filtered_manifest(&replica, &request.policy)
+                .map_err(PoolError::from_message)?;
+            sync::verify_and_repair_filtered(&mut replica, &filtered)
+                .map_err(PoolError::from_message)?;
             verified = true;
         }
         let claim_id = unique("claim");
@@ -1368,7 +1374,10 @@ pub fn claim(
         };
         let mut verified = false;
         if request.verify {
-            sync::verify_and_repair(&mut replica).map_err(PoolError::from_message)?;
+            let filtered = sync::filtered_manifest(&replica, &request.policy)
+                .map_err(PoolError::from_message)?;
+            sync::verify_and_repair_filtered(&mut replica, &filtered)
+                .map_err(PoolError::from_message)?;
             verified = true;
         }
         let claim_id = unique("claim");
@@ -1465,6 +1474,7 @@ pub fn claim_replica_zero(
         max_replicas: None,
         idle_ms: None,
         verify: false,
+        policy: crate::model::Policy::default(),
         create_derived: true,
     };
     write_claim_meta(workspace, &replica, &claim_id, &request, ttl_ms, now)?;
@@ -1814,6 +1824,7 @@ mod tests {
             max_replicas: None,
             idle_ms: None,
             verify: false,
+            policy: crate::model::Policy::default(),
             create_derived: true,
         }
     }

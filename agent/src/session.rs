@@ -798,6 +798,7 @@ impl Session {
             max_replicas,
             idle_ms,
             verify,
+            policy: claim_policy.clone(),
             create_derived,
         };
         match pool::claim(&workspace, &claim_request, policy) {
