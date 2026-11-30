@@ -219,6 +219,71 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     assert.equal(fs.readFileSync(hold, 'utf8'), 'old\n', 'the old inode is only unlinked');
   });
 
+  test('C: hard-linked managed siblings update and delete in one clean sync', { timeout: 60_000 }, async () => {
+    const name = 'sd-c-hardlink';
+    const root = rootFor(name);
+    const initial = sourceTree(`${name}-1`, { a: 'one\n', b: 'one\n' });
+    const changed = sourceTree(`${name}-2`, { a: 'two\n', b: 'two\n' });
+    const removed = sourceTree(`${name}-3`, {});
+    const client = await connectProcess(binary);
+    try {
+      await sync(client, name, initial, root);
+      fs.rmSync(path.join(root, 'b'));
+      fs.linkSync(path.join(root, 'a'), path.join(root, 'b'));
+      assert.equal(
+        fs.statSync(path.join(root, 'a')).ino,
+        fs.statSync(path.join(root, 'b')).ino,
+        'the fixture is one inode with two names',
+      );
+      const applied = await sync(client, name, changed, root);
+      assert.ok(applied.generation >= 2);
+      assert.equal(fs.readFileSync(path.join(root, 'a'), 'utf8'), 'two\n');
+      assert.equal(
+        fs.readFileSync(path.join(root, 'b'), 'utf8'),
+        'two\n',
+        'unlinking a\'s old inode must not block b',
+      );
+      assert.equal(fs.existsSync(journalOf(name)), false, 'no PLAN_MISMATCH wedge');
+
+      await sync(client, name, removed, root);
+      assert.equal(fs.existsSync(path.join(root, 'a')), false);
+      assert.equal(fs.existsSync(path.join(root, 'b')), false, 'both names are deleted');
+      assert.equal(fs.existsSync(journalOf(name)), false);
+      assert.equal((await inspectRecovery(client, name, root)).state, 'READY');
+    } finally {
+      client.close();
+    }
+  });
+
+  test('C: a crash mid-write with hard-linked siblings recovers', { timeout: 120_000 }, async () => {
+    const name = 'sd-c-hardlink-crash';
+    const root = rootFor(name);
+    const initial = sourceTree(`${name}-1`, { a: 'one\n', b: 'one\n' });
+    const changed = sourceTree(`${name}-2`, { a: 'two\n', b: 'two\n' });
+    const client = await connectProcess(binary);
+    try {
+      await sync(client, name, initial, root);
+    } finally {
+      client.close();
+    }
+    fs.rmSync(path.join(root, 'b'));
+    fs.linkSync(path.join(root, 'a'), path.join(root, 'b'));
+    await withClient('crash:mid-writes', async (crashed) => {
+      await assert.rejects(sync(crashed, name, changed, root));
+    });
+    assert.equal(fs.existsSync(journalOf(name)), true, 'the crash leaves a journal');
+    const { first, second } = await recoverTwice(name, root);
+    assert.equal(first.generation, second.generation);
+    assert.equal(second.state, 'READY');
+    assert.equal(fs.readFileSync(path.join(root, 'a'), 'utf8'), 'two\n');
+    assert.equal(
+      fs.readFileSync(path.join(root, 'b'), 'utf8'),
+      'two\n',
+      'the linked sibling is still the object the journal recorded',
+    );
+    assert.equal(fs.existsSync(journalOf(name)), false);
+  });
+
   test('F: a replaced root fails ROOT_MISMATCH before a no-op or an exec writes', { timeout: 60_000 }, async () => {
     const name = 'sd-f';
     const root = rootFor(name);
