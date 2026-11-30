@@ -7,6 +7,7 @@ mod exec;
 mod frame;
 mod identity;
 mod model;
+mod ownership;
 mod pool;
 mod probe;
 mod rpc;

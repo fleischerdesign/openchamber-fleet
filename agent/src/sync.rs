@@ -14,10 +14,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::model::{digest_of, Entry, Manifest, Policy};
+use crate::ownership::{self, OwnershipEntry, OwnershipScan, RetainedEntry};
 use crate::probe::{self, FsProbe};
 use crate::stat;
 use crate::store;
-use crate::workspace::{self, Replica};
+use crate::workspace::{self, AppliedPolicy, OwnershipGrant, Replica, RootIdentity};
 
 /// A transaction failure that may carry structured protocol data.
 ///
@@ -49,6 +50,12 @@ impl SyncError {
             data: Some(data),
             retryable: false,
         }
+    }
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
     }
 }
 
@@ -141,8 +148,36 @@ pub struct TxnRecord {
     pub changes: Vec<Change>,
     #[serde(default)]
     pub needed: Vec<String>,
+    /// Foreign paths this plan would delete or overwrite, sorted by path bytes.
+    #[serde(default)]
+    pub ownership: Vec<OwnershipEntry>,
+    #[serde(default, rename = "ownershipDigest")]
+    pub ownership_digest: Option<String>,
+    #[serde(default, rename = "ownershipRequired")]
+    pub ownership_required: bool,
+    /// The grant this transaction will write together with its generation, when one was accepted.
+    #[serde(default, rename = "ownershipGrant")]
+    pub ownership_grant: Option<OwnershipGrant>,
+    /// Mount points and similar paths the scan kept and the commit must report.
+    #[serde(default)]
+    pub retained: Vec<RetainedEntry>,
     #[serde(rename = "startedAt")]
     pub started_at: u64,
+}
+
+/// A controller's request to write a durable ownership grant with a commit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GrantRequest {
+    #[serde(rename = "matcherDigest")]
+    pub matcher_digest: String,
+    #[serde(rename = "foreignDigest")]
+    pub foreign_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepSkip {
+    pub path: String,
+    pub reason: String,
 }
 
 #[allow(dead_code)]
@@ -207,6 +242,11 @@ pub fn begin_with_entries(
         plan_digest: None,
         changes: Vec::new(),
         needed: Vec::new(),
+        ownership: Vec::new(),
+        ownership_digest: None,
+        ownership_required: false,
+        ownership_grant: None,
+        retained: Vec::new(),
         started_at: now,
     };
     {
@@ -319,6 +359,9 @@ pub struct PlanResult {
     pub plan_digest: String,
     pub changes: Vec<Change>,
     pub needed: Vec<String>,
+    pub ownership: Vec<OwnershipEntry>,
+    pub ownership_digest: String,
+    pub ownership_required: bool,
 }
 
 pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, SyncError> {
@@ -480,18 +523,57 @@ pub fn compute(
     changes.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
     needed.sort();
     needed.dedup();
-    let plan_digest = digest_of_changes(&changes);
+    let scan = classify_ownership(replica, &desired, &record.policy, &policy, probe)?;
+    let plan_digest = digest_of_changes_and_ownership(&changes, &scan.entries);
 
     record.phase = "planned".into();
     record.plan_digest = Some(plan_digest.clone());
     record.changes = changes.clone();
     record.needed = needed.clone();
+    record.ownership = scan.entries.clone();
+    record.ownership_digest = Some(scan.digest.clone());
+    record.ownership_required = scan.required;
+    record.retained = scan.retained.clone();
     record.entries = desired.entries;
     Ok(PlanResult {
         plan_digest,
         changes,
         needed,
+        ownership: scan.entries,
+        ownership_digest: scan.digest,
+        ownership_required: scan.required,
     })
+}
+
+fn classify_ownership(
+    replica: &Replica,
+    desired: &Manifest,
+    policy: &Policy,
+    compiled: &crate::model::CompiledPolicy,
+    probe: &FsProbe,
+) -> Result<OwnershipScan, SyncError> {
+    if !replica.root.exists() {
+        // A preview of an absent replica has no disk to classify.
+        return Ok(OwnershipScan {
+            entries: Vec::new(),
+            digest: ownership::digest(&[]),
+            required: false,
+            retained: Vec::new(),
+        });
+    }
+    let current_policy_digest = policy_digest(policy)?;
+    ownership::scan(&ownership::ScanInput {
+        root: &replica.root,
+        previous: &replica.manifest,
+        desired,
+        policy: compiled,
+        origin: replica.origin,
+        previous_policy: replica.policy.as_ref(),
+        previous_policy_digest: replica.policy_digest.as_deref(),
+        current_policy_digest: &current_policy_digest,
+        probe,
+    })
+    .map_err(SyncError::from)
 }
 
 fn same_entry(left: &Entry, right: &Entry) -> bool {
@@ -512,12 +594,20 @@ fn same_entry(left: &Entry, right: &Entry) -> bool {
     }
 }
 
-fn digest_of_changes(changes: &[Change]) -> String {
+fn digest_of_changes_and_ownership(changes: &[Change], ownership: &[OwnershipEntry]) -> String {
     let mut hasher = Sha256::new();
     for change in changes {
         hasher.update(change.action.as_bytes());
         hasher.update(b"\0");
         hasher.update(change.path.as_bytes());
+        hasher.update(b"\n");
+    }
+    for entry in ownership {
+        hasher.update(entry.action.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.kind.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.path.as_bytes());
         hasher.update(b"\n");
     }
     format!("sha256:{}", hex::encode(hasher.finalize()))
@@ -536,22 +626,149 @@ pub fn put_blob(replica: &Replica, digest: &str, bytes: &[u8]) -> Result<(), Str
     store::put_blob(&replica.state, digest, bytes)
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn root_mismatch(replica: &Replica, expected: RootIdentity, actual: RootIdentity) -> SyncError {
+    SyncError::with_data(
+        "ROOT_MISMATCH",
+        format!(
+            "the root inode at {} changed; expected dev {} ino {}, found dev {} ino {}",
+            replica.root.display(),
+            expected.dev,
+            expected.ino,
+            actual.dev,
+            actual.ino
+        ),
+        json!({
+            "root": replica.root.to_string_lossy(),
+            "expected": expected,
+            "actual": actual,
+        }),
+    )
+}
+
+/// A recorded root identity is fatal before apply. A legacy state without one adopts the current
+/// identity at its next commit.
+fn check_root_identity(replica: &Replica) -> Result<Option<RootIdentity>, SyncError> {
+    let current = workspace::current_root_identity(&replica.root);
+    if let (Some(expected), Some(actual)) = (replica.root_identity, current) {
+        if expected != actual {
+            return Err(root_mismatch(replica, expected, actual));
+        }
+    }
+    Ok(current)
+}
+
+fn ownership_required(replica: &Replica, matcher_digest: &str, scan: &OwnershipScan) -> SyncError {
+    let paths: Vec<Value> = scan
+        .entries
+        .iter()
+        .take(100)
+        .map(|entry| json!({"path": entry.path, "type": entry.kind, "action": entry.action}))
+        .collect();
+    SyncError::with_data(
+        "OWNERSHIP_REQUIRED",
+        format!(
+            "{} foreign path(s) need an ownership grant for matcher {}; inspect them and grant explicitly",
+            scan.entries.len(),
+            matcher_digest
+        ),
+        json!({
+            "replicaId": replica.id,
+            "matcherDigest": matcher_digest,
+            "baseManifestDigest": replica.manifest.digest,
+            "foreignDigest": scan.digest,
+            "count": scan.entries.len(),
+            "paths": paths,
+            "truncated": scan.entries.len() > 100,
+        }),
+    )
+}
+
+/// Validate or create the durable grant this plan needs.
+///
+/// A grant is durable per matcher digest: once the state holds one for the current matcher and the
+/// current root identity, later foreign paths under that matcher are covered. A supplied grant is
+/// accepted only for the recomputed set.
+fn resolve_grant(
+    replica: &Replica,
+    scan: &OwnershipScan,
+    request: Option<&GrantRequest>,
+    current_matcher: &str,
+) -> Result<Option<OwnershipGrant>, SyncError> {
+    let current_root = check_root_identity(replica)?;
+    let durable = match (&replica.ownership, current_root) {
+        (Some(grant), Some(root))
+            if grant.matcher_digest == current_matcher && replica.root_identity == Some(root) =>
+        {
+            Some(grant.clone())
+        }
+        _ => None,
+    };
+    if !scan.required {
+        return Ok(durable.or_else(|| replica.ownership.clone()));
+    }
+    if let Some(grant) = durable {
+        return Ok(Some(grant));
+    }
+    let Some(request) = request else {
+        return Err(ownership_required(replica, current_matcher, scan));
+    };
+    if request.matcher_digest != current_matcher || request.foreign_digest != scan.digest {
+        return Err(ownership_required(replica, current_matcher, scan));
+    }
+    Ok(Some(OwnershipGrant {
+        matcher_digest: current_matcher.to_string(),
+        foreign_digest: scan.digest.clone(),
+        granted_at: now_ms(),
+    }))
+}
+
 pub fn commit(
     record: &mut TxnRecord,
     replica: &mut Replica,
     plan_digest: &str,
-) -> Result<(u64, String), String> {
+    grant: Option<&GrantRequest>,
+) -> Result<(u64, String, Vec<SweepSkip>), SyncError> {
     if record.phase != "planned" {
-        return Err("INVALID_REQUEST commit requires a planned transaction".into());
+        return Err(SyncError::new(
+            "INVALID_REQUEST",
+            "commit requires a planned transaction",
+        ));
     }
     if record.plan_digest.as_deref() != Some(plan_digest) {
-        return Err("PLAN_MISMATCH planDigest does not match".into());
+        return Err(SyncError::new("PLAN_MISMATCH", "planDigest does not match"));
     }
     ensure_blobs(record, replica)?;
     validate_actual_targets(record, replica)?;
     let desired = Manifest::from_entries(record.entries.clone())?;
     store::validate_manifest_blobs(&replica.store, &desired)?;
     let policy = record.policy.compile()?;
+
+    // Recompute the ownership set under the claim. The plan digest binds it, so a path that
+    // appeared or disappeared since the plan is a stale plan, not a silent delete. A replaced
+    // inode keeps the same set and is handled per entry during apply.
+    let probe = probe::probe_root(&replica.root);
+    let scan = classify_ownership(replica, &desired, &record.policy, &policy, &probe)?;
+    if record.ownership_digest.as_deref() != Some(scan.digest.as_str()) {
+        return Err(SyncError::new(
+            "PLAN_MISMATCH",
+            "the ownership set changed since the plan; plan again",
+        ));
+    }
+    let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
+    let accepted = resolve_grant(replica, &scan, grant, &current_matcher)?;
+    // Keep the plan's entries: their recorded identity is the TOCTOU guard for the sweep. The
+    // digest covers path/type/action only, so a replaced inode still matches the plan.
+    record.ownership_digest = Some(scan.digest.clone());
+    record.ownership_required = scan.required;
+    record.ownership_grant = accepted;
+    record.retained = scan.retained.clone();
 
     // The apply phase is recorded first: a crash from here on is recovered by completion. An empty
     // plan verifies against the desired manifest in `finish`; it must not verify the old manifest,
@@ -567,19 +784,27 @@ pub fn commit(
 }
 
 /// Complete a transaction whose journal says applying. The apply is idempotent.
-pub fn resume(record: &mut TxnRecord, replica: &mut Replica) -> Result<(u64, String), String> {
+pub fn resume(
+    record: &mut TxnRecord,
+    replica: &mut Replica,
+) -> Result<(u64, String, Vec<SweepSkip>), SyncError> {
     if record.phase != "applying" {
-        return Err("INVALID_REQUEST transaction is not in apply".into());
+        return Err(SyncError::new(
+            "INVALID_REQUEST",
+            "transaction is not in apply",
+        ));
     }
     if record.changes.is_empty() {
         if let Err(error) = ensure_blobs(record, replica) {
             let _lock = workspace::registry_lock()?;
             workspace::clear_journal(&replica.state)?;
-            return Err(error);
+            return Err(error.into());
         }
     } else {
         ensure_blobs(record, replica)?;
     }
+    // A root replaced since the journal was written must not receive a resume.
+    check_root_identity(replica)?;
     let desired = Manifest::from_entries(record.entries.clone())?;
     let policy = record.policy.compile()?;
     fault_point()?;
@@ -588,13 +813,13 @@ pub fn resume(record: &mut TxnRecord, replica: &mut Replica) -> Result<(u64, Str
 
 /// Read a replica's journal and complete an interrupted apply. Used when a derived replica heals
 /// under a new claim.
-pub fn recover_replica(replica: &mut Replica) -> Result<(), String> {
+pub fn recover_replica(replica: &mut Replica) -> Result<(), SyncError> {
     let _store_guard = store::lock_shared(&replica.store)?;
     let Some(value) = workspace::read_journal(&replica.state)? else {
         return Ok(());
     };
     let mut record: TxnRecord = serde_json::from_value(value)
-        .map_err(|error| format!("STORE_CORRUPT journal is corrupt: {error}"))?;
+        .map_err(|error| SyncError::new("STORE_CORRUPT", format!("journal is corrupt: {error}")))?;
     if record.phase != "applying" {
         let _lock = workspace::registry_lock()?;
         workspace::clear_journal(&replica.state)?;
@@ -657,64 +882,166 @@ fn verify_for_commit(
     Ok(())
 }
 
+/// Execute the sweep of a pure verification pass (an empty plan). Only planned entries are
+/// touched, a missing path is already done, and a per-entry conflict is reported instead of
+/// aborting the pass.
+fn sweep_entries(
+    replica: &Replica,
+    ownership: &[OwnershipEntry],
+    retained: &[RetainedEntry],
+) -> Result<Vec<SweepSkip>, SyncError> {
+    use std::os::unix::fs::MetadataExt;
+    let root_dev = fs::metadata(&replica.root)
+        .map_err(|error| {
+            SyncError::new("INTERNAL", format!("cannot stat the replica root: {error}"))
+        })?
+        .dev();
+    let mut skipped: Vec<SweepSkip> = retained
+        .iter()
+        .filter(|entry| !entry.path.is_empty())
+        .map(|entry| SweepSkip {
+            path: entry.path.clone(),
+            reason: entry.reason.clone(),
+        })
+        .collect();
+    for entry in ownership {
+        if entry.action != "delete" {
+            continue;
+        }
+        let target = safe_join(&replica.root, &entry.path).map_err(SyncError::from)?;
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(SyncError::from(io_message(error))),
+        };
+        if metadata.dev() != root_dev {
+            skipped.push(SweepSkip {
+                path: entry.path.clone(),
+                reason: "mount".into(),
+            });
+            continue;
+        }
+        if (entry.dev != 0 || entry.ino != 0)
+            && (metadata.dev() != entry.dev || metadata.ino() != entry.ino)
+        {
+            skipped.push(SweepSkip {
+                path: entry.path.clone(),
+                reason: "changed".into(),
+            });
+            continue;
+        }
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            match fs::remove_dir(&target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    let reason = match error.kind() {
+                        std::io::ErrorKind::DirectoryNotEmpty => "enotempty",
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        _ => {
+                            return Err(SyncError::new(
+                                "INTERNAL",
+                                format!("cannot remove {}: {error}", entry.path),
+                            ))
+                        }
+                    };
+                    skipped.push(SweepSkip {
+                        path: entry.path.clone(),
+                        reason: reason.into(),
+                    });
+                }
+            }
+        } else {
+            match fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    let reason = match error.kind() {
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        _ => {
+                            return Err(SyncError::new(
+                                "INTERNAL",
+                                format!("cannot remove {}: {error}", entry.path),
+                            ))
+                        }
+                    };
+                    skipped.push(SweepSkip {
+                        path: entry.path.clone(),
+                        reason: reason.into(),
+                    });
+                }
+            }
+        }
+    }
+    skipped.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    Ok(skipped)
+}
+
+fn applied_policy(record: &TxnRecord) -> Result<AppliedPolicy, String> {
+    Ok(AppliedPolicy {
+        excludes: record.policy.excludes.clone(),
+        preserve: record.policy.preserve.clone(),
+        delete_managed: record.policy.delete_managed,
+        matcher_digest: crate::model::matcher_digest_for(&record.policy.excludes)?,
+    })
+}
+
 fn finish(
     record: &TxnRecord,
     replica: &mut Replica,
     desired: Manifest,
     policy: crate::model::CompiledPolicy,
-) -> Result<(u64, String), String> {
-    if record.changes.is_empty() {
+) -> Result<(u64, String, Vec<SweepSkip>), SyncError> {
+    let generation = if record.changes.is_empty() {
+        replica.generation
+    } else {
+        record.base_generation.saturating_add(1)
+    };
+    let mut mtime_watermark = mtime_watermark(replica);
+    let skipped = if record.changes.is_empty() {
         // An empty plan can still carry a metadata-only manifest difference (for example source
-        // mtimes). Verify the tree, adopt the desired manifest at the same generation without
-        // rewriting matching files, and refresh the baseline. A real content/mode/type/link
-        // difference would have produced changes instead.
-        let generation = replica.generation;
-        let adopted = desired;
-        let mut mtime_watermark = mtime_watermark(replica);
-        if let Err(error) = verify_for_commit(replica, &adopted, &[], &mut mtime_watermark) {
+        // mtimes) and a pure sweep. Verify and repair the managed tree first, then remove the
+        // foreign paths the plan recorded; the generation does not change because no manifest
+        // content changed.
+        if let Err(error) =
+            verify_for_commit(replica, &desired, &[], &mut mtime_watermark).map_err(SyncError::from)
+        {
             let _lock = workspace::registry_lock()?;
             workspace::clear_journal(&replica.state)?;
             return Err(error);
         }
-        store::publish_manifest(&replica.store, &adopted)?;
-        let cache = stat::capture(&replica.root, generation, &adopted.digest, &adopted)?;
-        let policy_digest = policy_digest(&record.policy)?;
-        let state = workspace::WorkspaceState {
-            root: replica.root.to_string_lossy().to_string(),
-            generation,
-            manifest_digest: adopted.digest.clone(),
-            policy_digest: Some(policy_digest),
-        };
-        let _lock = workspace::registry_lock()?;
-        workspace::write_json_atomic(&replica.manifest_file(), &adopted)?;
-        stat::write(&replica.stat_file(), &cache)?;
-        workspace::write_json_atomic(&replica.state_file(), &state)?;
-        workspace::clear_journal(&replica.state)?;
-        replica.manifest = adopted;
-        replica.policy_digest = state.policy_digest;
-        return Ok((generation, digest_of(&replica.manifest.entries)));
-    }
-    let mut mtime_watermark = mtime_watermark(replica);
-    apply(
-        replica,
-        &desired,
-        &record.changes,
-        &policy,
-        &mut mtime_watermark,
-    )?;
-    store::validate_manifest_blobs(&replica.store, &desired)?;
-    // A command may have changed unchanged managed paths since the last commit. Verify every
-    // desired path (hashing unchanged files when no trusted baseline exists) and repair before
-    // publishing or capturing, so a sync commit never blesses drift.
-    verify_for_commit(replica, &desired, &record.changes, &mut mtime_watermark)?;
+        sweep_entries(replica, &record.ownership, &record.retained)?
+    } else {
+        let skipped = apply(
+            replica,
+            &desired,
+            &record.changes,
+            &policy,
+            &mut mtime_watermark,
+            &record.ownership,
+            &record.retained,
+        )?;
+        store::validate_manifest_blobs(&replica.store, &desired)?;
+        // A command may have changed unchanged managed paths since the last commit. Verify every
+        // desired path (hashing unchanged files when no trusted baseline exists) and repair before
+        // publishing or capturing, so a sync commit never blesses drift.
+        verify_for_commit(replica, &desired, &record.changes, &mut mtime_watermark)?;
+        skipped
+    };
     store::publish_manifest(&replica.store, &desired)?;
-    let generation = record.base_generation.saturating_add(1);
     let cache = stat::capture(&replica.root, generation, &desired.digest, &desired)?;
     let state = workspace::WorkspaceState {
         root: replica.root.to_string_lossy().to_string(),
         generation,
         manifest_digest: desired.digest.clone(),
         policy_digest: Some(policy_digest(&record.policy)?),
+        origin: replica.origin,
+        ownership: record
+            .ownership_grant
+            .clone()
+            .or_else(|| replica.ownership.clone()),
+        policy: Some(applied_policy(record)?),
+        root_identity: workspace::current_root_identity(&replica.root).or(replica.root_identity),
     };
     {
         let _lock = workspace::registry_lock()?;
@@ -726,7 +1053,10 @@ fn finish(
     replica.generation = generation;
     replica.manifest = desired;
     replica.policy_digest = state.policy_digest;
-    Ok((generation, digest_of(&replica.manifest.entries)))
+    replica.ownership = state.ownership;
+    replica.policy = state.policy;
+    replica.root_identity = state.root_identity;
+    Ok((generation, digest_of(&replica.manifest.entries), skipped))
 }
 
 /// Highest managed-file mtime the replica has published. A new write must stay above it so a
@@ -873,6 +1203,37 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
     Ok(drift.len())
 }
 
+/// The ownership classification of the current manifest under a policy. Used by `sync.begin` to
+/// decide whether a no-op is allowed and by `exec.start` before its sweep.
+pub fn ownership_scan(replica: &Replica, policy: &Policy) -> Result<OwnershipScan, SyncError> {
+    let compiled = policy.compile()?;
+    let probe = probe::probe_root(&replica.root);
+    classify_ownership(replica, &replica.manifest, policy, &compiled, &probe)
+}
+
+/// Establish the invariant at a point of use with no planned manifest change: verify, repair and
+/// sweep. No new grant can be accepted here; only a durable grant covers foreign paths.
+pub fn establish_for_exec(
+    replica: &mut Replica,
+    policy: &Policy,
+) -> Result<Vec<SweepSkip>, SyncError> {
+    verify_and_repair(replica)?;
+    let compiled = policy.compile()?;
+    let probe = probe::probe_root(&replica.root);
+    let scan = classify_ownership(replica, &replica.manifest, policy, &compiled, &probe)?;
+    let matcher = crate::model::matcher_digest_for(&policy.excludes)?;
+    let current_root = check_root_identity(replica)?;
+    let durable = matches!(
+        (&replica.ownership, current_root),
+        (Some(grant), Some(root))
+            if grant.matcher_digest == matcher && replica.root_identity == Some(root)
+    );
+    if scan.required && !durable {
+        return Err(ownership_required(replica, &matcher, &scan));
+    }
+    sweep_entries(replica, &scan.entries, &scan.retained)
+}
+
 fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), String> {
     ensure_dir_no_follow(&replica.root, &entry.path)?;
     let target = safe_join(&replica.root, &entry.path)?;
@@ -950,13 +1311,22 @@ fn lenient_join(
     Ok(path)
 }
 
+#[derive(Default, Clone, Copy)]
+struct DeleteTarget {
+    type_transition: bool,
+    identity: Option<(u64, u64)>,
+    ownership: bool,
+}
+
 fn apply(
     replica: &Replica,
     desired: &Manifest,
     changes: &[Change],
     policy: &crate::model::CompiledPolicy,
     mtime_watermark: &mut i64,
-) -> Result<(), String> {
+    ownership: &[OwnershipEntry],
+    retained: &[RetainedEntry],
+) -> Result<Vec<SweepSkip>, String> {
     let desired_map: BTreeMap<&str, &Entry> = desired
         .entries
         .iter()
@@ -969,9 +1339,9 @@ fn apply(
         .map(|entry| entry.path.as_str())
         .collect();
 
-    let mut deletes: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut deletes: BTreeMap<&str, DeleteTarget> = BTreeMap::new();
     for change in changes.iter().filter(|change| change.action == "delete") {
-        deletes.insert(change.path.as_str(), false);
+        deletes.insert(change.path.as_str(), DeleteTarget::default());
     }
     // A type-changing update unlinks the old type in the same pass. Comparing against the live
     // filesystem (not only the previous manifest) also repairs a tree a command changed.
@@ -982,18 +1352,81 @@ fn apply(
         let target = lenient_join(&replica.root, &entry.path, &desired_dirs)?;
         if let Ok(metadata) = fs::symlink_metadata(&target) {
             if disk_type(&metadata) != entry.kind {
-                deletes.insert(entry.path.as_str(), true);
+                deletes
+                    .entry(entry.path.as_str())
+                    .or_default()
+                    .type_transition = true;
             }
         }
     }
-    let mut ordered: Vec<(&str, bool)> = deletes.into_iter().collect();
+    for entry in ownership {
+        let target = deletes.entry(entry.path.as_str()).or_default();
+        target.ownership = true;
+        if entry.action == "overwrite" {
+            target.type_transition = true;
+        } else if entry.dev != 0 || entry.ino != 0 {
+            target.identity = Some((entry.dev, entry.ino));
+        }
+    }
+    let mut ordered: Vec<(&str, DeleteTarget)> = deletes.into_iter().collect();
     ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
-    for (path, type_transition) in ordered {
-        let target = safe_join(&replica.root, path)?;
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                if let Err(error) = fs::remove_dir(&target) {
-                    if type_transition {
+    let mut skipped: Vec<SweepSkip> = retained
+        .iter()
+        .map(|entry| SweepSkip {
+            path: entry.path.clone(),
+            reason: entry.reason.clone(),
+        })
+        .collect();
+    let root_metadata = fs::metadata(&replica.root).map_err(io_message)?;
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        root_metadata.dev()
+    };
+    for (path, target) in ordered {
+        let absolute = safe_join(&replica.root, path)?;
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_message(error)),
+        };
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != root_dev {
+            skipped.push(SweepSkip {
+                path: path.to_string(),
+                reason: "mount".into(),
+            });
+            continue;
+        }
+        if let Some((dev, ino)) = target.identity {
+            if metadata.dev() != dev || metadata.ino() != ino {
+                if target.ownership {
+                    skipped.push(SweepSkip {
+                        path: path.to_string(),
+                        reason: "changed".into(),
+                    });
+                    continue;
+                }
+            }
+        }
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            match fs::remove_dir(&absolute) {
+                Ok(()) => {}
+                Err(error) => {
+                    let skipped_reason = match error.kind() {
+                        std::io::ErrorKind::DirectoryNotEmpty => Some("enotempty"),
+                        std::io::ErrorKind::PermissionDenied => Some("eacces"),
+                        _ => None,
+                    };
+                    if target.ownership {
+                        skipped.push(SweepSkip {
+                            path: path.to_string(),
+                            reason: skipped_reason.unwrap_or("changed").into(),
+                        });
+                    } else if target.type_transition && skipped_reason.is_none() {
+                        return Err(format!(
+                            "UNSUPPORTED_METADATA {path} refuses to replace a non-empty real directory: {error}"
+                        ));
+                    } else if target.type_transition && skipped_reason == Some("enotempty") {
                         return Err(format!(
                             "UNSUPPORTED_METADATA {path} refuses to replace a non-empty real directory: {error}"
                         ));
@@ -1002,10 +1435,22 @@ fn apply(
                     // path is not a content change; a later sync retries after the child leaves.
                 }
             }
-            Ok(_) => {
-                fs::remove_file(&target).map_err(io_message)?;
+        } else {
+            match fs::remove_file(&absolute) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if target.ownership => {
+                    let reason = match error.kind() {
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        _ => "changed",
+                    };
+                    skipped.push(SweepSkip {
+                        path: path.to_string(),
+                        reason: reason.into(),
+                    });
+                }
+                Err(error) => return Err(io_message(error)),
             }
-            Err(_) => {}
         }
     }
 
@@ -1051,7 +1496,7 @@ fn apply(
             _ => {}
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 fn clone_or_copy(blob: &Path, destination: &mut File) -> Result<(), String> {
@@ -1291,6 +1736,11 @@ mod tests {
             generation: 0,
             manifest: Manifest::empty(),
             policy_digest: None,
+            // A fresh root that `open_workspace` creates without `adopt` is Fleet-created.
+            origin: workspace::Origin::Created,
+            ownership: None,
+            policy: None,
+            root_identity: None,
         }
     }
 
@@ -1333,7 +1783,7 @@ mod tests {
         assert_eq!(result.changes.len(), 1);
         assert_eq!(result.needed, vec![digest.clone()]);
         put_blob(&replica, &digest, b"hello\n").unwrap();
-        let (generation, _) = commit(&mut txn, &mut replica, &result.plan_digest).unwrap();
+        let (generation, _, _) = commit(&mut txn, &mut replica, &result.plan_digest, None).unwrap();
         assert_eq!(generation, 1);
         assert_eq!(
             fs::read_to_string(root.join("src/app.txt")).unwrap(),
@@ -1378,7 +1828,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, first_entries.split_off(0), &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let mut second = vec![
             dir_entry("file-to-dir", "0755"),
@@ -1415,7 +1865,8 @@ mod tests {
         .unwrap();
         add_entries(&mut txn2, second.split_off(0), &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
-        let (generation, _) = commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        let (generation, _, _) =
+            commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
         assert_eq!(generation, 2);
         assert!(root.join("file-to-dir").is_dir());
         assert_eq!(
@@ -1491,7 +1942,7 @@ mod tests {
         add_entries(&mut txn, vec![upper, lower], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert_eq!(planned.changes.len(), 2);
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         assert_eq!(fs::read_to_string(root.join("Foo.txt")).unwrap(), "upper");
         assert_eq!(fs::read_to_string(root.join("foo.txt")).unwrap(), "lower");
     }
@@ -1539,7 +1990,7 @@ mod tests {
         )
         .unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         assert!(fs::symlink_metadata(root.join("link"))
             .unwrap()
             .file_type()
@@ -1552,6 +2003,8 @@ mod tests {
         fs::create_dir_all(root.join("real")).unwrap();
         fs::write(root.join("real/keep.txt"), "keep").unwrap();
         let mut replica = replica(&root, &state);
+        replica.origin = workspace::Origin::Adopted;
+        replica.root_identity = workspace::current_root_identity(&root);
         let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
         add_entries(
             &mut txn,
@@ -1568,9 +2021,12 @@ mod tests {
         )
         .unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        let error = commit(&mut txn, &mut replica, &planned.plan_digest).unwrap_err();
-        assert!(error.contains("real directory"), "{error}");
-        assert!(root.join("real/keep.txt").exists());
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED", "{error}");
+        assert!(
+            root.join("real/keep.txt").exists(),
+            "nothing may be deleted before the grant"
+        );
     }
 
     #[test]
@@ -1592,7 +2048,7 @@ mod tests {
         let planned = plan(&mut txn, &replica).unwrap();
         put_blob(&replica, &da, b"a\n").unwrap();
         put_blob(&replica, &db, b"keep\n").unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let policy = Policy {
             excludes: vec![],
@@ -1608,7 +2064,7 @@ mod tests {
             .map(|change| change.path.as_str())
             .collect();
         assert_eq!(deleted, vec!["a.txt"]);
-        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
         assert!(!root.join("a.txt").exists());
         assert!(root.join("target/keep.bin").exists());
     }
@@ -1639,7 +2095,7 @@ mod tests {
         };
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         assert_eq!(
             fs::read_link(root.join("link")).unwrap().to_string_lossy(),
             "target"
@@ -1661,8 +2117,8 @@ mod tests {
         let planned2 = plan(&mut txn2, &replica).unwrap();
         put_blob(&replica, &digest, b"x").unwrap();
         std::os::unix::fs::symlink(root.join("outside"), root.join("linkdir")).unwrap();
-        let error = commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap_err();
-        assert!(error.starts_with("PATH_UNSAFE"), "{error}");
+        let error = commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "PATH_UNSAFE", "{error}");
     }
 
     #[test]
@@ -1674,7 +2130,7 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::write(root.join("a.txt"), b"tampered").unwrap();
         let (b, db) = file_entry("b.txt", "new");
@@ -1683,7 +2139,7 @@ mod tests {
         add_entries(&mut second, vec![a, b], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert_eq!(second_plan.changes.len(), 1, "only b is a planned change");
-        commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap();
+        commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"canonical");
         assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"new");
     }
@@ -1697,14 +2153,15 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::write(root.join("a.txt"), b"tampered").unwrap();
         let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![a], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
-        let (generation, _) = commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap();
+        let (generation, _, _) =
+            commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
         assert_eq!(generation, 1);
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"canonical");
     }
@@ -1718,14 +2175,15 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let (entry2, _) = file_entry("a.txt", "x");
         let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![entry2], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         assert!(planned2.changes.is_empty());
-        let (generation, digest) = commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        let (generation, digest, _) =
+            commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
         assert_eq!(generation, 1);
         assert_eq!(digest, replica.manifest.digest);
         assert!(replica.state.join("stat.json").exists());
@@ -1742,7 +2200,7 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone(), b], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::remove_file(replica.stat_file()).unwrap();
         fs::write(root.join("a.txt"), b"BAD!").unwrap();
@@ -1753,7 +2211,7 @@ mod tests {
         let second_plan = plan(&mut second, &replica).unwrap();
         assert_eq!(second_plan.changes.len(), 1);
         assert_eq!(second_plan.changes[0].path, "b.txt");
-        commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap();
+        commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"good");
         assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"two");
         assert!(replica.stat_file().exists());
@@ -1770,7 +2228,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![a], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         fs::write(replica.stat_file(), b"not json").unwrap();
         fs::write(root.join("a.txt"), b"BAD!").unwrap();
@@ -1791,7 +2249,7 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone(), b], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::write(replica.stat_file(), b"garbage").unwrap();
         fs::write(root.join("a.txt"), b"BAD!").unwrap();
@@ -1800,7 +2258,7 @@ mod tests {
         let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![a, b_two], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
-        commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap();
+        commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"good");
         assert!(stat::read(&replica.stat_file()).is_some());
     }
@@ -1814,7 +2272,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![a], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         fs::write(replica.manifest_file(), b"not json").unwrap();
         let error = match Replica::load(
             &replica.workspace_id,
@@ -1837,7 +2295,7 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
         let before = fs::metadata(root.join("a.txt")).unwrap();
         let before_ino = before.ino();
         let before_mtime = stat::mtime_ns(&before);
@@ -1849,8 +2307,8 @@ mod tests {
         add_entries(&mut second, vec![desired_entry], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
-        let (generation, manifest_digest) =
-            commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap();
+        let (generation, manifest_digest, _) =
+            commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
         assert_eq!(generation, 1);
         assert_eq!(manifest_digest, desired.digest);
         assert_eq!(replica.manifest.digest, desired.digest);
@@ -1884,7 +2342,7 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![dir.clone(), link.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         let mut dir_desired = dir;
         dir_desired.mtime_ms = 5_000;
@@ -1892,7 +2350,7 @@ mod tests {
         add_entries(&mut second, vec![dir_desired, link.clone()], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
-        commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap();
+        commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
 
         let mut link_desired = link;
         link_desired.link = Some("two".into());
@@ -1901,7 +2359,7 @@ mod tests {
         let third_plan = plan(&mut third, &replica).unwrap();
         assert_eq!(third_plan.changes.len(), 1);
         assert_eq!(third_plan.changes[0].action, "update");
-        commit(&mut third, &mut replica, &third_plan.plan_digest).unwrap();
+        commit(&mut third, &mut replica, &third_plan.plan_digest, None).unwrap();
         assert_eq!(
             fs::read_link(root.join("d/link"))
                 .unwrap()
@@ -1938,7 +2396,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, entries, &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         for (path, expected) in [
             ("private.txt", 0o600),
@@ -2023,7 +2481,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, entries, &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let before: Vec<i64> = paths
             .iter()
@@ -2038,7 +2496,7 @@ mod tests {
         add_entries(&mut txn2, entries, &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         assert_eq!(planned2.changes.len(), 1);
-        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
 
         let after: Vec<i64> = paths
             .iter()
@@ -2066,7 +2524,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![dir.clone(), first], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         let target = root.join("d");
         assert_eq!(
             fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
@@ -2079,7 +2537,7 @@ mod tests {
         let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![dir, second], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
-        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
         assert_eq!(
             fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
             0o750
@@ -2117,7 +2575,7 @@ mod tests {
         let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
-        commit(&mut first, &mut replica, &first_plan.plan_digest).unwrap();
+        commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::remove_file(store::blob_path(&replica.store, &digest)).unwrap();
         let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
@@ -2125,8 +2583,8 @@ mod tests {
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
         assert_eq!(second_plan.needed, vec![digest.clone()]);
-        let error = commit(&mut second, &mut replica, &second_plan.plan_digest).unwrap_err();
-        assert!(error.starts_with("BLOB_MISSING"), "{error}");
+        let error = commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "BLOB_MISSING", "{error}");
         assert_eq!(inspect(&replica.state).unwrap().unwrap().phase, "planned");
         abort(&replica.state).unwrap();
     }
@@ -2143,7 +2601,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let blob_path = store::blob_path(&replica.store, &digest);
         let target_path = root.join("a.txt");
@@ -2165,6 +2623,580 @@ mod tests {
         );
     }
 
+    fn adopted_replica(root: &Path, state: &Path, files: &[(&str, &str)]) -> Replica {
+        let mut replica = replica(root, state);
+        replica.origin = workspace::Origin::Adopted;
+        replica.root_identity = workspace::current_root_identity(root);
+        let mut entries = Vec::new();
+        for (path, content) in files {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), content).unwrap();
+            entries.push(file_entry(path, content).0);
+        }
+        replica.manifest = Manifest::from_entries(entries).unwrap();
+        replica
+    }
+
+    fn set_replica_policy(replica: &mut Replica, policy: &Policy) {
+        replica.policy = Some(AppliedPolicy {
+            excludes: policy.excludes.clone(),
+            preserve: policy.preserve.clone(),
+            delete_managed: policy.delete_managed,
+            matcher_digest: crate::model::matcher_digest_for(&policy.excludes).unwrap(),
+        });
+        replica.policy_digest = Some(policy_digest(policy).unwrap());
+    }
+
+    fn grant_for(scan: &OwnershipScan, policy: &Policy) -> GrantRequest {
+        GrantRequest {
+            matcher_digest: crate::model::matcher_digest_for(&policy.excludes).unwrap(),
+            foreign_digest: scan.digest.clone(),
+        }
+    }
+
+    fn scan_now(replica: &Replica, desired: &Manifest, policy: &Policy) -> OwnershipScan {
+        let compiled = policy.compile().unwrap();
+        let probe = probe::probe_root(&replica.root);
+        classify_ownership(replica, desired, policy, &compiled, &probe).unwrap()
+    }
+
+    fn managed_policy() -> Policy {
+        Policy {
+            delete_managed: true,
+            ..Policy::default()
+        }
+    }
+
+    #[test]
+    fn adopt_consents_to_the_full_scan_but_later_foreign_paths_need_a_grant() {
+        let (root, state) = temp_workspace("adopt-consent");
+        let mut replica = adopted_replica(
+            &root,
+            &state,
+            &[("keep.txt", "keep"), ("extra.txt", "extra")],
+        );
+        let policy = managed_policy();
+        let (keep, keep_digest) = file_entry("keep.txt", "keep");
+        put_blob(&replica, &keep_digest, b"keep").unwrap();
+
+        // M0 minus M_new: the pre-existing file not in the source is an owned managed delete.
+        let mut first = begin(&replica, policy.clone(), 0, "adopt-1", "lease").unwrap();
+        add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        assert!(planned.ownership.is_empty());
+        assert!(!planned.ownership_required);
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+        assert!(!root.join("extra.txt").exists());
+        assert!(root.join("keep.txt").exists());
+
+        // A path that appeared after M0 is foreign and needs a grant.
+        fs::write(root.join("late.txt"), b"late").unwrap();
+        let mut second = begin(&replica, policy.clone(), 1, "adopt-2", "lease").unwrap();
+        add_entries(&mut second, vec![keep.clone()], &replica).unwrap();
+        let planned2 = plan(&mut second, &replica).unwrap();
+        assert_eq!(planned2.ownership.len(), 1);
+        assert!(planned2.ownership_required);
+        let error = commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED", "{error}");
+        let data = error.data.unwrap();
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["paths"][0]["path"], "late.txt");
+        assert_eq!(data["paths"][0]["action"], "delete");
+        assert!(
+            root.join("late.txt").exists(),
+            "the grant gate must not mutate"
+        );
+
+        // The same scan with the grant digest deletes it and records a durable grant.
+        let scan = scan_now(
+            &replica,
+            &Manifest::from_entries(vec![keep.clone()]).unwrap(),
+            &policy,
+        );
+        let grant = grant_for(&scan, &policy);
+        assert_eq!(grant.foreign_digest, data["foreignDigest"]);
+        commit(
+            &mut second,
+            &mut replica,
+            &planned2.plan_digest,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(!root.join("late.txt").exists());
+        let loaded = Replica::load("test", 0, root.clone(), state.join("test")).unwrap();
+        assert_eq!(loaded.origin, workspace::Origin::Adopted);
+        assert_eq!(
+            loaded.ownership.as_ref().unwrap().matcher_digest,
+            grant.matcher_digest
+        );
+
+        // The grant is durable per matcher: a later foreign path needs no new grant.
+        fs::write(root.join("later.txt"), b"later").unwrap();
+        let loaded = Replica::load("test", 0, root.clone(), state.join("test")).unwrap();
+        let mut replica = loaded;
+        let mut later = begin(&replica, policy.clone(), 1, "adopt-3", "lease").unwrap();
+        add_entries(&mut later, vec![keep], &replica).unwrap();
+        let planned4 = plan(&mut later, &replica).unwrap();
+        assert_eq!(planned4.ownership.len(), 1);
+        commit(&mut later, &mut replica, &planned4.plan_digest, None).unwrap();
+        assert!(!root.join("later.txt").exists());
+    }
+
+    #[test]
+    fn a_legacy_state_without_ownership_fields_is_adopted() {
+        let (root, state) = temp_workspace("legacy-state");
+        let state_dir = state.join("test");
+        fs::create_dir_all(&state_dir).unwrap();
+        let manifest = Manifest::from_entries(vec![file_entry("a.txt", "a").0]).unwrap();
+        workspace::write_json_atomic(&state_dir.join("manifest.json"), &manifest).unwrap();
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::json!({
+                "root": root.to_string_lossy(),
+                "generation": 1,
+                "manifestDigest": manifest.digest,
+                "policyDigest": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = Replica::load("test", 0, root, state_dir).unwrap();
+        assert_eq!(loaded.origin, workspace::Origin::Adopted);
+        assert!(loaded.ownership.is_none());
+        assert!(loaded.policy.is_none());
+        assert!(loaded.root_identity.is_none());
+    }
+
+    #[test]
+    fn a_root_identity_mismatch_is_fatal_and_keeps_the_state() {
+        let (root, state) = temp_workspace("root-mismatch");
+        let mut replica = replica(&root, &state);
+        let (entry, digest) = file_entry("a.txt", "one");
+        put_blob(&replica, &digest, b"one").unwrap();
+        let mut first = begin(&replica, managed_policy(), 0, "root-1", "lease").unwrap();
+        add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        let loaded = Replica::load("test", 0, root.clone(), state.join("test")).unwrap();
+        assert!(loaded.root_identity.is_some());
+        let replacement = state.join("replacement-root");
+        fs::create_dir(&replacement).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::rename(&replacement, &root).unwrap();
+        let mut replica = loaded;
+        let mut second = begin(&replica, managed_policy(), 1, "root-2", "lease").unwrap();
+        add_entries(&mut second, vec![entry], &replica).unwrap();
+        let planned2 = plan(&mut second, &replica).unwrap();
+        let error = commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "ROOT_MISMATCH", "{error}");
+        assert!(
+            state.join("test/state.json").exists(),
+            "state must not be wiped"
+        );
+    }
+
+    #[test]
+    fn removing_an_exclusion_that_overwrites_an_existing_path_needs_a_grant() {
+        let (root, state) = temp_workspace("policy-removal");
+        let mut replica = replica(&root, &state);
+        replica.origin = workspace::Origin::Created;
+        replica.root_identity = workspace::current_root_identity(&root);
+        let old_policy = Policy {
+            excludes: vec!["secret.txt".into()],
+            ..managed_policy()
+        };
+        set_replica_policy(&mut replica, &old_policy);
+        fs::write(root.join("secret.txt"), b"secret").unwrap();
+        let policy = managed_policy();
+        let (entry, digest) = file_entry("secret.txt", "secret");
+        put_blob(&replica, &digest, b"secret").unwrap();
+        let mut txn = begin(&replica, policy.clone(), 0, "policy-1", "lease").unwrap();
+        add_entries(&mut txn, vec![entry.clone()], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership_required);
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED", "{error}");
+        let scan = scan_now(
+            &replica,
+            &Manifest::from_entries(vec![entry]).unwrap(),
+            &policy,
+        );
+        let grant = grant_for(&scan, &policy);
+        commit(&mut txn, &mut replica, &planned.plan_digest, Some(&grant)).unwrap();
+        assert_eq!(fs::read(root.join("secret.txt")).unwrap(), b"secret");
+        let loaded = Replica::load("test", 0, root, state.join("test")).unwrap();
+        assert_eq!(
+            loaded.policy.as_ref().unwrap().excludes,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_empty_ownership_set_needs_no_grant_on_adopted_or_created() {
+        let (root, state) = temp_workspace("empty-ownership");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        let policy = managed_policy();
+        let (entry, digest) = file_entry("a.txt", "a");
+        put_blob(&replica, &digest, b"a").unwrap();
+        let mut txn = begin(&replica, policy.clone(), 0, "empty-1", "lease").unwrap();
+        add_entries(&mut txn, vec![entry], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership.is_empty());
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert!(root.join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_changed_policy_digest_without_a_stored_policy_is_conservative() {
+        let (root, state) = temp_workspace("conservative-policy");
+        let mut replica = replica(&root, &state);
+        replica.origin = workspace::Origin::Created;
+        replica.root_identity = workspace::current_root_identity(&root);
+        // No stored policy, and the recorded digest belongs to another policy.
+        replica.policy = None;
+        replica.policy_digest =
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000".into());
+        fs::write(root.join("x.txt"), b"x").unwrap();
+        let policy = managed_policy();
+        let (entry, digest) = file_entry("x.txt", "x");
+        put_blob(&replica, &digest, b"x").unwrap();
+        let mut txn = begin(&replica, policy.clone(), 0, "conservative-1", "lease").unwrap();
+        add_entries(&mut txn, vec![entry.clone()], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership_required);
+        workspace::clear_journal(&replica.state).unwrap();
+        // The current digest is not conservative: a created replica owns the path.
+        let mut replica2 = replica.clone();
+        replica2.policy_digest = Some(policy_digest(&policy).unwrap());
+        let mut txn2 = begin(&replica2, policy.clone(), 0, "conservative-2", "lease").unwrap();
+        add_entries(&mut txn2, vec![entry], &replica2).unwrap();
+        let planned2 = plan(&mut txn2, &replica2).unwrap();
+        assert!(!planned2.ownership_required);
+    }
+
+    #[test]
+    fn a_foreign_hardlink_is_only_unlinked_and_a_renamed_managed_file_is_repaired() {
+        use std::os::unix::fs::MetadataExt;
+        let (root, state) = temp_workspace("hardlink-rename");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let (keep, keep_digest) = file_entry("keep.txt", "keep");
+        put_blob(&replica, &keep_digest, b"keep").unwrap();
+        let mut first = begin(&replica, policy.clone(), 0, "link-1", "lease").unwrap();
+        add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("keep.txt")).unwrap().nlink(),
+            1,
+            "the fixture starts with one link"
+        );
+        fs::hard_link(root.join("keep.txt"), root.join("foreign-link.txt")).unwrap();
+        assert_eq!(fs::metadata(root.join("keep.txt")).unwrap().nlink(), 2);
+
+        let mut second = begin(&replica, policy.clone(), 1, "link-2", "lease").unwrap();
+        add_entries(&mut second, vec![keep.clone()], &replica).unwrap();
+        let planned2 = plan(&mut second, &replica).unwrap();
+        assert_eq!(planned2.ownership.len(), 1);
+        assert_eq!(planned2.ownership[0].path, "foreign-link.txt");
+        commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap();
+        assert!(!root.join("foreign-link.txt").exists());
+        assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"keep");
+
+        // Rename a managed file: the old name is repaired, the new name is foreign.
+        fs::rename(root.join("keep.txt"), root.join("moved.txt")).unwrap();
+        let mut third = begin(&replica, policy.clone(), 1, "link-3", "lease").unwrap();
+        add_entries(&mut third, vec![keep], &replica).unwrap();
+        let planned3 = plan(&mut third, &replica).unwrap();
+        assert_eq!(
+            planned3
+                .ownership
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["moved.txt"]
+        );
+        commit(&mut third, &mut replica, &planned3.plan_digest, None).unwrap();
+        assert!(!root.join("moved.txt").exists());
+        assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn classification_does_not_depend_on_the_stat_cache() {
+        let (root, state) = temp_workspace("stat-independent");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let (keep, keep_digest) = file_entry("keep.txt", "keep");
+        put_blob(&replica, &keep_digest, b"keep").unwrap();
+        let mut first = begin(&replica, policy.clone(), 0, "stat-1", "lease").unwrap();
+        add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+
+        let desired = Manifest::from_entries(vec![keep]).unwrap();
+        let with_cache = scan_now(&replica, &desired, &policy);
+        fs::write(replica.stat_file(), b"not json").unwrap();
+        let with_corrupt = scan_now(&replica, &desired, &policy);
+        fs::write(
+            replica.stat_file(),
+            serde_json::json!({"generation": 0, "manifestDigest": "sha256:stale", "entries": []})
+                .to_string(),
+        )
+        .unwrap();
+        let with_stale = scan_now(&replica, &desired, &policy);
+        assert_eq!(with_cache.digest, with_corrupt.digest);
+        assert_eq!(with_cache.digest, with_stale.digest);
+        assert_eq!(with_cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_folded_disk_name_is_an_alias_and_is_never_deleted() {
+        let (root, state) = temp_workspace("alias");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        replica.manifest = Manifest::from_entries(vec![file_entry("Foo", "foo").0]).unwrap();
+        fs::write(root.join("foo"), b"foo").unwrap();
+        let policy = managed_policy();
+        let (entry, digest) = file_entry("Foo", "foo");
+        put_blob(&replica, &digest, b"foo").unwrap();
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: true,
+            normalization_insensitive: false,
+            preserving: true,
+        });
+        let mut txn = begin(&replica, policy.clone(), 0, "alias-1", "lease").unwrap();
+        add_entries(&mut txn, vec![entry], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership.is_empty(), "an alias is not foreign");
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert!(root.join("foo").exists(), "the alias must survive");
+        assert!(
+            root.join("Foo").exists(),
+            "the managed spelling is repaired"
+        );
+    }
+
+    #[test]
+    fn a_pure_sweep_keeps_the_generation_and_resume_is_idempotent() {
+        let (root, state) = temp_workspace("pure-sweep");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let (entry, digest) = file_entry("a.txt", "a");
+        put_blob(&replica, &digest, b"a").unwrap();
+        let mut first = begin(&replica, policy.clone(), 0, "sweep-1", "lease").unwrap();
+        add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(replica.generation, 1);
+
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let mut second = begin(&replica, policy.clone(), 1, "sweep-2", "lease").unwrap();
+        add_entries(&mut second, vec![entry.clone()], &replica).unwrap();
+        let planned2 = plan(&mut second, &replica).unwrap();
+        assert!(planned2.changes.is_empty());
+        assert_eq!(planned2.ownership.len(), 1);
+        let (generation, _, skipped) =
+            commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap();
+        assert_eq!(generation, 1, "a pure sweep does not bump the generation");
+        assert!(skipped.is_empty());
+        assert!(!root.join("foreign.txt").exists());
+
+        // Simulate an interrupted applying journal whose sweep already ran, then run it twice.
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let mut second = begin(&replica, policy.clone(), 1, "sweep-3", "lease").unwrap();
+        add_entries(&mut second, vec![file_entry("a.txt", "a").0], &replica).unwrap();
+        let planned4 = plan(&mut second, &replica).unwrap();
+        let mut record = second.clone();
+        record.phase = "applying".into();
+        record.ownership = planned4.ownership.clone();
+        record.ownership_digest = Some(planned4.ownership_digest.clone());
+        record.ownership_grant = None;
+        workspace::write_journal(&replica.state, &serde_json::to_value(&record).unwrap()).unwrap();
+        // The first foreign file has the identity of the plan; delete it manually to simulate a
+        // crash after the sweep.
+        fs::remove_file(root.join("foreign.txt")).unwrap();
+        let mut in_memory = record.clone();
+        let (first_generation, _, _) = resume(&mut in_memory, &mut replica).unwrap();
+        assert_eq!(first_generation, 1);
+        workspace::write_journal(&replica.state, &serde_json::to_value(&in_memory).unwrap())
+            .unwrap();
+        let (second_generation, _, _) = resume(&mut in_memory, &mut replica).unwrap();
+        assert_eq!(second_generation, first_generation);
+        assert!(!root.join("foreign.txt").exists());
+    }
+
+    #[test]
+    fn a_sweep_target_replaced_after_the_plan_is_skipped_and_reported() {
+        let (root, state) = temp_workspace("sweep-changed");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let (entry, digest) = file_entry("a.txt", "a");
+        put_blob(&replica, &digest, b"a").unwrap();
+        let mut first = begin(&replica, policy.clone(), 0, "changed-1", "lease").unwrap();
+        add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        fs::write(root.join("target.txt"), b"old").unwrap();
+        let mut second = begin(&replica, policy.clone(), 1, "changed-2", "lease").unwrap();
+        add_entries(&mut second, vec![entry.clone()], &replica).unwrap();
+        let planned2 = plan(&mut second, &replica).unwrap();
+        assert_eq!(planned2.ownership.len(), 1);
+        // Replace the path with a new inode but the same path, type and content shape.
+        fs::write(root.join("replacement.txt"), b"new").unwrap();
+        fs::rename(root.join("replacement.txt"), root.join("target.txt")).unwrap();
+        let (_, _, skipped) =
+            commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, "target.txt");
+        assert_eq!(skipped[0].reason, "changed");
+        assert!(
+            root.join("target.txt").exists(),
+            "a replaced path is retained"
+        );
+    }
+
+    #[test]
+    fn a_managed_directory_with_a_granted_foreign_child_removes_both() {
+        let (root, state) = temp_workspace("dir-foreign-child");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        let dir = dir_entry("d", "0755");
+        let (keep, _keep_digest) = file_entry("d/keep.txt", "keep");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/keep.txt"), b"keep").unwrap();
+        fs::write(root.join("d/extra.txt"), b"extra").unwrap();
+        replica.manifest = Manifest::from_entries(vec![dir.clone(), keep.clone()]).unwrap();
+        replica.generation = 1;
+        let policy = managed_policy();
+        let mut txn = begin(&replica, policy.clone(), 1, "dir-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership_required);
+        assert_eq!(
+            planned
+                .ownership
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d/extra.txt"]
+        );
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+        let scan = scan_now(&replica, &Manifest::empty(), &policy);
+        let grant = grant_for(&scan, &policy);
+        commit(&mut txn, &mut replica, &planned.plan_digest, Some(&grant)).unwrap();
+        assert!(!root.join("d").exists());
+    }
+
+    #[test]
+    fn the_sweep_does_not_enter_an_excluded_directory() {
+        let (root, state) = temp_workspace("excluded-sweep");
+        fs::create_dir_all(root.join("excluded")).unwrap();
+        fs::write(root.join("excluded/secret.txt"), b"secret").unwrap();
+        let mut replica = replica(&root, &state);
+        replica.origin = workspace::Origin::Adopted;
+        replica.root_identity = workspace::current_root_identity(&root);
+        let policy = Policy {
+            excludes: vec!["excluded/".into()],
+            ..managed_policy()
+        };
+        crate::ownership::reset_sweep_reads();
+        let scan = scan_now(&replica, &Manifest::empty(), &policy);
+        assert_eq!(scan.entries.len(), 0);
+        assert_eq!(
+            crate::ownership::sweep_reads(),
+            1,
+            "only the root is read; the excluded directory is not entered"
+        );
+        let mut txn = begin(&replica, policy.clone(), 0, "excluded-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert!(root.join("excluded/secret.txt").exists());
+    }
+
+    #[test]
+    fn a_mount_point_is_retained_and_reported() {
+        let (root, state) = temp_workspace("mount-point");
+        fs::create_dir_all(root.join("mnt")).unwrap();
+        fs::write(root.join("mnt/inside.txt"), b"inside").unwrap();
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let _mount = crate::ownership::set_test_mount(root.join("mnt"));
+        let mut txn = begin(&replica, policy.clone(), 0, "mount-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership.is_empty());
+        let (_, _, skipped) = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(
+            skipped,
+            vec![SweepSkip {
+                path: "mnt".into(),
+                reason: "mount".into(),
+            }]
+        );
+        assert!(root.join("mnt/inside.txt").exists());
+    }
+
+    #[test]
+    fn an_ownership_error_truncates_the_path_list_at_one_hundred() {
+        let (root, state) = temp_workspace("truncated");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        for index in 0..150 {
+            fs::write(root.join(format!("foreign-{index:03}.txt")), b"x").unwrap();
+        }
+        let policy = managed_policy();
+        let mut txn = begin(&replica, policy.clone(), 0, "truncated-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+        let data = error.data.unwrap();
+        assert_eq!(data["count"], 150);
+        assert_eq!(data["paths"].as_array().unwrap().len(), 100);
+        assert_eq!(data["truncated"], true);
+    }
+
+    #[test]
+    fn a_preview_with_foreign_paths_writes_nothing() {
+        let (root, state) = temp_workspace("preview-readonly");
+        let mut replica = replica(&root, &state);
+        replica.origin = workspace::Origin::Adopted;
+        replica.root_identity = workspace::current_root_identity(&root);
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let policy = managed_policy();
+        let mut record = TxnRecord {
+            txn_id: "preview".into(),
+            workspace: "test".into(),
+            base_generation: 0,
+            phase: "entries".into(),
+            policy: policy.clone(),
+            matcher_digest: None,
+            lease_id: String::new(),
+            claim_id: String::new(),
+            replica_id: 0,
+            source_manifest: None,
+            entries: Vec::new(),
+            seen: std::collections::HashSet::new(),
+            plan_digest: None,
+            changes: Vec::new(),
+            needed: Vec::new(),
+            ownership: Vec::new(),
+            ownership_digest: None,
+            ownership_required: false,
+            ownership_grant: None,
+            retained: Vec::new(),
+            started_at: 0,
+        };
+        record.entries = Vec::new();
+        let result = compute(&mut record, &replica, &crate::probe::FsProbe::exact()).unwrap();
+        assert_eq!(result.ownership.len(), 1);
+        assert!(root.join("foreign.txt").exists());
+        assert!(!replica.state.join("journal.json").exists());
+        assert!(!replica.state.join("state.json").exists());
+    }
+
     #[test]
     fn replacement_mtime_never_moves_backwards() {
         let (root, state) = temp_workspace("mtime-monotonic");
@@ -2174,7 +3206,7 @@ mod tests {
         let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![first], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let target = root.join("a.txt");
         let current = stat::mtime_ns(&fs::symlink_metadata(&target).unwrap());
@@ -2186,7 +3218,7 @@ mod tests {
         let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![second], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
-        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
 
         let after = stat::mtime_ns(&fs::symlink_metadata(&target).unwrap());
         assert!(

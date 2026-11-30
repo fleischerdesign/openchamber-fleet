@@ -677,6 +677,10 @@ fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<Ca
                 generation: 0,
                 manifest: Manifest::empty(),
                 policy_digest: None,
+                origin: workspace::Origin::Created,
+                ownership: None,
+                policy: None,
+                root_identity: None,
             },
             false,
         )),
@@ -832,6 +836,10 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
                 Ok(()) => {
                     *replica = current;
                     return Ok(());
+                }
+                Err(error) if error.code == "ROOT_MISMATCH" => {
+                    // A replaced root is not damaged state; never wipe it.
+                    return Err(format!("ROOT_MISMATCH {}", error.message));
                 }
                 Err(_) => return wipe_replica(workspace, replica),
             }
@@ -1466,6 +1474,11 @@ mod tests {
             manifest: Manifest::empty(),
             recovery: None,
             state_label: "READY",
+            policy_digest: None,
+            origin: workspace::Origin::Adopted,
+            ownership: None,
+            policy: None,
+            root_identity: None,
         }
     }
 
@@ -1475,6 +1488,10 @@ mod tests {
             generation,
             manifest_digest: manifest.digest.clone(),
             policy_digest: None,
+            origin: workspace::Origin::Adopted,
+            ownership: None,
+            policy: None,
+            root_identity: workspace::current_root_identity(&ws.root),
         };
         workspace::write_json_atomic(&ws.state.join("state.json"), &value).unwrap();
         workspace::write_json_atomic(&ws.state.join("manifest.json"), manifest).unwrap();
@@ -1695,6 +1712,10 @@ mod tests {
             generation: 0,
             manifest: Manifest::empty(),
             policy_digest: None,
+            origin: workspace::Origin::Created,
+            ownership: None,
+            policy: None,
+            root_identity: None,
         };
         assert!(acquire(&ws, &placeholder).unwrap().is_none());
         assert!(
@@ -2164,6 +2185,10 @@ mod tests {
             generation: 0,
             manifest: Manifest::empty(),
             policy_digest: None,
+            origin: workspace::Origin::Created,
+            ownership: None,
+            policy: None,
+            root_identity: None,
         };
         heal_derived(&ws, &mut replica).unwrap();
         assert!(

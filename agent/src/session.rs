@@ -43,6 +43,8 @@ pub struct Capabilities {
     pub workspace_replicas: bool,
     /// The agent compiles exclude patterns and classifies paths with the same AST.
     pub workspace_policy: bool,
+    /// The agent implements the invariant claim contract, ownership grants and the sweep.
+    pub workspace_invariant: bool,
     pub exec: bool,
     pub artifact: bool,
     pub transfer: bool,
@@ -56,6 +58,7 @@ impl Default for Capabilities {
             workspace_preview: true,
             workspace_replicas: true,
             workspace_policy: true,
+            workspace_invariant: true,
             exec: true,
             artifact: true,
             transfer: true,
@@ -81,6 +84,10 @@ impl Capabilities {
         if self.workspace_policy {
             map.insert("workspace.policy".into(), json!(1));
         }
+        if self.workspace_invariant {
+            // Versioned spelling; the unversioned name is accepted in a required list.
+            map.insert("workspace.invariant@1".into(), json!(1));
+        }
         if self.exec {
             map.insert("exec".into(), json!(1));
         }
@@ -100,6 +107,7 @@ impl Capabilities {
             "workspace.preview" => self.workspace_preview,
             "workspace.replicas" => self.workspace_replicas,
             "workspace.policy" => self.workspace_policy,
+            "workspace.invariant" => self.workspace_invariant,
             "exec" => self.exec,
             "artifact" => self.artifact,
             "transfer" => self.transfer,
@@ -127,6 +135,16 @@ struct Upload {
     result_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimContract {
+    /// The legacy workspace lease (replica 0 only).
+    Lease,
+    /// A replica claim without the invariant contract: today's verify/repair behavior.
+    Claim,
+    /// A replica claim that owns foreign paths under one compiled matcher.
+    Invariant,
+}
+
 #[allow(dead_code)]
 struct ClaimBinding {
     workspace_id: String,
@@ -134,6 +152,11 @@ struct ClaimBinding {
     replica: Replica,
     handle: Option<ClaimHandle>,
     legacy: bool,
+    contract: ClaimContract,
+    /// The compiled matcher the invariant contract was accepted for.
+    matcher_digest: Option<String>,
+    /// The policy behind that matcher. `exec.start` needs the raw excludes to sweep safely.
+    policy: Option<Policy>,
     /// For a legacy recovery lease, the journal transaction this lease is bound to.
     recovery_txn: Option<String>,
     /// A sync committed under this claim, so its stat cache is the post-commit one.
@@ -395,7 +418,7 @@ impl Session {
         let expected_state = request.params.get("expectedState").and_then(Value::as_str);
         let opened = if read_only {
             // A reader must never create a state directory, a root or a manifest.
-            workspace::preview_workspace(id, root)
+            workspace::preview_workspace(id, root, false)
         } else if unmanaged {
             // Scratch has no managed tree and therefore no state, journal or manifest.
             workspace::open_unmanaged(id, root)
@@ -565,6 +588,9 @@ impl Session {
                         replica,
                         handle: Some(handle),
                         legacy: true,
+                        contract: ClaimContract::Lease,
+                        matcher_digest: None,
+                        policy: None,
                         recovery_txn,
                         synced: false,
                     },
@@ -696,6 +722,63 @@ impl Session {
             .get("createDerived")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        // A 0.12 controller sends no contract and gets today's claim. `lease` is the legacy
+        // workspace lease on replica 0, reached through `workspace.lease`.
+        let contract = match request
+            .params
+            .get("contract")
+            .and_then(Value::as_str)
+            .unwrap_or("claim")
+        {
+            "claim" => ClaimContract::Claim,
+            "invariant" => ClaimContract::Invariant,
+            "lease" => {
+                return usage_error(
+                    request,
+                    "contract lease is only available through workspace.lease",
+                )
+            }
+            other => {
+                return usage_error(
+                    request,
+                    &format!("contract must be claim or invariant, not {other}"),
+                )
+            }
+        };
+        let mut matcher_digest: Option<String> = None;
+        let mut invariant_policy: Option<Policy> = None;
+        if contract == ClaimContract::Invariant {
+            let Some(provided) = request.params.get("matcherDigest").and_then(Value::as_str) else {
+                return usage_error(request, "the invariant contract requires matcherDigest");
+            };
+            if !crate::model::is_digest(provided) {
+                return usage_error(request, "matcherDigest must be sha256:<hex>");
+            }
+            let excludes = match excludes_param(&request.params) {
+                Ok(excludes) => excludes,
+                Err(error) => return usage_error(request, &error),
+            };
+            let compiled = match crate::model::matcher_digest_for(&excludes) {
+                Ok(digest) => digest,
+                Err(error) => return usage_error(request, &error),
+            };
+            if compiled != provided {
+                return Action::Reply(rpc::error(
+                    &request.id,
+                    "POLICY_MISMATCH",
+                    &format!(
+                        "matcher digest {provided} does not match the compiled excludes {compiled}"
+                    ),
+                    false,
+                ));
+            }
+            matcher_digest = Some(compiled);
+            invariant_policy = Some(Policy {
+                excludes,
+                preserve: Vec::new(),
+                delete_managed: true,
+            });
+        }
         if let Some(digest) = desired.as_deref() {
             if !crate::model::is_digest(digest) {
                 return usage_error(request, "desiredManifestDigest must be sha256:<hex>");
@@ -739,6 +822,11 @@ impl Session {
                     }
                 };
                 let claim_id = handle.claim_id.clone();
+                let contract_name = match contract {
+                    ClaimContract::Lease => "lease",
+                    ClaimContract::Claim => "claim",
+                    ClaimContract::Invariant => "invariant",
+                };
                 let result = json!({
                     "claimId": claim_id,
                     "replicaId": handle.replica_id,
@@ -747,6 +835,8 @@ impl Session {
                     "manifestDigest": replica.manifest.digest,
                     "created": handle.created,
                     "verified": handle.verified,
+                    "contract": contract_name,
+                    "matcherDigest": matcher_digest,
                 });
                 let workspace_id = handle.workspace_id.clone();
                 self.claims.insert(
@@ -757,6 +847,9 @@ impl Session {
                         replica,
                         handle: Some(handle),
                         legacy: false,
+                        contract,
+                        matcher_digest: matcher_digest.clone(),
+                        policy: invariant_policy.clone(),
                         recovery_txn: None,
                         synced: false,
                     },
@@ -793,7 +886,7 @@ impl Session {
         let workspace = if let Some(workspace) = self.registry.get(id) {
             workspace.clone()
         } else if let Some(root) = request.params.get("root").and_then(Value::as_str) {
-            match workspace::preview_workspace(id, root) {
+            match workspace::preview_workspace(id, root, false) {
                 Ok(workspace) => workspace,
                 Err(error) => return Action::Reply(error_response(&request.id, &error)),
             }
@@ -1008,13 +1101,20 @@ impl Session {
         let Some(claim) = claim_ref else {
             return usage_error(request, "claimId or leaseId is required");
         };
-        let Some((bound_workspace, mut replica)) = self
-            .claims
-            .get(claim)
-            .map(|binding| (binding.workspace_id.clone(), binding.replica.clone()))
+        let Some((bound_workspace, mut replica, contract, bound_matcher, _bound_policy)) =
+            self.claims.get(claim).map(|binding| {
+                (
+                    binding.workspace_id.clone(),
+                    binding.replica.clone(),
+                    binding.contract,
+                    binding.matcher_digest.clone(),
+                    binding.policy.clone(),
+                )
+            })
         else {
             return Action::Reply(rpc::error(&request.id, "LEASE_UNKNOWN", claim, false));
         };
+        let invariant = contract == ClaimContract::Invariant;
         if let Some(provided) = request.params.get("workspaceId").and_then(Value::as_str) {
             if provided != bound_workspace {
                 return Action::Reply(rpc::error(
@@ -1049,6 +1149,47 @@ impl Session {
             Ok(digest) => digest,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
+        if invariant {
+            let Some(bound) = bound_matcher.as_deref() else {
+                return Action::Reply(rpc::error(
+                    &request.id,
+                    "INVALID_REQUEST",
+                    "the invariant claim has no matcher digest",
+                    false,
+                ));
+            };
+            match matcher_digest.as_deref() {
+                Some(provided) if provided == bound => {}
+                Some(provided) => {
+                    return Action::Reply(rpc::error(
+                        &request.id,
+                        "POLICY_MISMATCH",
+                        &format!("sync.begin matcher {provided} is not the claim matcher {bound}"),
+                        false,
+                    ))
+                }
+                None => {
+                    return Action::Reply(rpc::error(
+                        &request.id,
+                        "INVALID_REQUEST",
+                        "the invariant contract requires the claim matcherDigest on sync.begin",
+                        false,
+                    ))
+                }
+            }
+            if !policy.preserve.is_empty() {
+                return usage_error(
+                    request,
+                    "the invariant contract does not accept preserve paths",
+                );
+            }
+            if !policy.delete_managed {
+                return usage_error(
+                    request,
+                    "the invariant contract requires deleteManaged:true",
+                );
+            }
+        }
         let desired = request
             .params
             .get("desiredManifestDigest")
@@ -1129,33 +1270,49 @@ impl Session {
                 && (store_complete || verify_only)
                 && manifest_clean
             {
-                // A no-op is a point of use: verify even after a commit under this claim, because
-                // a command may have changed the tree since then. A missing store blob normally
-                // skips the shortcut so the transaction can upload it and repair the store. A
-                // verify-only caller has no source; it may verify the claimed tree without a
-                // complete store.
-                if let Err(error) = sync::verify_and_repair(&mut replica) {
-                    if verify_only && error.starts_with("BLOB_MISSING") {
-                        return Action::Reply(rpc::error(
+                // Under the invariant contract a no-op is only allowed when no foreign path is
+                // waiting for a sweep. Otherwise the known transaction path plans and commits the
+                // sweep (and can ask for a grant).
+                let ownership_clean = if invariant {
+                    match sync::ownership_scan(&replica, &policy) {
+                        Ok(scan) => scan.entries.is_empty(),
+                        Err(error) => {
+                            return Action::Reply(sync_error_response(&request.id, error))
+                        }
+                    }
+                } else {
+                    true
+                };
+                // When a foreign path is waiting, fall through to the seeded/entries path.
+                if ownership_clean {
+                    // A no-op is a point of use: verify even after a commit under this claim, because
+                    // a command may have changed the tree since then. A missing store blob normally
+                    // skips the shortcut so the transaction can upload it and repair the store. A
+                    // verify-only caller has no source; it may verify the claimed tree without a
+                    // complete store.
+                    if let Err(error) = sync::verify_and_repair(&mut replica) {
+                        if verify_only && error.starts_with("BLOB_MISSING") {
+                            return Action::Reply(rpc::error(
                             &request.id,
                             "STORE_CORRUPT",
                             "the claimed tree drifted and its store blob is missing; run a full sync once",
                             false,
                         ));
+                        }
+                        return Action::Reply(error_response(&request.id, &error));
                     }
-                    return Action::Reply(error_response(&request.id, &error));
+                    if let Some(binding) = self.claims.get_mut(claim) {
+                        binding.replica = replica.clone();
+                    }
+                    return Action::Reply(rpc::response(
+                        &request.id,
+                        json!({
+                            "mode": "noop",
+                            "generation": replica.generation,
+                            "manifestDigest": replica.manifest.digest,
+                        }),
+                    ));
                 }
-                if let Some(binding) = self.claims.get_mut(claim) {
-                    binding.replica = replica.clone();
-                }
-                return Action::Reply(rpc::response(
-                    &request.id,
-                    json!({
-                        "mode": "noop",
-                        "generation": replica.generation,
-                        "manifestDigest": replica.manifest.digest,
-                    }),
-                ));
             }
         }
 
@@ -1286,8 +1443,13 @@ impl Session {
             Ok(digest) => digest,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
+        let adopt_preview = request
+            .params
+            .get("adopt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let (replica, state) = if replica_id == 0 {
-            let workspace = match workspace::preview_workspace(workspace_id, root) {
+            let workspace = match workspace::preview_workspace(workspace_id, root, adopt_preview) {
                 Ok(workspace) => workspace,
                 Err(error) => return Action::Reply(error_response(&request.id, &error)),
             };
@@ -1335,6 +1497,11 @@ impl Session {
             plan_digest: None,
             changes: Vec::new(),
             needed: Vec::new(),
+            ownership: Vec::new(),
+            ownership_digest: None,
+            ownership_required: false,
+            ownership_grant: None,
+            retained: Vec::new(),
             started_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_millis() as u64)
@@ -1397,6 +1564,9 @@ impl Session {
                     "planDigest": result.plan_digest,
                     "changes": result.changes.len(),
                     "needed": result.needed.len(),
+                    "foreign": result.ownership.len(),
+                    "ownershipRequired": result.ownership_required,
+                    "foreignDigest": result.ownership_digest,
                 }),
             )),
             Err(error) => Action::Reply(sync_error_response(&request.id, error)),
@@ -1447,7 +1617,20 @@ impl Session {
                     .collect::<Vec<_>>(),
                 preview.record.needed.len(),
             ),
-            _ => return usage_error(request, "kind must be changes or needed"),
+            "foreign" => (
+                preview
+                    .record
+                    .ownership
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|entry| {
+                        json!({"path": entry.path, "type": entry.kind, "action": entry.action})
+                    })
+                    .collect::<Vec<_>>(),
+                preview.record.ownership.len(),
+            ),
+            _ => return usage_error(request, "kind must be changes, needed or foreign"),
         };
         Action::Reply(rpc::response(
             &request.id,
@@ -1499,6 +1682,9 @@ impl Session {
                     "planDigest": result.plan_digest,
                     "changes": result.changes.len(),
                     "needed": result.needed.len(),
+                    "foreign": result.ownership.len(),
+                    "ownershipRequired": result.ownership_required,
+                    "foreignDigest": result.ownership_digest,
                 });
                 Action::Reply(rpc::response(&request.id, response))
             }
@@ -1548,7 +1734,21 @@ impl Session {
                     .collect::<Vec<_>>(),
                 record.needed.len(),
             ),
-            _ => return usage_error(request, "kind must be changes or needed"),
+            "foreign" => (
+                record
+                    .ownership
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|entry| {
+                        json!({"path": entry.path, "type": entry.kind, "action": entry.action})
+                    })
+                    .collect::<Vec<_>>(),
+                record.ownership.len(),
+            ),
+            _ => {
+                return usage_error(request, "kind must be changes, needed or foreign")
+            }
         };
         Action::Reply(rpc::response(
             &request.id,
@@ -1987,11 +2187,25 @@ impl Session {
                 false,
             ));
         }
+        let grant: Option<sync::GrantRequest> = match request.params.get("ownership") {
+            None => None,
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(grant) => Some(grant),
+                Err(error) => {
+                    return usage_error(request, &format!("invalid ownership grant: {error}"))
+                }
+            },
+        };
         let Some(mut txn) = self.transactions.remove(txn_id) else {
             return Action::Reply(rpc::error(&request.id, "OPERATION_UNKNOWN", txn_id, false));
         };
-        match sync::commit(&mut txn.record, &mut txn.replica, plan_digest) {
-            Ok((generation, manifest_digest)) => {
+        match sync::commit(
+            &mut txn.record,
+            &mut txn.replica,
+            plan_digest,
+            grant.as_ref(),
+        ) {
+            Ok((generation, manifest_digest, sweep_skipped)) => {
                 if let Some(binding) = self.claims.get_mut(claim) {
                     binding.replica = txn.replica.clone();
                     binding.synced = true;
@@ -2000,18 +2214,27 @@ impl Session {
                     if let Some(entry) = self.registry.get_mut(&txn.record.workspace) {
                         entry.generation = generation;
                         entry.manifest = txn.replica.manifest.clone();
+                        entry.policy_digest = txn.replica.policy_digest.clone();
+                        entry.origin = txn.replica.origin;
+                        entry.ownership = txn.replica.ownership.clone();
+                        entry.policy = txn.replica.policy.clone();
+                        entry.root_identity = txn.replica.root_identity;
                         entry.recovery = None;
                         entry.state_label = "READY";
                     }
                 }
                 Action::Reply(rpc::response(
                     &request.id,
-                    json!({"generation": generation, "manifestDigest": manifest_digest}),
+                    json!({
+                        "generation": generation,
+                        "manifestDigest": manifest_digest,
+                        "sweepSkipped": sweep_skipped,
+                    }),
                 ))
             }
             Err(error) => {
                 self.transactions.insert(txn_id.to_string(), txn);
-                Action::Reply(error_response(&request.id, &error))
+                Action::Reply(sync_error_response(&request.id, error))
             }
         }
     }
@@ -2103,7 +2326,7 @@ impl Session {
             (record, None)
         };
         match sync::resume(&mut record, &mut replica) {
-            Ok((generation, manifest_digest)) => {
+            Ok((generation, manifest_digest, sweep_skipped)) => {
                 if let Some(binding) = self.claims.get_mut(claim) {
                     binding.replica = replica.clone();
                     binding.synced = true;
@@ -2112,6 +2335,11 @@ impl Session {
                     if let Some(entry) = self.registry.get_mut(&workspace_id) {
                         entry.generation = generation;
                         entry.manifest = replica.manifest.clone();
+                        entry.policy_digest = replica.policy_digest.clone();
+                        entry.origin = replica.origin;
+                        entry.ownership = replica.ownership.clone();
+                        entry.policy = replica.policy.clone();
+                        entry.root_identity = replica.root_identity;
                         entry.recovery = None;
                         entry.state_label = "READY";
                     }
@@ -2119,7 +2347,11 @@ impl Session {
                 drop(guard);
                 Action::Reply(rpc::response(
                     &request.id,
-                    json!({"generation": generation, "manifestDigest": manifest_digest}),
+                    json!({
+                        "generation": generation,
+                        "manifestDigest": manifest_digest,
+                        "sweepSkipped": sweep_skipped,
+                    }),
                 ))
             }
             Err(error) => {
@@ -2136,7 +2368,7 @@ impl Session {
                         },
                     );
                 }
-                Action::Reply(error_response(&request.id, &error))
+                Action::Reply(sync_error_response(&request.id, error))
             }
         }
     }
@@ -2228,7 +2460,7 @@ impl Session {
         let workspace = if let Some(workspace) = self.registry.get(workspace_id) {
             Some(workspace.clone())
         } else if let Some(root) = root {
-            match workspace::preview_workspace(workspace_id, root) {
+            match workspace::preview_workspace(workspace_id, root, false) {
                 Ok(workspace) => Some(workspace),
                 Err(error) => return Action::Reply(error_response(&request.id, &error)),
             }
@@ -2424,6 +2656,10 @@ impl Session {
                     generation: workspace.generation,
                     manifest: workspace.manifest.clone(),
                     policy_digest: None,
+                    origin: workspace::Origin::Adopted,
+                    ownership: None,
+                    policy: None,
+                    root_identity: workspace::current_root_identity(&workspace.root),
                 },
                 true,
             )
@@ -2518,13 +2754,28 @@ impl Session {
                 ));
             }
             if !legacy {
-                let synced = self
+                let (synced, contract, claim_policy) = self
                     .claims
                     .get(&claim_id)
-                    .map(|binding| binding.synced)
-                    .unwrap_or(false);
+                    .map(|binding| (binding.synced, binding.contract, binding.policy.clone()))
+                    .unwrap_or((false, ClaimContract::Claim, None));
                 if !synced {
-                    if let Err(error) = sync::verify_and_repair(&mut replica) {
+                    if contract == ClaimContract::Invariant {
+                        let Some(policy) = claim_policy else {
+                            return Action::Reply(rpc::error(
+                                &request.id,
+                                "INVALID_REQUEST",
+                                "the invariant claim has no policy to establish",
+                                false,
+                            ));
+                        };
+                        if let Err(error) = sync::establish_for_exec(&mut replica, &policy) {
+                            return Action::Reply(sync_error_response(&request.id, error));
+                        }
+                        if let Some(binding) = self.claims.get_mut(&claim_id) {
+                            binding.synced = true;
+                        }
+                    } else if let Err(error) = sync::verify_and_repair(&mut replica) {
                         return Action::Reply(error_response(&request.id, &error));
                     }
                 }
@@ -4050,6 +4301,274 @@ mod tests {
             String::from_utf8_lossy(streams.get(&stream).unwrap()),
             "artifact"
         );
+    }
+
+    fn empty_matcher() -> String {
+        crate::model::matcher_digest_for(&[]).unwrap()
+    }
+
+    fn wait_terminal(session: &mut Session, job_id: &str) {
+        for _ in 0..200 {
+            let status = call(
+                session,
+                json!({"jsonrpc":"2.0","id":"st","method":"exec.status","params":{"jobId":job_id}}),
+            );
+            let state = status["result"]["state"].as_str().unwrap_or("unknown");
+            if matches!(state, "succeeded" | "failed" | "cancelled" | "unknown") {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("job {job_id} did not reach a terminal state");
+    }
+
+    #[test]
+    fn the_invariant_claim_requires_a_matcher_and_restricts_the_sync_policy() {
+        let (root, _state, _env) = pool_workspace("invariant-contract");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"invariant-contract","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let missing = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"invariant-contract","operationId":"op","contract":"invariant"}}),
+        );
+        assert_eq!(missing["error"]["code"], "INVALID_REQUEST", "{missing}");
+        let matcher = empty_matcher();
+        let claimed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"invariant-contract","operationId":"op","contract":"invariant",
+                "matcherDigest":matcher,"excludes":[],"prefer":0,"createDerived":false}}),
+        );
+        assert!(claimed.get("result").is_some(), "{claimed}");
+        assert_eq!(claimed["result"]["contract"], "invariant");
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap().to_string();
+        let no_matcher = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":0,"policy":{"excludes":[],"preserve":[],"deleteManaged":true}}}),
+        );
+        assert_eq!(
+            no_matcher["error"]["code"], "INVALID_REQUEST",
+            "{no_matcher}"
+        );
+        let wrong = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":0,
+                "policy":{"excludes":["*.log"],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        assert_eq!(wrong["error"]["code"], "POLICY_MISMATCH", "{wrong}");
+        let preserved = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":0,
+                "policy":{"excludes":[],"preserve":["x"],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        assert_eq!(preserved["error"]["code"], "INVALID_REQUEST", "{preserved}");
+        let no_delete = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":0,
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":false},
+                "matcherDigest":matcher}}),
+        );
+        assert_eq!(no_delete["error"]["code"], "INVALID_REQUEST", "{no_delete}");
+        let ok = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":0,
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        assert_eq!(ok["result"]["mode"], "entries", "{ok}");
+    }
+
+    #[test]
+    fn a_noop_with_a_foreign_path_takes_the_known_transaction_path() {
+        let (root, _state, _env) = pool_workspace("foreign-noop");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"foreign-noop","root":root.to_string_lossy()}}),
+        );
+        let matcher = empty_matcher();
+        let plain = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c0","method":"replica.claim","params":{
+                "workspaceId":"foreign-noop","operationId":"plain","prefer":0,"createDerived":false}}),
+        );
+        let plain_id = plain["result"]["claimId"].as_str().unwrap().to_string();
+        let (generation, digest) = commit_file(
+            &mut session,
+            "foreign-noop",
+            &plain_id,
+            0,
+            "app.txt",
+            b"app",
+        );
+        let released = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":plain_id}}),
+        );
+        assert_eq!(released["result"]["released"], true, "{released}");
+        let claimed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"foreign-noop","operationId":"op","contract":"invariant",
+                "matcherDigest":matcher,"excludes":[],"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap().to_string();
+        assert_eq!(claimed["result"]["generation"], generation, "{claimed}");
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let begin = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":generation,
+                "desiredManifestDigest":digest,
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        assert_eq!(begin["result"]["mode"], "known", "{begin}");
+        let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"sync.plan","params":{"txnId":txn}}),
+        );
+        assert_eq!(plan["result"]["foreign"], 1, "{plan}");
+        assert_eq!(plan["result"]["ownershipRequired"], false, "{plan}");
+        let page = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pp","method":"sync.planPage","params":{
+                "txnId":txn,"kind":"foreign","offset":0,"limit":10}}),
+        );
+        assert_eq!(page["result"]["items"][0]["path"], "foreign.txt", "{page}");
+        assert_eq!(page["result"]["items"][0]["action"], "delete", "{page}");
+        let plan_digest = plan["result"]["planDigest"].as_str().unwrap().to_string();
+        let committed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"sync.commit","params":{
+                "txnId":txn,"claimId":claim_id,"planDigest":plan_digest}}),
+        );
+        assert!(committed.get("result").is_some(), "{committed}");
+        assert!(!root.join("foreign.txt").exists());
+        let second = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b2","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":generation,
+                "desiredManifestDigest":digest,
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        assert_eq!(second["result"]["mode"], "noop", "{second}");
+    }
+
+    #[test]
+    fn exec_start_sweeps_only_under_the_invariant_contract() {
+        let (root, _state, _env) = pool_workspace("exec-sweep");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-sweep","root":root.to_string_lossy()}}),
+        );
+        let plain = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{
+                "workspaceId":"exec-sweep","operationId":"plain","prefer":0,"createDerived":false}}),
+        );
+        let plain_id = plain["result"]["claimId"].as_str().unwrap().to_string();
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let job = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":"exec-sweep","claimId":plain_id,"argv":["true"]}}),
+        );
+        let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &job_id);
+        assert!(
+            root.join("foreign.txt").exists(),
+            "a plain claim keeps today's verify/repair without a sweep"
+        );
+        let released = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":plain_id}}),
+        );
+        assert_eq!(released["result"]["released"], true, "{released}");
+
+        let matcher = empty_matcher();
+        let invariant = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                "workspaceId":"exec-sweep","operationId":"invariant","prefer":0,"createDerived":false,
+                "contract":"invariant","matcherDigest":matcher,"excludes":[]}}),
+        );
+        let invariant_id = invariant["result"]["claimId"].as_str().unwrap().to_string();
+        let job = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x2","method":"exec.start","params":{
+                "workspaceId":"exec-sweep","claimId":invariant_id,"argv":["true"]}}),
+        );
+        assert!(job.get("result").is_some(), "{job}");
+        assert!(
+            !root.join("foreign.txt").exists(),
+            "an invariant claim establishes the invariant before exec"
+        );
+    }
+
+    #[test]
+    fn previewing_an_unmanaged_root_scans_it_read_only_when_adopt_is_requested() {
+        let (root, state, _env) = pool_workspace("adopt-preview");
+        fs::write(root.join("existing.txt"), b"existing").unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let refused = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"sync.previewBegin","params":{
+                "workspaceId":"adopt-preview","root":root.to_string_lossy(),
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true}}}),
+        );
+        assert_eq!(refused["error"]["code"], "WORKSPACE_UNMANAGED", "{refused}");
+        let adopt = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"sync.previewBegin","params":{
+                "workspaceId":"adopt-preview","root":root.to_string_lossy(),"adopt":true,
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true}}}),
+        );
+        let txn = adopt["result"]["txnId"].as_str().unwrap().to_string();
+        assert_eq!(adopt["result"]["state"], "UNMANAGED", "{adopt}");
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pp","method":"sync.previewPlan","params":{"txnId":txn}}),
+        );
+        assert_eq!(plan["result"]["changes"], 1, "{plan}");
+        assert!(
+            plan["result"]["changes"] == 1,
+            "the preview shows M0 minus M_new: {plan}"
+        );
+        assert!(
+            adopt["result"]["manifestDigest"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("sha256:"),
+            "the preview returns the M0 digest: {adopt}"
+        );
+        assert!(!state.join("adopt-preview/state.json").exists());
+        assert!(root.join("existing.txt").exists());
     }
 
     #[test]

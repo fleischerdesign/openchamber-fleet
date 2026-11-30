@@ -154,6 +154,16 @@
       "code": "NAME_COLLISION",
       "retryable": false,
       "meaning": "two desired names fold to one entry on the destination filesystem"
+    },
+    {
+      "code": "OWNERSHIP_REQUIRED",
+      "retryable": false,
+      "meaning": "the plan would delete or overwrite foreign paths; inspect the list and grant ownership explicitly"
+    },
+    {
+      "code": "ROOT_MISMATCH",
+      "retryable": false,
+      "meaning": "the replica root (dev, ino) differs from the identity recorded in state; the tree was replaced"
     }
   ]
 }

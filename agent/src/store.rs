@@ -641,6 +641,10 @@ mod tests {
                 generation: 1,
                 manifest_digest: referenced_manifest.digest.clone(),
                 policy_digest: None,
+                origin: crate::workspace::Origin::Adopted,
+                ownership: None,
+                policy: None,
+                root_identity: None,
             })
             .unwrap(),
         )

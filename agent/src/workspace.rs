@@ -15,6 +15,64 @@ pub const STATE_DIR_MODE: u32 = 0o700;
 pub const DEFAULT_LEASE_MS: u64 = 300_000;
 pub const REPLICA_STATE_DIR: &str = "replicas";
 
+/// Who owns the non-managed area of a replica root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Fleet created the root (or the derived replica). It owns the whole non-excluded area.
+    Created,
+    /// Fleet took over an existing root with `adopt=true`. It owns the paths it recorded plus
+    /// paths that did not exist; anything else needs a grant.
+    Adopted,
+}
+
+impl Default for Origin {
+    /// A state file written before the ownership fields existed is adopted. That is the safe
+    /// fallback: an unknown root is never treated as wholly owned.
+    fn default() -> Self {
+        Self::Adopted
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// A durable consent to remove or overwrite foreign paths under one compiled matcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipGrant {
+    pub matcher_digest: String,
+    pub foreign_digest: String,
+    pub granted_at: u64,
+}
+
+/// The policy that produced the current committed manifest.
+///
+/// It is stored on every commit so a later sync can tell that an exclusion was removed and an
+/// existing path would be overwritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedPolicy {
+    pub excludes: Vec<String>,
+    pub preserve: Vec<String>,
+    pub delete_managed: bool,
+    pub matcher_digest: String,
+}
+
+pub fn current_root_identity(root: &Path) -> Option<RootIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(root)
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .map(|metadata| RootIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub root: String,
@@ -25,6 +83,18 @@ pub struct WorkspaceState {
     /// missing value only disables the fast no-op path.
     #[serde(default, rename = "policyDigest")]
     pub policy_digest: Option<String>,
+    /// Fleet-created or adopted. A legacy state without this field is adopted.
+    #[serde(default)]
+    pub origin: Origin,
+    /// Durable ownership consent, valid only for its matcher digest and the current root identity.
+    #[serde(default)]
+    pub ownership: Option<OwnershipGrant>,
+    /// The policy that produced the current manifest.
+    #[serde(default)]
+    pub policy: Option<AppliedPolicy>,
+    /// The root `(dev, ino)` recorded at adoption and at every commit. A mismatch is fatal.
+    #[serde(default, rename = "rootIdentity")]
+    pub root_identity: Option<RootIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +125,10 @@ pub struct Replica {
     pub generation: u64,
     pub manifest: Manifest,
     pub policy_digest: Option<String>,
+    pub origin: Origin,
+    pub ownership: Option<OwnershipGrant>,
+    pub policy: Option<AppliedPolicy>,
+    pub root_identity: Option<RootIdentity>,
 }
 
 #[allow(dead_code)]
@@ -127,6 +201,11 @@ impl Replica {
                 generation: 0,
                 manifest: Manifest::empty(),
                 policy_digest: None,
+                // Fleet creates derived replica roots and materializes them from the store.
+                origin: Origin::Created,
+                ownership: None,
+                policy: None,
+                root_identity: None,
             });
         }
         let value: WorkspaceState =
@@ -151,6 +230,10 @@ impl Replica {
             generation: value.generation,
             manifest,
             policy_digest: value.policy_digest,
+            origin: value.origin,
+            ownership: value.ownership,
+            policy: value.policy,
+            root_identity: value.root_identity,
         })
     }
 
@@ -160,6 +243,12 @@ impl Replica {
             generation: self.generation,
             manifest_digest: self.manifest.digest.clone(),
             policy_digest: self.policy_digest.clone(),
+            origin: self.origin,
+            ownership: self.ownership.clone(),
+            policy: self.policy.clone(),
+            root_identity: self
+                .root_identity
+                .or_else(|| current_root_identity(&self.root)),
         }
     }
 
@@ -178,6 +267,11 @@ pub struct Workspace {
     pub recovery: Option<String>,
     /// State at the moment the metadata was read under the registry lock.
     pub state_label: &'static str,
+    pub policy_digest: Option<String>,
+    pub origin: Origin,
+    pub ownership: Option<OwnershipGrant>,
+    pub policy: Option<AppliedPolicy>,
+    pub root_identity: Option<RootIdentity>,
 }
 
 #[allow(dead_code)]
@@ -191,7 +285,11 @@ impl Workspace {
             store: self.state.clone(),
             generation: self.generation,
             manifest: self.manifest.clone(),
-            policy_digest: None,
+            policy_digest: self.policy_digest.clone(),
+            origin: self.origin,
+            ownership: self.ownership.clone(),
+            policy: self.policy.clone(),
+            root_identity: self.root_identity,
         }
     }
 
@@ -670,6 +768,11 @@ pub(crate) fn reload_workspace_unlocked(workspace: &mut Workspace) -> Result<(),
     workspace.manifest =
         serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
             .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
+    workspace.policy_digest = value.policy_digest;
+    workspace.origin = value.origin;
+    workspace.ownership = value.ownership;
+    workspace.policy = value.policy;
+    workspace.root_identity = value.root_identity;
     let stale = recovery_for(&workspace.state, &workspace.state.join("lease.lock"));
     workspace.recovery = if stale { Some("applying".into()) } else { None };
     workspace.state_label = if stale { "RECOVERY" } else { "READY" };
@@ -840,6 +943,11 @@ pub fn open_workspace(
             manifest,
             recovery,
             state_label,
+            policy_digest: value.policy_digest,
+            origin: value.origin,
+            ownership: value.ownership,
+            policy: value.policy,
+            root_identity: value.root_identity,
         });
     }
 
@@ -874,11 +982,21 @@ pub fn open_workspace(
         &manifest.digest,
         &root,
     )?;
+    let origin = if exists {
+        Origin::Adopted
+    } else {
+        Origin::Created
+    };
+    let root_identity = current_root_identity(&root);
     let value = WorkspaceState {
         root: root.to_string_lossy().to_string(),
         generation: 0,
         manifest_digest: manifest.digest.clone(),
         policy_digest: None,
+        origin,
+        ownership: None,
+        policy: None,
+        root_identity,
     };
     // The manifest is published before the state file. A crash between the
     // two leaves an unmanaged root, never a state file without a manifest.
@@ -893,12 +1011,25 @@ pub fn open_workspace(
         manifest,
         recovery: None,
         state_label: "READY",
+        policy_digest: None,
+        origin,
+        ownership: None,
+        policy: None,
+        root_identity,
     })
 }
 
 /// Load a workspace snapshot without creating state, a root or a journal.
 /// An absent state and an absent root produce the empty-base manifest.
-pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String> {
+///
+/// `adopt_preview` scans an unmanaged root read-only and returns the full M0 manifest with state
+/// `UNMANAGED`, so a plan can show what adoption would take over. It never creates a state
+/// directory; an apply still requires `adopt=true`.
+pub fn preview_workspace(
+    id: &str,
+    root_input: &str,
+    adopt_preview: bool,
+) -> Result<Workspace, String> {
     validate_workspace_id(id)?;
     let _lock = registry_lock()?;
     let root = resolve_root(root_input)?;
@@ -909,10 +1040,27 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
     let journal_file = state.join("journal.json");
     if !state_file.exists() {
         if root.exists() {
-            return Err(format!(
-                "WORKSPACE_UNMANAGED {} exists and is not managed; apply with adopt=true to take it over",
-                root.display()
-            ));
+            if !adopt_preview {
+                return Err(format!(
+                    "WORKSPACE_UNMANAGED {} exists and is not managed; apply with adopt=true to take it over",
+                    root.display()
+                ));
+            }
+            let manifest = scan_manifest(&root)?;
+            return Ok(Workspace {
+                id: id.to_string(),
+                root: root.clone(),
+                state,
+                generation: 0,
+                manifest,
+                recovery: None,
+                state_label: "UNMANAGED",
+                policy_digest: None,
+                origin: Origin::Adopted,
+                ownership: None,
+                policy: None,
+                root_identity: current_root_identity(&root),
+            });
         }
         return Ok(Workspace {
             id: id.to_string(),
@@ -922,6 +1070,11 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
             manifest: Manifest::empty(),
             recovery: None,
             state_label: "ABSENT",
+            policy_digest: None,
+            origin: Origin::Created,
+            ownership: None,
+            policy: None,
+            root_identity: None,
         });
     }
     let value: WorkspaceState =
@@ -952,6 +1105,11 @@ pub fn preview_workspace(id: &str, root_input: &str) -> Result<Workspace, String
         manifest,
         recovery,
         state_label,
+        policy_digest: value.policy_digest,
+        origin: value.origin,
+        ownership: value.ownership,
+        policy: value.policy,
+        root_identity: value.root_identity,
     })
 }
 
@@ -1018,6 +1176,7 @@ pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
         }
         Err(error) => return Err(io_message(error)),
     }
+    let root_identity = current_root_identity(&root);
     Ok(Workspace {
         id: id.to_string(),
         root,
@@ -1026,6 +1185,11 @@ pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
         manifest: Manifest::empty(),
         recovery: None,
         state_label: "UNMANAGED",
+        policy_digest: None,
+        origin: Origin::Adopted,
+        ownership: None,
+        policy: None,
+        root_identity,
     })
 }
 
