@@ -115,7 +115,7 @@ The result:
 
 ```json
 {"protocol":{"major":1,"minor":2},
- "agent":{"version":"0.11.7","build":"2026-11-23","installationId":"…","os":"linux","arch":"x86_64"},
+ "agent":{"version":"0.12.0","build":"2026-11-23","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
                  "workspace.replicas":1,"exec":1,"artifact":1,"transfer":1},
  "limits":{"maxFrame":16777216,"maxChunk":1048576,"maxControl":1048576,"maxStreams":32,

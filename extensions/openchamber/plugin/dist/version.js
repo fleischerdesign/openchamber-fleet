@@ -5,5 +5,5 @@
  * keeps working when it is installed without the package root. The release
  * test compares it with package.json and the extension manifest.
  */
-export const FLEET_VERSION = '0.11.7';
+export const FLEET_VERSION = '0.12.0';
 //# sourceMappingURL=version.js.map
