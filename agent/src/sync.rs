@@ -2533,6 +2533,17 @@ mod tests {
         );
         assert_eq!(pre[1].identity, stat::ObjectIdentity::of(&metadata));
         assert_eq!(pre[0].identity, stat::ObjectIdentity::of(&dir_metadata));
+        let serialized = serde_json::to_value(&pre[1]).unwrap();
+        assert_eq!(serialized["type"], "file");
+        assert_eq!(serialized["dev"], metadata.dev());
+        assert_eq!(serialized["ino"], metadata.ino());
+        assert!(serialized.get("birthNs").is_some());
+        assert_eq!(serialized["size"], metadata.len());
+        assert!(serialized.get("mtimeNs").is_some());
+        assert!(
+            serialized.get("ctimeNs").is_none(),
+            "the journal never records ctime"
+        );
 
         let mut replacement = ownership[0].clone();
         replacement.identity.mtime_ns += 1;
