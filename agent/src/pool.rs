@@ -2863,6 +2863,71 @@ mod tests {
     }
 
     #[test]
+    fn claim_verify_uses_the_claim_filtered_manifest() {
+        let base = temp("verify-filtered");
+        let mut ws = workspace(&base);
+        ws.generation = 1;
+        let local_content = b"SOURCE";
+        let keep_content = b"k";
+        let local_digest = format!("sha256:{}", sha256_hex(local_content));
+        let keep_digest = format!("sha256:{}", sha256_hex(keep_content));
+        crate::store::put_blob(&ws.state, &local_digest, local_content).unwrap();
+        crate::store::put_blob(&ws.state, &keep_digest, keep_content).unwrap();
+        let manifest = Manifest::from_entries(vec![
+            Entry {
+                path: "local.cfg".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                size: local_content.len() as u64,
+                mtime_ms: 0,
+                digest: Some(local_digest),
+                link: None,
+            },
+            Entry {
+                path: "k".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                size: keep_content.len() as u64,
+                mtime_ms: 0,
+                digest: Some(keep_digest),
+                link: None,
+            },
+        ])
+        .unwrap();
+        seed_state(&ws, 1, &manifest);
+        fs::write(ws.root.join("local.cfg"), local_content).unwrap();
+        fs::write(ws.root.join("k"), keep_content).unwrap();
+        crate::stat::write(
+            &ws.state.join("stat.json"),
+            &crate::stat::capture(&ws.root, 1, &manifest.digest, &manifest).unwrap(),
+        )
+        .unwrap();
+        // The file is in the committed manifest; an excluded host edit is not drift for the claim.
+        fs::write(ws.root.join("local.cfg"), b"HOST-LOCAL EDIT").unwrap();
+        let state_before = fs::read(ws.state.join("state.json")).unwrap();
+        let manifest_before = fs::read(ws.state.join("manifest.json")).unwrap();
+
+        let mut verify = request("owner");
+        verify.prefer = Some(0);
+        verify.create_derived = false;
+        verify.verify = true;
+        verify.policy = crate::model::Policy {
+            excludes: vec!["local.cfg".into()],
+        };
+        let handle = claim(&ws, &verify, load_policy(&ws)).unwrap();
+        assert!(handle.verified);
+        assert_eq!(
+            fs::read(ws.root.join("local.cfg")).unwrap(),
+            b"HOST-LOCAL EDIT",
+            "an excluded host edit must not be repaired from the store"
+        );
+        assert_eq!(handle.generation, 1);
+        assert_eq!(handle.manifest_digest, manifest.digest);
+        assert_eq!(fs::read(ws.state.join("state.json")).unwrap(), state_before);
+        assert_eq!(fs::read(ws.state.join("manifest.json")).unwrap(), manifest_before);
+    }
+
+    #[test]
     fn repair_keeps_mtime_monotonic() {
         let base = temp("mtime");
         let mut ws = workspace(&base);

@@ -149,14 +149,21 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     const source = sourceTree(name, { 'local.cfg': 'SOURCE\n', k: 'k\n' });
     const client = await connectProcess(binary);
     try {
+      // Sync without the exclusion so `local.cfg` really is in the committed manifest. A sync
+      // that already excluded it would prove nothing about the claim's verification filter.
       const applied = await syncWorkspace(client, {
         workspaceId: name,
         source,
         root,
-        excludes: ['local.cfg'],
+        excludes: [],
         mode: 'apply',
       });
+      assert.ok(
+        readManifest(name).entries.some((entry) => entry.path === 'local.cfg'),
+        'the committed manifest contains local.cfg before the host edit',
+      );
       fs.writeFileSync(path.join(root, 'local.cfg'), 'HOST-LOCAL EDIT\n');
+      const before = stateBytes(name);
       await openWorkspace(client, name, root);
       const matcherDigest = await compileMatcherDigest(client, ['local.cfg']);
       const claim = await acquireClaim(client, {
@@ -173,10 +180,11 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         assert.equal(
           fs.readFileSync(path.join(root, 'local.cfg'), 'utf8'),
           'HOST-LOCAL EDIT\n',
-          'an excluded host edit is not drift',
+          'an excluded host edit is not drift and is not repaired from the store',
         );
         assert.equal(claim.generation, applied.generation);
         assert.equal(claim.manifestDigest, applied.manifestDigest);
+        assert.deepEqual(stateBytes(name), before, 'the generation and manifest do not change');
         assert.equal(readState(name).generation, applied.generation);
         assert.equal(readManifest(name).digest, applied.manifestDigest);
       } finally {
