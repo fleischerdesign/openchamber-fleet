@@ -521,6 +521,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
             baseGeneration: claim.generation,
             desiredManifestDigest,
             policy,
+            verifyOnly: true,
         }));
         const mode = begin.mode ?? 'entries';
         if (mode === 'noop') {
@@ -534,7 +535,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
         }
         txnId = begin.txnId;
         if (mode === 'entries') {
-            throw new AgentError('STORE_CORRUPT', `replica ${claim.replicaId} does not have manifest ${desiredManifestDigest} in its store`, false, { replicaId: claim.replicaId, desiredManifestDigest });
+            throw new AgentError('SYNC_REQUIRED', `replica ${claim.replicaId} cannot materialize ${desiredManifestDigest} without a source; run a full sync once so the manifest is published`, false, { replicaId: claim.replicaId, desiredManifestDigest });
         }
         const plan = (await client.request('sync.plan', {
             txnId,
