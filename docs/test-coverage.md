@@ -121,13 +121,16 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | Legacy state defaults to adopted | INV-05 | `agent/src/sync.rs` tests |
 | Path-based classification: recycled inode, hardlink, rename | INV-06 | `agent/src/sync.rs` tests |
 | Stat-cache independence of ownership classification | INV-07 | `agent/src/sync.rs` tests |
-| Folded alias is never deleted | INV-08 | `agent/src/sync.rs` tests |
-| Name probe, `NAME_COLLISION`, exact `Foo`/`foo` | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs` tests |
+| Folded alias is never deleted; alias children match managed names | INV-08 | `agent/src/sync.rs` tests |
+| Name probe, `NAME_COLLISION`, exact `Foo`/`foo`, preview hint vs claim probe | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/v1/protocol.test.js` |
 | File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
-| Pure sweep, replaced target, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
-| Invariant claim, foreign noop, exec sweep, default claim, adopt preview | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
+| Pure sweep deepest-first, replaced delete vs overwrite, retained directory, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
+| Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
 | Root identity mismatch | INV-13 | `agent/src/sync.rs` tests |
 | `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
+| Non-UTF-8, special file and non-preserving rejection | INV-15 | `agent/src/sync.rs` tests |
+| Full NFD and case folding | INV-16 | `agent/src/probe.rs` tests |
+| Legacy lease keeps the file and succeeds without a sweep | INV-17 | `agent/src/session.rs` test, `test/v1/invariant.test.js` |
 | One lease cannot start two jobs | EXEC-09 | `test/v1/protocol.test.js` |
 | Lock loss stops supervisor claims | HOST-10 | `test/unit/supervisor.test.js` |
 | Boolean false is an opt-out, not consent | CLI-04 | `test/unit/cli.test.js` |

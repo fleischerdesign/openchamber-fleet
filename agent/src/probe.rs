@@ -5,8 +5,8 @@
 //! `(device, inode)` per process and uses them to reject name collisions before a journal is
 //! written and to recognise a disk name as an alias of a managed sibling.
 //!
-//! A preview never writes: it reads the cached value, or conservatively assumes a folding
-//! filesystem. A plan under a claim may probe.
+//! A preview never writes: it reads the cached value, or treats names as exact when the root has
+//! not been probed in this process. A plan under a claim may probe.
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 /// Name semantics of one filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +42,10 @@ impl FsProbe {
         }
     }
 
-    #[cfg(test)]
+    /// The result when no probe is cached and the caller may not write.
+    ///
+    /// A read-only preview treats the filesystem as exact; the claim-time probe is authoritative.
+    /// Assuming folding here would reject a legitimate exact-filesystem plan.
     pub fn exact() -> Self {
         Self {
             case_insensitive: false,
@@ -89,22 +93,26 @@ pub fn probe_root(root: &Path) -> FsProbe {
     value
 }
 
-/// The cached probe for a read-only caller, or the conservative result when the root has not been
-/// probed in this process.
-pub fn cached_or_folding(root: &Path) -> FsProbe {
+/// The cached probe for a read-only caller, or an exact result when the root has not been probed in
+/// this process.
+///
+/// A read-only preview must not write and cannot probe. It uses a known answer when one exists and
+/// otherwise treats names as exact: the collision result is then only a hint, and the probe under
+/// the claim stays authoritative before any apply.
+pub fn cached_or_exact(root: &Path) -> FsProbe {
     #[cfg(test)]
     if let Some(value) = test_override() {
         return value;
     }
     let Some(key) = root_identity(root) else {
-        return FsProbe::folding();
+        return FsProbe::exact();
     };
     cache()
         .lock()
         .expect("probe cache")
         .get(&key)
         .copied()
-        .unwrap_or_else(FsProbe::folding)
+        .unwrap_or_else(FsProbe::exact)
 }
 
 fn run_probe(root: &Path) -> FsProbe {
@@ -160,176 +168,46 @@ fn unique_stamp() -> String {
 }
 
 /// Fold a name the way the filesystem folds it. An exact filesystem returns the name unchanged.
+///
+/// The fold is full Unicode NFD (when the filesystem normalizes), full default case folding (when
+/// it ignores case), then NFD again so a case fold that produces precomposed characters is
+/// decomposed too. It may be coarser than the filesystem's own fold; a coarser fold is safe,
+/// because an alias is kept and a false collision is refused rather than applied.
 pub fn fold_name(name: &str, probe: &FsProbe) -> String {
-    let mut value = if probe.normalization_insensitive {
-        canonical_decompose(name)
-    } else {
-        name.to_string()
-    };
+    let mut value = name.to_string();
+    if probe.normalization_insensitive {
+        value = canonical_decompose(&value);
+    }
     if probe.case_insensitive {
-        value = value.to_lowercase();
+        value = caseless::default_case_fold_str(&value);
+    }
+    if probe.normalization_insensitive {
+        value = canonical_decompose(&value);
     }
     value
 }
 
 /// The property that makes two different spellings collide, if one does on this filesystem.
+///
+/// A pair that differs only by decomposition is `normalization`; a pair that differs in case is
+/// `case`. Normalization is classified first.
 pub fn fold_kind(left: &str, right: &str, probe: &FsProbe) -> Option<&'static str> {
     if left == right || !probe.folds() {
         return None;
     }
-    if probe.case_insensitive && left.to_lowercase() == right.to_lowercase() {
-        return Some("case");
-    }
     if probe.normalization_insensitive && canonical_decompose(left) == canonical_decompose(right) {
         return Some("normalization");
     }
-    if probe.case_insensitive
-        && probe.normalization_insensitive
-        && fold_name(left, probe) == fold_name(right, probe)
-    {
+    if probe.case_insensitive && fold_name(left, probe) == fold_name(right, probe) {
         return Some("case");
     }
     None
 }
 
-/// Canonical decomposition for the range this agent can meet in practice.
-///
-/// The protocol never requires a full Unicode database. Folding precomposed Latin letters is what
-/// separates an NFC spelling from an NFD spelling; characters outside the table are compared
-/// unchanged, so an unknown pair is never folded into a false collision.
+/// Full canonical decomposition (NFD). The protocol does not require a fixed Unicode version; a
+/// coarser fold can only keep an alias or refuse a pair, never delete a file that should stay.
 pub fn canonical_decompose(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
-        match decomposition(character) {
-            Some(value) => out.push_str(value),
-            None => out.push(character),
-        }
-    }
-    out
-}
-
-fn decomposition(character: char) -> Option<&'static str> {
-    Some(match character {
-        // Latin-1 Supplement.
-        '\u{c0}' => "A\u{300}",
-        '\u{c1}' => "A\u{301}",
-        '\u{c2}' => "A\u{302}",
-        '\u{c3}' => "A\u{303}",
-        '\u{c4}' => "A\u{308}",
-        '\u{c5}' => "A\u{30a}",
-        '\u{c7}' => "C\u{327}",
-        '\u{c8}' => "E\u{300}",
-        '\u{c9}' => "E\u{301}",
-        '\u{ca}' => "E\u{302}",
-        '\u{cb}' => "E\u{308}",
-        '\u{cc}' => "I\u{300}",
-        '\u{cd}' => "I\u{301}",
-        '\u{ce}' => "I\u{302}",
-        '\u{cf}' => "I\u{308}",
-        '\u{d1}' => "N\u{303}",
-        '\u{d2}' => "O\u{300}",
-        '\u{d3}' => "O\u{301}",
-        '\u{d4}' => "O\u{302}",
-        '\u{d5}' => "O\u{303}",
-        '\u{d6}' => "O\u{308}",
-        '\u{d9}' => "U\u{300}",
-        '\u{da}' => "U\u{301}",
-        '\u{db}' => "U\u{302}",
-        '\u{dc}' => "U\u{308}",
-        '\u{dd}' => "Y\u{301}",
-        '\u{e0}' => "a\u{300}",
-        '\u{e1}' => "a\u{301}",
-        '\u{e2}' => "a\u{302}",
-        '\u{e3}' => "a\u{303}",
-        '\u{e4}' => "a\u{308}",
-        '\u{e5}' => "a\u{30a}",
-        '\u{e7}' => "c\u{327}",
-        '\u{e8}' => "e\u{300}",
-        '\u{e9}' => "e\u{301}",
-        '\u{ea}' => "e\u{302}",
-        '\u{eb}' => "e\u{308}",
-        '\u{ec}' => "i\u{300}",
-        '\u{ed}' => "i\u{301}",
-        '\u{ee}' => "i\u{302}",
-        '\u{ef}' => "i\u{308}",
-        '\u{f1}' => "n\u{303}",
-        '\u{f2}' => "o\u{300}",
-        '\u{f3}' => "o\u{301}",
-        '\u{f4}' => "o\u{302}",
-        '\u{f5}' => "o\u{303}",
-        '\u{f6}' => "o\u{308}",
-        '\u{f9}' => "u\u{300}",
-        '\u{fa}' => "u\u{301}",
-        '\u{fb}' => "u\u{302}",
-        '\u{fc}' => "u\u{308}",
-        '\u{fd}' => "y\u{301}",
-        '\u{ff}' => "y\u{308}",
-        // Common Latin Extended-A letters.
-        '\u{100}' => "A\u{304}",
-        '\u{101}' => "a\u{304}",
-        '\u{102}' => "A\u{306}",
-        '\u{103}' => "a\u{306}",
-        '\u{104}' => "A\u{328}",
-        '\u{105}' => "a\u{328}",
-        '\u{106}' => "C\u{301}",
-        '\u{107}' => "c\u{301}",
-        '\u{10c}' => "C\u{30c}",
-        '\u{10d}' => "c\u{30c}",
-        '\u{10e}' => "D\u{30c}",
-        '\u{10f}' => "d\u{30c}",
-        '\u{112}' => "E\u{304}",
-        '\u{113}' => "e\u{304}",
-        '\u{116}' => "E\u{307}",
-        '\u{117}' => "e\u{307}",
-        '\u{118}' => "E\u{328}",
-        '\u{119}' => "e\u{328}",
-        '\u{11a}' => "E\u{30c}",
-        '\u{11b}' => "e\u{30c}",
-        '\u{11e}' => "G\u{306}",
-        '\u{11f}' => "g\u{306}",
-        '\u{12a}' => "I\u{304}",
-        '\u{12b}' => "i\u{304}",
-        '\u{12e}' => "I\u{328}",
-        '\u{12f}' => "i\u{328}",
-        '\u{130}' => "I\u{307}",
-        '\u{136}' => "K\u{30c}",
-        '\u{137}' => "k\u{30c}",
-        '\u{139}' => "L\u{301}",
-        '\u{13a}' => "l\u{301}",
-        '\u{13d}' => "L\u{30c}",
-        '\u{13e}' => "l\u{30c}",
-        '\u{143}' => "N\u{301}",
-        '\u{144}' => "n\u{301}",
-        '\u{147}' => "N\u{30c}",
-        '\u{148}' => "n\u{30c}",
-        '\u{14c}' => "O\u{304}",
-        '\u{14d}' => "o\u{304}",
-        '\u{150}' => "O\u{30b}",
-        '\u{151}' => "o\u{30b}",
-        '\u{154}' => "R\u{301}",
-        '\u{155}' => "r\u{301}",
-        '\u{158}' => "R\u{30c}",
-        '\u{159}' => "r\u{30c}",
-        '\u{15a}' => "S\u{301}",
-        '\u{15b}' => "s\u{301}",
-        '\u{15e}' => "S\u{30c}",
-        '\u{15f}' => "s\u{30c}",
-        '\u{162}' => "T\u{30c}",
-        '\u{163}' => "t\u{30c}",
-        '\u{16a}' => "U\u{304}",
-        '\u{16b}' => "u\u{304}",
-        '\u{16e}' => "U\u{30a}",
-        '\u{16f}' => "u\u{30a}",
-        '\u{170}' => "U\u{30b}",
-        '\u{171}' => "u\u{30b}",
-        '\u{179}' => "Y\u{301}",
-        '\u{17a}' => "y\u{301}",
-        '\u{17b}' => "Z\u{301}",
-        '\u{17c}' => "z\u{301}",
-        '\u{17d}' => "Z\u{30c}",
-        '\u{17e}' => "z\u{30c}",
-        _ => return None,
-    })
+    text.nfd().collect()
 }
 
 #[cfg(test)]
@@ -400,6 +278,32 @@ mod tests {
         );
         assert_eq!(fold_kind("\u{c9}", "\u{e9}", &probe), None);
         assert_eq!(canonical_decompose("\u{e9}"), "e\u{301}");
+        assert_eq!(fold_name("\u{e9}", &probe), fold_name("e\u{301}", &probe));
+    }
+
+    #[test]
+    fn full_case_folding_recognises_ss_and_sigma_as_case_aliases() {
+        let probe = FsProbe {
+            case_insensitive: true,
+            normalization_insensitive: true,
+            preserving: true,
+        };
+        assert_eq!(fold_kind("\u{df}", "ss", &probe), Some("case"));
+        assert_eq!(fold_kind("\u{3a3}", "\u{3c3}", &probe), Some("case"));
+        assert_eq!(fold_kind("\u{3a3}", "\u{3c2}", &probe), Some("case"));
+        assert_eq!(
+            fold_name("\u{df}", &probe),
+            fold_name("ss", &probe),
+            "case folding is full, not simple"
+        );
+    }
+
+    #[test]
+    fn an_exact_filesystem_never_folds() {
+        let probe = FsProbe::exact();
+        assert_eq!(fold_kind("\u{e9}", "e\u{301}", &probe), None);
+        assert_eq!(fold_kind("\u{df}", "ss", &probe), None);
+        assert_eq!(fold_name("\u{3a3}", &probe), "\u{3a3}");
     }
 
     #[test]

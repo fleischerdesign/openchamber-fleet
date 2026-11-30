@@ -176,21 +176,34 @@ A legacy state without those fields is adopted: an unknown root is never treated
   `OWNERSHIP_REQUIRED` while the transaction is still `planned`; the list is paged through
   `sync.planPage kind:"foreign"`. A grant is durable per matcher digest.
 - One **establish invariant** path verifies, repairs and sweeps. It runs from commit/finish
-  (including the empty-plan branch), from an invariant no-op/`verifyOnly` begin (a no-op is only
-  allowed when the ownership set is empty), and from `exec.start` under an invariant claim that is
-  not marked synced. A plain claim and the legacy lease keep today's verify/repair without a sweep.
+  (including the empty-plan branch) and from an invariant no-op/`verifyOnly` begin (a no-op is only
+  allowed when the ownership set is empty), and from `exec.start` under an invariant claim that has
+  not established the invariant under that claim yet. `ever_synced` is set by a commit, a no-op or
+  an exec-start establish and is never cleared by an exec or abort; a later exec after a command
+  verifies/repairs without sweeping, so it keeps the command's output. A plain claim and the legacy
+  lease keep today's verify/repair without a sweep and never require a grant.
 - Apply runs one delete pass first — managed deletes, sweep entries and type-changing updates,
   deepest path first — then directories parents-first, then files and symlinks. File→directory,
   directory→file and file/symlink transitions therefore complete instead of returning
   `UNSUPPORTED_METADATA` or writing into a stale type. A pure sweep keeps the generation; a
   manifest change bumps it. Per-entry sweep conflicts (`changed`, `enotempty`, `eacces`, `mount`)
-  are reported as `sweepSkipped`, never an abort. The sweep never enters an excluded directory and
-  retains a mount point.
+  are reported as `sweepSkipped`, never an abort. A foreign directory is a delete only when no
+  excluded, preserved, aliased, mounted or still-managed content remains below it; otherwise it is
+  retained with reason `content`. A replaced ownership `overwrite` fails the commit with
+  `PLAN_MISMATCH` instead of writing over the replacement; a replaced `delete` is skipped. The
+  sweep never enters an excluded directory and retains a mount point.
+- A non-UTF-8 name or special file outside an excluded/preserved subtree is `UNSUPPORTED_METADATA`
+  with `{path, reason}`. A destination that rewrites names without folding is
+  `UNSUPPORTED_METADATA` with `{reason:"non-preserving"}` before the plan, because the invariant
+  cannot be established.
 - Before a plan under a claim the agent probes the destination once per `(dev, ino)` per process
   for case folding, Unicode normalization folding and byte-preserving `readdir`. A read-only
-  preview uses the cached result or conservatively assumes a folding filesystem. Two new names in
-  one directory that fold together are `NAME_COLLISION` before any journal is written; a disk name
-  that folds to a managed sibling is an alias and is kept.
+  preview uses a cached result or treats names as exact; its collision is a hint and the claim-time
+  probe is authoritative. Two new names in one directory that fold together are `NAME_COLLISION`
+  before any journal is written; a disk name that folds to a managed sibling is an alias and is
+  kept, and a directory alias is entered under the managed spelling so its children are compared
+  with the managed names. Folding uses full NFD, full default case folding and NFD again, using
+  only the insensitivities the probe reported.
 - A recorded root identity that no longer matches the current root is `ROOT_MISMATCH` before
   `applying`; the state and journal are kept, never wiped.
 
@@ -365,8 +378,9 @@ The phase-2 controller uses `replica.claim` and carries `claimId` through sync a
 contract stays additive: an old controller that sends neither `claimId` nor
 `desiredManifestDigest` still gets the legacy replica-0 lease, `entries` sync and
 `leaseId`/`expectedGeneration` exec. A controller that sends no claim contract gets `claim`, which
-keeps today's verify/repair and commit sweep; `workspace.invariant@1` is advertised and read by the
-controller, never required. The controller likewise keeps a legacy branch for an old agent:
+keeps today's verify/repair without a sweep or an ownership grant; `workspace.invariant@1` is
+advertised and read by the controller, never required. The controller likewise keeps a legacy
+branch for an old agent:
 `workspace.replicas` absent means `workspace.lease`, replica 0, empty claim manifest and no new
 fields. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'`,
 `FLEET_AGENT_PREV_BIN=<v0.12 binary>` and the old-agent pool test remain hard acceptance gates.
@@ -456,13 +470,17 @@ fields. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'`,
   validates foreground/background output shapes; `test/unit/background.test.js` logs failed unpins.
 - Ownership and the invariant: `agent/src/ownership.rs` and `agent/src/sync.rs` cover adopt M0
   consent, a post-adopt foreign path, the durable grant, policy-removal overwrites, conservative
-  missing policy, inode-independent classification, hardlinks, renames, aliases, the name probe,
-  name collisions, one-pass type transitions, the pure sweep, resume idempotency, a replaced plan
-  target, excluded directories, mount retention and the 100-path error truncation.
-  `agent/src/session.rs` covers the invariant claim contract, a foreign no-op taking the known
-  path, exec sweeping only under invariant, and the adopt preview. `test/v1/invariant.test.js`
-  covers the controller's plan/ungranted/granted/noop/never flow; `test/unit/cli.test.js` covers
-  `fleet workspaces own` without and with `--yes`.
+  missing policy, inode-independent classification, hardlinks, renames, aliases, alias children,
+  the name probe, name collisions, full NFD/case folding, one-pass type transitions, the pure
+  sweep, resume idempotency, a replaced delete vs a replaced overwrite, excluded directories,
+  retained-directory content, mount retention, non-UTF-8/special/non-preserving refusals and the
+  100-path error truncation. `agent/src/session.rs` covers the invariant claim contract, a foreign
+  no-op taking the known path, exec sweeping only under invariant and only before `ever_synced`,
+  the legacy lease/claim no-sweep flow, preview collisions on an exact vs insensitive probe, and
+  the adopt preview. `test/v1/invariant.test.js` covers the controller's
+  plan/ungranted/granted/noop/never flow and the raw legacy lease flow;
+  `test/v1/protocol.test.js` covers a case-exact plan and apply of `Makefile` + `makefile`;
+  `test/unit/cli.test.js` covers `fleet workspaces own` without and with `--yes`.
 - Same-replica exclusion and derived heal: `test/v1/pin-lifecycle.test.js` covers a same-replica
   `never` job and foreground `sync:"never"` with an excluded local file, plus a never-synced empty
   workspace. `agent/src/pool.rs` and `test/v1/pool.test.js` cover a corrupt stat cache keeping a

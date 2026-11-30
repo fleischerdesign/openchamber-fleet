@@ -306,9 +306,12 @@ any replica.
 deletes or overwrites them. `fleet_sync` has a `grantOwnership` flag, and `fleet workspaces own`
 plans, lists and then grants with `--yes`. The grant is durable per compiled matcher: later foreign
 paths under the same excludes are covered, while a different exclusion set needs a new consent. A
-policy change whose ownership set is empty needs no grant. Excluded, preserved and mount paths are
-never swept, and a path that changes between the plan and the commit is reported as
-`sweepSkipped` instead of being deleted.
+policy change whose ownership set is empty needs no grant. Only the invariant contract consults
+this: a plain claim or a legacy lease never sweeps and never asks for a grant. Excluded, preserved
+and mount paths are never swept, and a directory that still holds retained content is reported as
+retained instead of being scheduled for deletion. A delete path that changes between the plan and
+the commit is reported as `sweepSkipped`; an ownership overwrite that was replaced fails the commit
+with `PLAN_MISMATCH` instead of writing over the replacement.
 
 ## Replica root
 

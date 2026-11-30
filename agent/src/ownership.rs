@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 #[cfg(test)]
@@ -23,6 +24,27 @@ use sha2::{Digest, Sha256};
 use crate::model::{CompiledPolicy, Entry, Manifest, Policy};
 use crate::probe::{self, FsProbe};
 use crate::workspace::{AppliedPolicy, Origin};
+
+/// A scan failure. Most are I/O; an entry that cannot be represented in a manifest is
+/// `UNSUPPORTED_METADATA` with its path and reason.
+#[derive(Debug)]
+pub enum ScanError {
+    Io(String),
+    Unsupported { path: String, reason: &'static str },
+}
+
+impl ScanError {
+    fn io(error: impl std::fmt::Display) -> Self {
+        Self::Io(error.to_string())
+    }
+
+    fn unsupported(path: impl Into<String>, reason: &'static str) -> Self {
+        Self::Unsupported {
+            path: path.into(),
+            reason,
+        }
+    }
+}
 
 /// One path a plan would remove or overwrite. `docs` call this the ownership set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +109,7 @@ pub struct ScanInput<'a> {
 }
 
 /// Classify the disk against the previous and desired manifests.
-pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, String> {
+pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, ScanError> {
     let previous_compiled = match input.previous_policy {
         Some(policy) => Some(
             Policy {
@@ -95,7 +117,8 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, String> {
                 preserve: policy.preserve.clone(),
                 delete_managed: policy.delete_managed,
             }
-            .compile()?,
+            .compile()
+            .map_err(ScanError::io)?,
         ),
         None => None,
     };
@@ -115,8 +138,8 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, String> {
     let mut managed_paths = previous_paths.clone();
     managed_paths.extend(desired_by_path.keys().copied());
 
-    // Names per directory, for alias detection. A disk name that folds to a managed sibling is
-    // the same entry on this filesystem and is never deleted.
+    // Names per logical directory, for alias detection. A disk name that folds to a managed
+    // sibling is the same entry on this filesystem and is never deleted.
     let mut managed_names: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for path in &managed_paths {
         let (parent, name) = match path.rsplit_once('/') {
@@ -125,9 +148,30 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, String> {
         };
         managed_names.entry(parent).or_default().push((name, *path));
     }
+    // A managed path implies its parent directories even when the manifest omits a directory
+    // entry. They take part in alias detection only, so a folded parent spelling is never treated
+    // as a foreign directory holding managed content.
+    let mut implied_directories: HashSet<&str> = HashSet::new();
+    for path in &managed_paths {
+        let mut prefix = *path;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            implied_directories.insert(parent);
+            prefix = parent;
+        }
+    }
+    for directory in implied_directories {
+        if managed_paths.contains(directory) {
+            continue;
+        }
+        let (parent, name) = directory.rsplit_once('/').unwrap_or(("", directory));
+        managed_names
+            .entry(parent)
+            .or_default()
+            .push((name, directory));
+    }
 
     let root_metadata = fs::metadata(input.root)
-        .map_err(|error| format!("cannot stat the replica root: {error}"))?;
+        .map_err(|error| ScanError::io(format!("cannot stat the replica root: {error}")))?;
     let root_dev = root_metadata.dev();
     let mut entries = Vec::new();
     let mut required = false;
@@ -158,11 +202,18 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, String> {
     })
 }
 
+/// Walk one directory. `disk_dir` is where the entries are read; `logical_dir` is the manifest
+/// prefix they are compared under. The two differ for an alias of a managed directory, where a
+/// disk spelling such as `dir` maps to the managed prefix `Dir`.
+///
+/// Returns whether any content below this directory stays (excluded, preserved, aliased, mounted,
+/// managed and still desired, or kept by its own retained descendant). A parent directory can be
+/// removed only when this is false.
 #[allow(clippy::too_many_arguments)]
 fn walk(
     input: &ScanInput<'_>,
-    root: &Path,
-    relative_dir: &str,
+    disk_dir: &Path,
+    logical_dir: &str,
     root_dev: u64,
     previous_paths: &HashSet<&str>,
     desired_by_path: &HashMap<&str, &Entry>,
@@ -172,132 +223,156 @@ fn walk(
     entries: &mut Vec<OwnershipEntry>,
     required: &mut bool,
     retained: &mut Vec<RetainedEntry>,
-) -> Result<(), String> {
-    let directory = if relative_dir.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(relative_dir)
-    };
+) -> Result<bool, ScanError> {
     #[cfg(test)]
     SWEEP_READ_DIRS.with(|count| count.set(count.get() + 1));
-    let mut children: Vec<_> = fs::read_dir(&directory)
-        .map_err(|error| format!("cannot read {}: {error}", directory.display()))?
+    let mut children: Vec<_> = fs::read_dir(disk_dir)
+        .map_err(|error| ScanError::io(format!("cannot read {}: {error}", disk_dir.display())))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+        .map_err(ScanError::io)?;
     children.sort_by_key(|entry| entry.file_name());
 
+    let mut retained_below = false;
     for child in children {
         let name = child.file_name();
-        let Some(name) = name.to_str() else {
-            // A name outside UTF-8 cannot be represented in a manifest; retain it.
-            continue;
-        };
-        if name.starts_with(".fleet-probe-") {
-            continue;
-        }
-        let relative = if relative_dir.is_empty() {
-            name.to_string()
-        } else {
-            format!("{relative_dir}/{name}")
-        };
-        let metadata = match fs::symlink_metadata(child.path()) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        let kind = entry_type(&metadata);
-        let is_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
-        let managed = managed_paths.contains(relative.as_str());
-        let desired = desired_by_path.get(relative.as_str()).copied();
-
-        if managed {
-            if desired.is_some() {
-                if !previous_paths.contains(relative.as_str()) {
-                    let escalation = removal_suspicion(
-                        &relative,
-                        is_dir,
-                        previous_policy,
-                        input.previous_policy_digest,
-                        input.current_policy_digest,
-                        input.policy,
-                    );
-                    entries.push(OwnershipEntry {
-                        path: relative.clone(),
-                        kind: kind.into(),
-                        action: "overwrite".into(),
-                        dev: metadata.dev(),
-                        ino: metadata.ino(),
-                    });
-                    if input.origin == Origin::Adopted || escalation {
-                        *required = true;
-                    }
-                }
-            }
-            if is_dir
-                && !input.policy.is_excluded(&relative, true)
-                && !input.policy.is_preserved(&relative, true)
-            {
-                if let Some(mount) = mount_reason(&child.path(), &metadata, root_dev) {
-                    retained.push(RetainedEntry {
-                        path: relative,
-                        reason: mount,
-                    });
-                    continue;
-                }
-                walk(
-                    input,
-                    root,
-                    &relative,
-                    root_dev,
-                    previous_paths,
-                    desired_by_path,
-                    managed_paths,
-                    managed_names,
-                    previous_policy,
-                    entries,
-                    required,
-                    retained,
-                )?;
-            }
-            continue;
-        }
-
-        if input.policy.is_excluded(&relative, is_dir)
-            || input.policy.is_preserved(&relative, is_dir)
-        {
-            // Never delete and never enter an excluded or preserved subtree.
-            continue;
-        }
-        if is_alias(name, relative_dir, managed_names, input.probe) {
-            // A different spelling of a managed sibling. It is the same entry; keep it.
-            continue;
-        }
-        if is_dir {
-            if let Some(mount) = mount_reason(&child.path(), &metadata, root_dev) {
-                retained.push(RetainedEntry {
-                    path: relative,
-                    reason: mount,
-                });
+        if let Some(name) = name.to_str() {
+            if name.starts_with(".fleet-probe-") {
                 continue;
             }
         }
-        entries.push(OwnershipEntry {
-            path: relative.clone(),
-            kind: kind.into(),
-            action: "delete".into(),
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        });
-        // A sweep delete is not an exclusion removal: there is no path the new manifest writes.
-        // A created replica owns it; an adopted replica needs a grant.
-        if input.origin == Origin::Adopted {
-            *required = true;
+        let relative = match name.to_str() {
+            Some(name) if logical_dir.is_empty() => name.to_string(),
+            Some(name) => format!("{logical_dir}/{name}"),
+            None => {
+                // A name outside UTF-8 cannot be represented in a manifest. Refuse loudly instead
+                // of silently keeping or deleting it.
+                let lossy = String::from_utf8_lossy(name.as_bytes());
+                let path = if logical_dir.is_empty() {
+                    lossy.into_owned()
+                } else {
+                    format!("{logical_dir}/{lossy}")
+                };
+                return Err(ScanError::unsupported(path, "non-utf8"));
+            }
+        };
+        let target = child.path();
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ScanError::io(error)),
+        };
+        let kind = entry_type(&metadata);
+        let is_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
+        let excluded = input.policy.is_excluded(&relative, is_dir)
+            || input.policy.is_preserved(&relative, is_dir);
+        if excluded {
+            // Never delete and never enter an excluded or preserved subtree. It keeps its parent.
+            retained_below = true;
+            continue;
+        }
+        if kind == "other" {
+            // A FIFO, socket, device or similar cannot be represented in a manifest. Refuse
+            // loudly rather than deleting it as foreign.
+            return Err(ScanError::unsupported(relative, "special-file"));
+        }
+        let child_retains = if managed_paths.contains(relative.as_str()) {
+            walk_managed(
+                input,
+                &target,
+                &relative,
+                root_dev,
+                previous_paths,
+                desired_by_path,
+                managed_paths,
+                managed_names,
+                previous_policy,
+                entries,
+                required,
+                retained,
+                &metadata,
+                kind,
+                is_dir,
+            )?
+        } else {
+            walk_foreign(
+                input,
+                name.as_os_str(),
+                &target,
+                &relative,
+                logical_dir,
+                root_dev,
+                previous_paths,
+                desired_by_path,
+                managed_paths,
+                managed_names,
+                previous_policy,
+                entries,
+                required,
+                retained,
+                &metadata,
+                kind,
+                is_dir,
+            )?
+        };
+        retained_below |= child_retains;
+    }
+    Ok(retained_below)
+}
+
+/// One managed path. A managed directory may still contain foreign children, so recursion happens
+/// even when the directory itself is kept; the return value says whether the path stays.
+#[allow(clippy::too_many_arguments)]
+fn walk_managed(
+    input: &ScanInput<'_>,
+    target: &Path,
+    relative: &str,
+    root_dev: u64,
+    previous_paths: &HashSet<&str>,
+    desired_by_path: &HashMap<&str, &Entry>,
+    managed_paths: &HashSet<&str>,
+    managed_names: &HashMap<&str, Vec<(&str, &str)>>,
+    previous_policy: Option<&CompiledPolicy>,
+    entries: &mut Vec<OwnershipEntry>,
+    required: &mut bool,
+    retained: &mut Vec<RetainedEntry>,
+    metadata: &fs::Metadata,
+    kind: &'static str,
+    is_dir: bool,
+) -> Result<bool, ScanError> {
+    let desired = desired_by_path.get(relative).copied();
+    if let Some(_desired) = desired {
+        if !previous_paths.contains(relative) {
+            let escalation = removal_suspicion(
+                relative,
+                is_dir,
+                previous_policy,
+                input.previous_policy_digest,
+                input.current_policy_digest,
+                input.policy,
+            );
+            entries.push(OwnershipEntry {
+                path: relative.to_string(),
+                kind: kind.into(),
+                action: "overwrite".into(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            });
+            if input.origin == Origin::Adopted || escalation {
+                *required = true;
+            }
         }
         if is_dir {
+            if let Some(mount) = mount_reason(target, metadata, root_dev) {
+                retained.push(RetainedEntry {
+                    path: relative.to_string(),
+                    reason: mount,
+                });
+                return Ok(true);
+            }
             walk(
                 input,
-                root,
-                &relative,
+                target,
+                relative,
                 root_dev,
                 previous_paths,
                 desired_by_path,
@@ -309,8 +384,135 @@ fn walk(
                 retained,
             )?;
         }
+        // The path is in M_new and stays.
+        return Ok(true);
     }
-    Ok(())
+
+    if !input.policy.delete_managed {
+        // A managed path outside M_new is kept, and never cleaned, when managed deletes are off.
+        return Ok(true);
+    }
+    if is_dir {
+        if let Some(mount) = mount_reason(target, metadata, root_dev) {
+            retained.push(RetainedEntry {
+                path: relative.to_string(),
+                reason: mount,
+            });
+            return Ok(true);
+        }
+        return walk(
+            input,
+            target,
+            relative,
+            root_dev,
+            previous_paths,
+            desired_by_path,
+            managed_paths,
+            managed_names,
+            previous_policy,
+            entries,
+            required,
+            retained,
+        );
+    }
+    Ok(false)
+}
+
+/// One path outside the previous and desired manifests. An alias is always kept; a directory is
+/// deletable only when nothing below it stays.
+#[allow(clippy::too_many_arguments)]
+fn walk_foreign(
+    input: &ScanInput<'_>,
+    name: &std::ffi::OsStr,
+    target: &Path,
+    relative: &str,
+    logical_dir: &str,
+    root_dev: u64,
+    previous_paths: &HashSet<&str>,
+    desired_by_path: &HashMap<&str, &Entry>,
+    managed_paths: &HashSet<&str>,
+    managed_names: &HashMap<&str, Vec<(&str, &str)>>,
+    previous_policy: Option<&CompiledPolicy>,
+    entries: &mut Vec<OwnershipEntry>,
+    required: &mut bool,
+    retained: &mut Vec<RetainedEntry>,
+    metadata: &fs::Metadata,
+    kind: &'static str,
+    is_dir: bool,
+) -> Result<bool, ScanError> {
+    if let Some(sibling) = alias_of(name, logical_dir, managed_names, input.probe) {
+        // A different spelling of a managed sibling. It is the same entry and is never deleted.
+        // A directory alias is recursed with the managed spelling as its logical prefix, so its
+        // children are compared against the managed names.
+        if is_dir {
+            if let Some(mount) = mount_reason(target, metadata, root_dev) {
+                retained.push(RetainedEntry {
+                    path: relative.to_string(),
+                    reason: mount,
+                });
+                return Ok(true);
+            }
+            walk(
+                input,
+                target,
+                sibling,
+                root_dev,
+                previous_paths,
+                desired_by_path,
+                managed_paths,
+                managed_names,
+                previous_policy,
+                entries,
+                required,
+                retained,
+            )?;
+        }
+        return Ok(true);
+    }
+    if is_dir {
+        if let Some(mount) = mount_reason(target, metadata, root_dev) {
+            retained.push(RetainedEntry {
+                path: relative.to_string(),
+                reason: mount,
+            });
+            return Ok(true);
+        }
+        let retains = walk(
+            input,
+            target,
+            relative,
+            root_dev,
+            previous_paths,
+            desired_by_path,
+            managed_paths,
+            managed_names,
+            previous_policy,
+            entries,
+            required,
+            retained,
+        )?;
+        if retains {
+            // A parent whose content stays would fail rmdir; the plan must not claim it.
+            retained.push(RetainedEntry {
+                path: relative.to_string(),
+                reason: "content".into(),
+            });
+            return Ok(true);
+        }
+    }
+    entries.push(OwnershipEntry {
+        path: relative.to_string(),
+        kind: kind.into(),
+        action: "delete".into(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    });
+    // A sweep delete is not an exclusion removal: there is no path the new manifest writes.
+    // A created replica owns it; an adopted replica needs a grant.
+    if input.origin == Origin::Adopted {
+        *required = true;
+    }
+    Ok(false)
 }
 
 fn entry_type(metadata: &fs::Metadata) -> &'static str {
@@ -325,22 +527,22 @@ fn entry_type(metadata: &fs::Metadata) -> &'static str {
     }
 }
 
-/// True when a disk name is another spelling of a managed sibling.
-fn is_alias(
-    name: &str,
+/// The managed sibling a disk name folds to, if any.
+fn alias_of<'a>(
+    name: &std::ffi::OsStr,
     parent: &str,
-    managed_names: &HashMap<&str, Vec<(&str, &str)>>,
+    managed_names: &HashMap<&str, Vec<(&'a str, &'a str)>>,
     probe: &FsProbe,
-) -> bool {
+) -> Option<&'a str> {
     if !probe.folds() {
-        return false;
+        return None;
     }
-    let Some(siblings) = managed_names.get(parent) else {
-        return false;
-    };
+    let name = name.to_str()?;
+    let siblings = managed_names.get(parent)?;
     siblings
         .iter()
-        .any(|(sibling, _)| *sibling != name && probe::fold_kind(name, sibling, probe).is_some())
+        .find(|(sibling, _)| *sibling != name && probe::fold_kind(name, sibling, probe).is_some())
+        .map(|(_, path)| *path)
 }
 
 fn mount_reason(path: &Path, metadata: &fs::Metadata, root_dev: u64) -> Option<String> {

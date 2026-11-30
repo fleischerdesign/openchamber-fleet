@@ -149,17 +149,23 @@ in-memory preview for `mode=plan`.
   `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest. Preview is read-only
   and never creates a root, state directory, journal or manifest. `adopt:true` scans an unmanaged
   root read-only for an adopt plan and returns M0 with `state:"UNMANAGED"`.
-- Ownership is classified by byte-exact managed path. An adopted replica owns its previous
-  manifest and missing paths; a created replica owns its non-excluded area. Anything else that
-  exists is foreign. `sync.plan` returns the foreign set and a canonical digest; an apply commits
-  only with a durable per-matcher grant when the set needs one. The grant is written with the
-  generation, so a crash cannot leave a generation whose ownership is unrecorded.
+- Ownership is classified by byte-exact managed path, and only an invariant transaction does it.
+  An adopted replica owns its previous manifest and missing paths; a created replica owns its
+  non-excluded area. Anything else that exists is foreign. `sync.plan` returns the foreign set and
+  a canonical digest; an apply commits only with a durable per-matcher grant when the set needs
+  one. The grant is written with the generation, so a crash cannot leave a generation whose
+  ownership is unrecorded. A `claim` or `lease` keeps an empty set, reports no foreign paths and
+  never requires a grant.
 - Apply is one delete pass first (managed deletes, sweep entries, type-changing updates; deepest
   first), then directories, then files and symlinks. A pure sweep keeps the generation; a manifest
-  change bumps it. A per-entry conflict is reported as `sweepSkipped`, and a mount point is
-  retained. The destination is probed once per `(dev, ino)` for case, normalization and byte
-  preservation; a folding pair is `NAME_COLLISION` before a journal, and a folded disk name is an
-  alias of its managed sibling.
+  change bumps it. A per-entry conflict is reported as `sweepSkipped`, and a mount point or a
+  directory with retained content is retained. A replaced ownership overwrite is `PLAN_MISMATCH`
+  instead of a write over the replacement. The destination is probed once per `(dev, ino)` for
+  case, normalization and byte preservation; a folding pair is `NAME_COLLISION` before a journal,
+  and a folded disk name is an alias of its managed sibling (a directory alias is entered under the
+  managed spelling). A preview uses a cached probe or exact names, so its collision is only a
+  hint. Non-UTF-8 names, special files and a non-preserving non-folding destination are
+  `UNSUPPORTED_METADATA`; names fold with full NFD and full case folding.
 - A recorded root identity that no longer matches the current root is `ROOT_MISMATCH` before apply;
   the state is kept, because a replaced root is not repair by deletion.
 
@@ -206,8 +212,10 @@ agent claims a different replica and runs the same flow concurrently.
    claim is not yet marked synced and the expected manifest differs, the controller calls
    `ensureReplica`: `known` plans/commits from the store, `noop` does nothing, and `entries` is
    `SYNC_REQUIRED` because the controller has no source at that point. Under an invariant claim the
-   agent establishes the invariant (verify, repair, sweep) before an exec that has no preceding
-   sync; a plain claim keeps verify/repair. The `sync.begin` is `verifyOnly:true` for the no-source
+   agent establishes the invariant (verify, repair, sweep) before an exec only while no invariant
+   was established under that claim yet (`ever_synced`); after a commit, no-op or first exec, a
+   later exec verifies/repairs without sweeping and keeps the previous command's output. A plain
+   claim keeps verify/repair. The `sync.begin` is `verifyOnly:true` for the no-source
    path: a clean adopted tree may noop without a complete store, drift with a missing blob is
    `STORE_CORRUPT`, and a filtered manifest that was never published needs one full sync.
 6. **Scratch.** An unmanaged root is opened with `workspace.open {unmanaged:true}` and executed

@@ -231,8 +231,15 @@ the raw `excludes` behind it; the agent compiles them, refuses a different diges
 `POLICY_MISMATCH`, and stores the policy with the claim. The stored policy is what an `exec.start`
 sweep uses, because a digest alone cannot reconstruct the excluded subtrees. `sync.begin` under an
 invariant claim must repeat the same `matcherDigest`, and may not send a non-empty `preserve` or
-`deleteManaged:false` (`INVALID_REQUEST`). A `claim` contract keeps today's verification and repair
-without a sweep; only `invariant` sweeps at `exec.start`.
+`deleteManaged:false` (`INVALID_REQUEST`).
+
+Only the `invariant` contract sweeps. A `claim` and the legacy `lease` never classify foreign paths
+and never require an ownership grant: their transactions have an empty ownership set, their plans
+report `foreign:0`, `ownershipRequired:false` and the empty digest, and their commits apply only the
+managed changes. An invariant sync classifies and sweeps at plan/commit, at a no-op `sync.begin`,
+and at `exec.start` only while no invariant has yet been established under that claim. Once a
+commit, no-op or exec-start establish has succeeded under the claim, a later `exec.start` verifies
+and repairs but never sweeps, so a second command cannot delete the first command's output.
 
 Selection order:
 
@@ -383,9 +390,11 @@ blob digests.
 The agent tracks the managed set: every path recorded in the replica's last committed manifest.
 Classification is by the byte-exact relative path, never by inode. A recycled inode, a rename or a
 hardlink MUST NOT turn a foreign path into a managed one. Inode `(dev, ino)` is only a
-time-of-check/time-of-use guard on a planned delete and the root identity. On a case- or
-normalization-folding destination, a disk name that folds to a managed sibling is an alias, is the
-same entry, and is never deleted.
+time-of-check/time-of-use guard on a planned delete or overwrite and the root identity. On a case-
+or normalization-folding destination, a disk name that folds to a managed sibling is an alias, is
+the same entry, and is never deleted; a parent directory implied by a managed path counts as a
+managed sibling. A directory alias is entered with the managed spelling as its logical prefix, so
+its children are matched against the managed names; an alias of a managed file is simply kept.
 
 Policy per transaction:
 
@@ -446,6 +455,22 @@ over (`overwrite`), sorted by the byte order of path. Its canonical digest is SH
 `action\0type\0path\n`, prefix `sha256:`; `protocol/fixtures/ownership.json` is the shared example.
 `type` is `file`, `dir`, `symlink` or `other`.
 
+Only a path the apply can actually remove is scheduled. A non-excluded foreign directory is
+deletable exactly when it is not in M_new and no excluded, preserved, aliased, mounted or still
+managed path remains below it. A foreign directory with retained content is reported as retained
+with reason `content` and is not a delete; a fully deletable directory remains a delete and is
+removed with its children, deepest first. Retained entries are reported in `sweepSkipped` and never
+abort the commit.
+
+The ownership scan refuses loudly, with `UNSUPPORTED_METADATA` and `data:{path, reason}`, when a
+non-UTF-8 name (`reason:"non-utf8"`) or a special file such as a FIFO, socket or device
+(`reason:"special-file"`) sits outside an excluded or preserved subtree; the agent never silently
+keeps or deletes such an entry and never enters an excluded or preserved directory. When the
+filesystem probe reports that names are not preserved and the filesystem does not fold case or
+normalization either, the invariant cannot be established: the plan is refused with
+`UNSUPPORTED_METADATA` `data:{reason:"non-preserving"}`. These refusals apply only to a sweeping
+transaction; a `claim` or `lease` does not scan.
+
 #### 7.3.2 Filesystem name probe
 
 Before a plan under a claim, the agent probes the replica root once per `(dev, ino)` per process:
@@ -454,10 +479,17 @@ Before a plan under a claim, the agent probes the replica root once per `(dev, i
 - `.fleet-probe-<rand>-é` in NFC versus NFD for normalization folding;
 - the bytes `readdir` returns versus the bytes written, for name preservation.
 
-The probe removes its names. A read-only preview never writes: it uses the cached result, or
-conservatively assumes a folding filesystem. An exact filesystem keeps `Foo` and `foo` distinct. A
-plan refuses two new entries in one directory whose names fold together with
+The probe removes its names. A read-only preview never writes: it uses a cached result when this
+process has one and otherwise treats names as exact. A preview collision is therefore a hint, not a
+refusal on an exact filesystem; the probe under the claim is authoritative and refuses before
+`applying`. A plan refuses two new entries in one directory whose names fold together with
 `NAME_COLLISION {paths:[a,b], fold:"case"|"normalization"}` before any journal is written.
+
+The agent folds names with full Unicode NFD, then full default case folding, then NFD again, using
+only the insensitivities the probe reported. This fold is at least as coarse as the common
+filesystems: a pair that differs only by decomposition is `normalization`, a pair that differs in
+case is `case`, and a coarser fold can only keep an alias or refuse a pair, never delete a file
+that should stay. An exact filesystem applies no fold.
 
 #### 7.3.1 Compiled matcher
 
@@ -510,18 +542,19 @@ agent's for the directory `build` itself.
    desiredManifestDigest?, baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. When
    `matcherDigest` is present, the agent recompiles `policy.excludes` and refuses another digest as
    `POLICY_MISMATCH` before writing a journal. `baseGeneration` must equal the replica's current
-   generation, else `GENERATION_MISMATCH`. The journal records the owning claim and replica;
-   every transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
-   identifies the workspace.
+   generation, else `GENERATION_MISMATCH`. The journal records the owning claim and replica, and
+   whether the transaction sweeps (only an `invariant` claim does); every transaction operation
+   refuses another claim. `workspaceId` may be omitted when `claimId` identifies the workspace.
 
    Modes:
    - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
      applied policy, every referenced store blob exists, the current manifest contains no entry
      excluded by this policy, and verification is clean. Under an invariant claim the ownership set
      must also be empty; otherwise the agent takes the `known` transaction path so the sweep is
-     planned and can ask for a grant. A missing store blob or an excluded entry skips this shortcut
-     so the transaction can upload/repair the store or filter the managed set. The policy digest
-     hashes the compiled matcher identities (the excludes and preserve AST digests plus
+     planned and can ask for a grant. A `claim` or `lease` never has an ownership set, so the
+     condition is empty by construction. A missing store blob or an excluded entry skips this
+     shortcut so the transaction can upload/repair the store or filter the managed set. The policy
+     digest hashes the compiled matcher identities (the excludes and preserve AST digests plus
      `deleteManaged`), never the raw pattern strings. No journal and no transaction are created;
      `txnId` is absent. The result carries `generation` and `manifestDigest`.
    - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
@@ -551,29 +584,34 @@ agent's for the directory `build` itself.
    fit in a bounded control frame): `sync.planPage {txnId,
    kind:"changes"|"needed"|"foreign", offset, limit}` → `{items, more}` with `limit` capped at
    5000. `foreign` items are `{path,type,action}` sorted by path bytes. The foreign list is not
-   part of `changes`: a pure sweep is not a content change.
+   part of `changes`: a pure sweep is not a content change. A `claim` or `lease` transaction has
+   no ownership set: the plan reports `foreign:0`, `ownershipRequired:false` and the digest of the
+   empty list, and never rejects a pair of names that fold.
 4. For every needed blob: `blob.put {txnId, digest, size, claimId?}` → `{streamId}`; DATA frames;
    the agent verifies the digest and size and stores it in the workspace's content-addressed store.
    A mismatch is `BLOB_CORRUPT`; the transaction is aborted.
 5. `sync.commit {txnId, claimId|leaseId, planDigest, ownership?}` → `{generation,
    manifestDigest, sweepSkipped:[{path,reason}]}`. `ownership` is
-   `{matcherDigest, foreignDigest}`. The agent recomputes the ownership set under the claim,
-   verifies the digest and matcher, and writes `state.ownership` in the same `state.json` write as
-   the generation. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`; the
-   transaction stays `planned` and the full list is available through `sync.planPage kind:"foreign"`.
-   A replaced inode keeps the same path/type/action set, so the plan digest still matches; the
-   per-entry identity guard reports it as `sweepSkipped` instead of deleting the replacement.
-   An empty plan verifies the managed tree against the desired manifest (stat with a trusted cache,
-   content hash without one), repairs real drift from the store, sweeps the planned foreign paths,
-   and then publishes the desired manifest and refreshes the stat cache at the same generation
-   without rewriting matching files. This is metadata-only adoption (for example source mtimes); the
-   generation counts content changes and stays unchanged, while the manifest digest changes.
-   Consumers compare the pair `(generation, manifestDigest)`. A real content, mode, type or link
-   difference is a non-empty plan and bumps the generation. A pure sweep keeps the generation.
-   Per-entry sweep conflicts are reported as `sweepSkipped` with `changed`, `enotempty`, `eacces`
-   or `mount`; they never abort the commit. A mount point is retained and reported. A
-   `ROOT_MISMATCH` between the recorded and current root identity is fatal before `applying`, and
-   the state is not wiped.
+   `{matcherDigest, foreignDigest}`. Under an invariant claim the agent recomputes the ownership
+   set, verifies the digest and matcher, and writes `state.ownership` in the same `state.json`
+   write as the generation. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`;
+   the transaction stays `planned` and the full list is available through
+   `sync.planPage kind:"foreign"`. A `claim` or `lease` recomputes nothing, accepts no grant and
+   never emits `OWNERSHIP_REQUIRED`. A replaced path keeps the same path/type/action set, so the
+   plan digest still matches. For a `delete` entry, a per-entry identity guard reports the
+   replacement as `sweepSkipped` instead of deleting it; for an ownership `overwrite`, a path
+   replaced after the plan fails the commit with `PLAN_MISMATCH` instead of writing over the
+   replacement. An empty plan verifies the managed tree against the desired manifest (stat with a
+   trusted cache, content hash without one), repairs real drift from the store, sweeps the planned
+   foreign paths, and then publishes the desired manifest and refreshes the stat cache at the same
+   generation without rewriting matching files. This is metadata-only adoption (for example source
+   mtimes); the generation counts content changes and stays unchanged, while the manifest digest
+   changes. Consumers compare the pair `(generation, manifestDigest)`. A real content, mode, type
+   or link difference is a non-empty plan and bumps the generation. A pure sweep keeps the
+   generation. Per-entry sweep conflicts are reported as `sweepSkipped` with `changed`, `enotempty`,
+   `eacces`, `mount` or `content`; they never abort the commit. A mount point and a directory with
+   retained content are reported, not deleted. A `ROOT_MISMATCH` between the recorded and current
+   root identity is fatal before `applying` for every contract, and the state is not wiped.
 6. `sync.abort {txnId, claimId|leaseId}` discards a journal that has not started applying and
    leaves the previous generation intact. An applying transaction needs `sync.recover`.
    A commit whose plan has no changes verifies and repairs the tree before writing the `applying`
@@ -594,9 +632,12 @@ root read-only and returns its full M0 manifest with `state:"UNMANAGED"`, so the
 M0 minus M_new; the apply still requires `adopt=true` and a plan token for an unmanaged root stays
 refused. `sync.previewEntries`, `sync.previewPlan` and `sync.previewPage` all compute against that
 replica. `sync.previewPlan` returns the same `foreign`, `ownershipRequired` and `foreignDigest`
-fields, and `sync.previewPage kind:"foreign"` pages the list. `sync.previewEnd` discards the preview.
-No journal, blob, root, state directory or generation is written, and the name probe never writes
-in a preview.
+fields, and `sync.previewPage kind:"foreign"` pages the list. A preview that carries the compiled
+matcher digest reports the ownership set and checks name pairs; a preview without one keeps the
+additive fields empty. `sync.previewEnd` discards the preview. No journal, blob, root, state
+directory or generation is written, and the name probe never writes in a preview: it uses a cached
+result when this process has one, otherwise it treats names as exact. A preview collision is
+therefore a hint; the probe under the claim is authoritative and refuses before `applying`.
 
 - Replica 0 keeps the existing preview behavior, including an absent root and refusal of an
   unmanaged root or a stale replica-0 journal (free claim). A held sync on replica 0 does not block
@@ -619,7 +660,11 @@ The agent MUST:
   files and symlinks are written;
 - reject a path if any component is `.` or `..`; refuse `NAME_COLLISION` when two desired names in
   one directory fold together on the probed destination filesystem (§7.3.2);
-- reject hardlinks in a manifest (v1 does not model them) and special files (FIFO, socket, device);
+- reject hardlinks in a manifest (v1 does not model them), non-UTF-8 names and special files
+  (FIFO, socket, device): the ownership scan refuses such an entry outside an excluded or
+  preserved subtree with `UNSUPPORTED_METADATA` instead of keeping or deleting it;
+- refuse with `UNSUPPORTED_METADATA` when the destination does not preserve the bytes of a name and
+  does not fold case or normalization, because the managed set cannot be established;
 - preserve the executable bit; all other mode bits are set to `0644`/`0755` for files and `0755` for
   directories;
 - write file content to a temporary name in the destination directory, `fsync`, `rename` over the
@@ -786,7 +831,9 @@ Structured details are additive and ignored by old clients:
 paths:[{path,type,action}] (at most 100, sorted by path bytes), truncated}`; the full list is
 available through `sync.planPage kind:"foreign"` while the transaction is `planned`.
 `NAME_COLLISION` carries `{paths:[a,b], fold:"case"|"normalization"}` and `ROOT_MISMATCH` carries
-`{root, expected, actual}`. All three are non-retryable.
+`{root, expected, actual}`. `UNSUPPORTED_METADATA` carries `{path, reason}` with `reason` one of
+`non-utf8` or `special-file`, and `{reason:"non-preserving"}` when the destination rewrites names
+without folding. All of these are non-retryable.
 
 `retryable` is advice, never an instruction to replay a mutation.
 

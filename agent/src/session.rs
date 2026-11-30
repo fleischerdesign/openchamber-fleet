@@ -161,6 +161,10 @@ struct ClaimBinding {
     recovery_txn: Option<String>,
     /// A sync committed under this claim, so its stat cache is the post-commit one.
     synced: bool,
+    /// The invariant was established under this claim at least once (a commit, a no-op sync or an
+    /// exec-start establish). A command clears `synced` but never this flag, so a second exec
+    /// verifies without sweeping the first command's output.
+    ever_synced: bool,
 }
 
 struct ActiveTxn {
@@ -593,6 +597,7 @@ impl Session {
                         policy: None,
                         recovery_txn,
                         synced: false,
+                        ever_synced: false,
                     },
                 );
                 Action::Reply(rpc::response(&request.id, result))
@@ -852,6 +857,7 @@ impl Session {
                         policy: invariant_policy.clone(),
                         recovery_txn: None,
                         synced: false,
+                        ever_synced: false,
                     },
                 );
                 Action::Reply(rpc::response(&request.id, result))
@@ -1304,6 +1310,9 @@ impl Session {
                     }
                     if let Some(binding) = self.claims.get_mut(claim) {
                         binding.replica = replica.clone();
+                        // This no-op verified the claim, so a later exec verifies instead of
+                        // sweeping. It is not a commit: `synced` keeps its own meaning.
+                        binding.ever_synced = true;
                     }
                     return Action::Reply(rpc::response(
                         &request.id,
@@ -1335,6 +1344,7 @@ impl Session {
                 desired.clone(),
                 matcher_digest.clone(),
                 manifest.entries,
+                invariant,
             ),
             None => sync::begin_with_entries(
                 &replica,
@@ -1345,6 +1355,7 @@ impl Session {
                 None,
                 matcher_digest.clone(),
                 Vec::new(),
+                invariant,
             ),
         };
         match begun {
@@ -1482,6 +1493,10 @@ impl Session {
             }
         };
         let txn_id = format!("txn-{}", identity_fragment());
+        // A preview is read-only. It reports the ownership set (and name pairs that fold) when it
+        // carries the compiled matcher digest, which is the controller's invariant signal; a
+        // legacy preview keeps the additive fields empty.
+        let sweep = matcher_digest.is_some();
         let record = TxnRecord {
             txn_id: txn_id.clone(),
             workspace: workspace_id.to_string(),
@@ -1489,6 +1504,7 @@ impl Session {
             phase: "entries".into(),
             policy,
             matcher_digest,
+            sweep,
             lease_id: String::new(),
             claim_id: String::new(),
             replica_id: replica.id,
@@ -1557,7 +1573,7 @@ impl Session {
         let Some(preview) = self.previews.get_mut(txn_id) else {
             return Action::Reply(rpc::error(&request.id, "OPERATION_UNKNOWN", txn_id, false));
         };
-        let probe = probe::cached_or_folding(&preview.replica.root);
+        let probe = probe::cached_or_exact(&preview.replica.root);
         match sync::compute(&mut preview.record, &preview.replica, &probe) {
             Ok(result) => Action::Reply(rpc::response(
                 &request.id,
@@ -2210,6 +2226,7 @@ impl Session {
                 if let Some(binding) = self.claims.get_mut(claim) {
                     binding.replica = txn.replica.clone();
                     binding.synced = true;
+                    binding.ever_synced = true;
                 }
                 if txn.replica.id == 0 {
                     if let Some(entry) = self.registry.get_mut(&txn.record.workspace) {
@@ -2331,6 +2348,7 @@ impl Session {
                 if let Some(binding) = self.claims.get_mut(claim) {
                     binding.replica = replica.clone();
                     binding.synced = true;
+                    binding.ever_synced = true;
                 }
                 if replica.id == 0 {
                     if let Some(entry) = self.registry.get_mut(&workspace_id) {
@@ -2755,13 +2773,20 @@ impl Session {
                 ));
             }
             if !legacy {
-                let (synced, contract, claim_policy) = self
+                let (synced, ever_synced, contract, claim_policy) = self
                     .claims
                     .get(&claim_id)
-                    .map(|binding| (binding.synced, binding.contract, binding.policy.clone()))
-                    .unwrap_or((false, ClaimContract::Claim, None));
+                    .map(|binding| {
+                        (
+                            binding.synced,
+                            binding.ever_synced,
+                            binding.contract,
+                            binding.policy.clone(),
+                        )
+                    })
+                    .unwrap_or((false, false, ClaimContract::Claim, None));
                 if !synced {
-                    if contract == ClaimContract::Invariant {
+                    if contract == ClaimContract::Invariant && !ever_synced {
                         let Some(policy) = claim_policy else {
                             return Action::Reply(rpc::error(
                                 &request.id,
@@ -2774,6 +2799,8 @@ impl Session {
                             return Action::Reply(sync_error_response(&request.id, error));
                         }
                         if let Some(binding) = self.claims.get_mut(&claim_id) {
+                            // The invariant now holds; a later exec must verify only.
+                            binding.ever_synced = true;
                             binding.synced = true;
                         }
                     } else if let Err(error) = sync::verify_and_repair(&mut replica) {
@@ -4635,6 +4662,208 @@ mod tests {
         );
         assert!(!state.join("adopt-preview/state.json").exists());
         assert!(root.join("existing.txt").exists());
+    }
+
+    #[test]
+    fn a_legacy_lease_never_sweeps_a_foreign_path() {
+        let (root, _state, _env) = pool_workspace("legacy-no-sweep");
+        fs::write(root.join("kept.txt"), b"kept").unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"legacy-no-sweep","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let lease = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.lease","params":{
+                "workspaceId":"legacy-no-sweep","operationId":"old-controller","ttlMs":60000}}),
+        );
+        let lease_id = lease["result"]["leaseId"].as_str().unwrap().to_string();
+        let commit_empty = |session: &mut Session, generation: u64| -> Value {
+            let begin = call(
+                session,
+                json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                    "leaseId":lease_id,"workspaceId":"legacy-no-sweep",
+                    "baseGeneration":generation,
+                    "policy":{"excludes":[],"preserve":[],"deleteManaged":true}}}),
+            );
+            assert_eq!(begin["result"]["mode"], "entries", "{begin}");
+            let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+            let accepted = call(
+                session,
+                json!({"jsonrpc":"2.0","id":"e","method":"sync.entries","params":{
+                    "txnId":txn,"entries":[]}}),
+            );
+            assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
+            let plan = call(
+                session,
+                json!({"jsonrpc":"2.0","id":"p","method":"sync.plan","params":{"txnId":txn}}),
+            );
+            assert_eq!(plan["result"]["foreign"], 0, "{plan}");
+            let plan_digest = plan["result"]["planDigest"].as_str().unwrap().to_string();
+            call(
+                session,
+                json!({"jsonrpc":"2.0","id":"c","method":"sync.commit","params":{
+                    "txnId":txn,"leaseId":lease_id,"planDigest":plan_digest}}),
+            )
+        };
+        let first = commit_empty(&mut session, 0);
+        assert!(first.get("result").is_some(), "{first}");
+        assert_eq!(first["result"]["generation"], 1, "{first}");
+        assert!(!root.join("kept.txt").exists());
+
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let second = commit_empty(&mut session, 1);
+        assert!(second.get("result").is_some(), "{second}");
+        assert_eq!(second["result"]["generation"], 1, "no changes, no bump");
+        assert!(
+            root.join("foreign.txt").exists(),
+            "a lease never sweeps a path outside the manifest"
+        );
+    }
+
+    #[test]
+    fn a_preview_reports_case_distinct_names_on_an_exact_filesystem() {
+        let (root, _state, _env) = pool_workspace("preview-case-exact");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe::exact());
+        let matcher = empty_matcher();
+        let begin = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.previewBegin","params":{
+                "workspaceId":"preview-case-exact","root":root.to_string_lossy(),
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+        let entries = json!([
+            {"path":"Makefile","type":"file","mode":"0644","size":5,"mtimeMs":0,
+             "digest":format!("sha256:{}", sha256_hex(b"upper"))},
+            {"path":"makefile","type":"file","mode":"0644","size":5,"mtimeMs":0,
+             "digest":format!("sha256:{}", sha256_hex(b"lower"))}
+        ]);
+        let accepted = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"e","method":"sync.previewEntries","params":{
+                "txnId":txn,"entries":entries}}),
+        );
+        assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"sync.previewPlan","params":{"txnId":txn}}),
+        );
+        assert_eq!(plan["result"]["changes"], 2, "{plan}");
+        assert_eq!(plan["result"]["foreign"], 0, "{plan}");
+        let _ = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"end","method":"sync.previewEnd","params":{"txnId":txn}}),
+        );
+    }
+
+    #[test]
+    fn a_preview_rejects_names_that_fold_on_an_insensitive_filesystem() {
+        let (root, _state, _env) = pool_workspace("preview-case-folding");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: true,
+            normalization_insensitive: false,
+            preserving: true,
+        });
+        let matcher = empty_matcher();
+        let begin = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.previewBegin","params":{
+                "workspaceId":"preview-case-folding","root":root.to_string_lossy(),
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+        let entries = json!([
+            {"path":"Makefile","type":"file","mode":"0644","size":5,"mtimeMs":0,
+             "digest":format!("sha256:{}", sha256_hex(b"upper"))},
+            {"path":"makefile","type":"file","mode":"0644","size":5,"mtimeMs":0,
+             "digest":format!("sha256:{}", sha256_hex(b"lower"))}
+        ]);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"e","method":"sync.previewEntries","params":{
+                "txnId":txn,"entries":entries}}),
+        );
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"sync.previewPlan","params":{"txnId":txn}}),
+        );
+        assert_eq!(plan["error"]["code"], "NAME_COLLISION", "{plan}");
+        assert_eq!(plan["error"]["data"]["fold"], "case", "{plan}");
+    }
+
+    #[test]
+    fn a_second_exec_under_an_invariant_claim_keeps_the_first_output() {
+        let (root, _state, _env) = pool_workspace("exec-twice");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-twice","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let matcher = empty_matcher();
+        let claimed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"exec-twice","operationId":"twice","prefer":0,"createDerived":false,
+                "contract":"invariant","matcherDigest":matcher,"excludes":[]}}),
+        );
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap().to_string();
+        let first = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x1","method":"exec.start","params":{
+                "workspaceId":"exec-twice","claimId":claim_id,
+                "argv":["sh","-c","printf out > out.txt"]}}),
+        );
+        let first_id = first["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &first_id);
+        let first_status = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s1","method":"exec.status","params":{"jobId":first_id}}),
+        );
+        assert_eq!(
+            first_status["result"]["state"], "succeeded",
+            "{first_status}"
+        );
+        assert!(
+            root.join("out.txt").exists(),
+            "the command wrote its output"
+        );
+        let second = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x2","method":"exec.start","params":{
+                "workspaceId":"exec-twice","claimId":claim_id,
+                "argv":["test","-f","out.txt"]}}),
+        );
+        let second_id = second["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &second_id);
+        let second_status = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s2","method":"exec.status","params":{"jobId":second_id}}),
+        );
+        assert_eq!(
+            second_status["result"]["state"], "succeeded",
+            "{second_status}"
+        );
+        assert!(
+            root.join("out.txt").exists(),
+            "a second exec must not sweep the first command's output"
+        );
     }
 
     #[test]

@@ -63,7 +63,7 @@
     {
       "code": "UNSUPPORTED_METADATA",
       "retryable": false,
-      "meaning": "hardlink, special file, or non-portable mode"
+      "meaning": "a hardlink, non-UTF-8 name, special file, non-portable mode, or a destination that rewrites names without folding; data carries {path?, reason}"
     },
     {
       "code": "PLAN_MISMATCH",

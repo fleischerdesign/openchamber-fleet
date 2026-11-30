@@ -62,11 +62,29 @@ foreign disk path   not in M_prev or M_new, not excluded/preserved, not an alias
   missing `state.policy` with a changed or absent policy digest is conservative until one commit
   stores the policy.
 - The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
+- Only an `invariant` transaction classifies and sweeps. A `claim` (the default, including a 0.12
+  controller) and the legacy `lease` keep an empty ownership set: plan/commit report no foreign
+  paths, never require a grant and apply only managed changes. An invariant sync sweeps at
+  plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was first
+  established under that claim; after that the claim is marked `ever_synced` and later execs
+  verify/repair only, so a second command keeps the first command's output.
 - Classification never uses an inode for ownership. A disk name that folds to a managed sibling on
-  the probed filesystem is an alias and is kept.
+  the probed filesystem is an alias and is kept (a parent directory implied by a managed path
+  counts as a sibling); a directory alias is entered under the managed spelling so its children
+  match the managed names.
+- A non-excluded foreign directory is deleted only when no retained content remains below it. A
+  parent with excluded, preserved, aliased, mounted or still-managed content is reported as
+  retained with reason `content` and is not a delete. A non-UTF-8 name or special file outside an
+  excluded/preserved subtree is `UNSUPPORTED_METADATA` (`non-utf8`/`special-file`); a destination
+  that rewrites names without folding is `UNSUPPORTED_METADATA` (`non-preserving`). Neither is
+  silently kept or deleted.
+- Names fold with full NFD, full default case folding and NFD again, using only the insensitivities
+  the probe reported. The fold is at least as coarse as the common filesystems.
 - A pure sweep does not bump the generation. A manifest change does.
-- Sweep conflicts are reported, not fatal: `changed`, `enotempty`, `eacces`, `mount`. A mount point
-  is retained. The sweep never enters an excluded directory.
+- Sweep conflicts are reported, not fatal: `changed`, `enotempty`, `eacces`, `mount`, `content`. A
+  mount point and a directory with retained content are retained. The sweep never enters an
+  excluded directory. A replaced ownership `overwrite` is different: the commit fails with
+  `PLAN_MISMATCH` and does not write over the replacement.
 
 Crash windows:
 
@@ -74,7 +92,7 @@ Crash windows:
 |---|---|
 | grant checked, before the `applying` record | journal `planned`; commit can be retried or aborted |
 | part of the delete pass | journal `applying`; resume repeats the planned deletes (missing paths are done) |
-| a sweep target was replaced by another process | identity differs: the entry is skipped as `changed` and reported |
+| a sweep target was replaced by another process | identity differs: a delete entry is skipped as `changed` and reported; an overwrite fails the commit as `PLAN_MISMATCH` |
 | state written, before journal clear | resume repeats the idempotent finish |
 | root replaced | `ROOT_MISMATCH`; state and journal are not wiped |
 
@@ -93,7 +111,10 @@ previewBegin(replicaId=k) ──▶ ck committed manifest (empty if never commit
 ```
 
 - `sync.previewEntries`, `sync.previewPlan` and `sync.previewPage` compute against the selected
-  replica. `previewEnd` discards the in-memory transaction.
+  replica. `previewEnd` discards the in-memory transaction. A preview that carries the compiled
+  matcher digest reports the ownership set and checks name pairs; one without it keeps the
+  additive fields empty. The preview probe uses a cached result or treats names as exact; a
+  preview collision is a hint and the probe under the claim is authoritative.
 - A held sync does not block the last committed manifest; a free journal is stale.
 - No root, state directory, journal, manifest or generation is created by a preview.
 
@@ -154,8 +175,11 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 - Contract: `claim` is the default a 0.12 controller gets when it sends none; `lease` is the
   legacy `workspace.lease` on replica 0; `invariant` binds the claim to one compiled matcher and the
   raw excludes behind it. An invariant claim's `sync.begin` must repeat the matcher and may not add
-  `preserve` paths or disable `deleteManaged`. Only an invariant claim sweeps at `exec.start`; a
-  plain claim keeps verify/repair.
+  `preserve` paths or disable `deleteManaged`. Only an invariant claim sweeps: at plan/commit, at a
+  no-op `sync.begin`, and at `exec.start` when no invariant was established under the claim yet
+  (`ever_synced` is false). A plain claim and the legacy lease keep verify/repair and never require
+  a grant. If an invariant was established and a command then clears `synced`, a later exec
+  verifies/repairs without sweeping; `ever_synced` is never cleared by an exec or abort.
 - Candidate enumeration captures state `(dev, ino)` (required), optional root `(dev, ino)`
   (absent when the root is missing), and optional content `(generation, state.json manifestDigest)`
   (absent when an existing `state.json` cannot be read or parsed; a derived replica without one
@@ -222,8 +246,9 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
                                           crash / error ──▶ journal remains
 ```
 
-- `BEGIN` records the journal header with `baseGeneration`, owning claim and replica **before** any
-  file is touched. A transaction on one replica never blocks a transaction on another.
+- `BEGIN` records the journal header with `baseGeneration`, owning claim, replica and whether the
+  transaction sweeps (only an invariant claim) **before** any file is touched. A transaction on one
+  replica never blocks a transaction on another.
 - Modes: `noop` returns without a journal when the store has every referenced blob and
   verification is clean; `verifyOnly` may take the same noop path without a complete store when
   the current tree is the desired policy-filtered content. `known` seeds entries from the store and
@@ -233,14 +258,15 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
   uploads `needed` even when `changes` is empty.
 - `commit` requires the owning claim and the exact `planDigest`; a mismatch is `PLAN_MISMATCH` and
   leaves the transaction open for inspection. The plan digest covers the changes and the ownership
-  set. Before `applying` the agent recomputes the ownership set under the claim and validates a
-  grant (a durable one for the same matcher, or the request's digest); a missing or stale grant is
-  `OWNERSHIP_REQUIRED` and leaves the transaction `planned`. A commit with changes verifies the
-  whole desired tree before publishing (stat for unchanged paths with a trusted cache; content
-  hash without one) and repairs drift. An empty-change commit adopts a metadata-only desired
-  manifest at the same generation after verification, refreshes the stat cache, runs the planned
-  sweep, and does not rewrite matching files. A verification failure clears the journal instead of
-  wedging the replica.
+  set. Under an invariant claim the agent recomputes the ownership set before `applying` and
+  validates a grant (a durable one for the same matcher, or the request's digest); a missing or
+  stale grant is `OWNERSHIP_REQUIRED` and leaves the transaction `planned`. A `claim` or `lease`
+  has an empty ownership set and no grant. The root identity is checked for every contract. A
+  commit with changes verifies the whole desired tree before publishing (stat for unchanged paths
+  with a trusted cache; content hash without one) and repairs drift. An empty-change commit adopts
+  a metadata-only desired manifest at the same generation after verification, refreshes the stat
+  cache, runs the planned sweep, and does not rewrite matching files. A verification failure clears
+  the journal instead of wedging the replica.
 - The apply order is one delete pass first (managed deletes, sweep entries and type-changing
   updates, deepest first), then directories parents-first, then files and symlinks. A file that
   becomes a directory, a directory that becomes a file, and a file/symlink swap therefore all

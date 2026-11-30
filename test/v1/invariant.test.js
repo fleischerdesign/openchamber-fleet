@@ -135,6 +135,56 @@ describe('invariant core controller', { skip: !available && `agent binary not bu
     }
   });
 
+  test('a raw legacy lease keeps the claim contract and never sweeps a foreign path', { timeout: 60_000 }, async () => {
+    const workspaceId = 'invariant-legacy-lease';
+    const root = rootFor(workspaceId);
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'kept.txt'), 'kept\n');
+    const client = await connectProcess(binary);
+    try {
+      const opened = (await client.request('workspace.open', {
+        workspaceId, root, adopt: true,
+      }));
+      assert.equal(opened.state, 'READY');
+      const lease = (await client.request('workspace.lease', {
+        workspaceId, operationId: 'legacy-controller', ttlMs: 60_000,
+      }));
+      const commitEmpty = async (generation) => {
+        const begin = await client.request('sync.begin', {
+          workspaceId,
+          leaseId: lease.leaseId,
+          baseGeneration: generation,
+          // The 0.12 wire shape: no matcherDigest.
+          policy: { excludes: [], preserve: [], deleteManaged: true },
+        });
+        assert.equal(begin.mode, 'entries');
+        await client.request('sync.entries', { txnId: begin.txnId, entries: [] });
+        const plan = await client.request('sync.plan', { txnId: begin.txnId });
+        assert.equal(plan.foreign, 0, JSON.stringify(plan));
+        assert.equal(plan.ownershipRequired, false, JSON.stringify(plan));
+        return client.request('sync.commit', {
+          txnId: begin.txnId,
+          leaseId: lease.leaseId,
+          planDigest: plan.planDigest,
+        });
+      };
+      const first = await commitEmpty(0);
+      assert.equal(first.generation, 1, JSON.stringify(first));
+      assert.equal(fs.existsSync(path.join(root, 'kept.txt')), false);
+
+      fs.writeFileSync(path.join(root, 'foreign.txt'), 'foreign\n');
+      const second = await commitEmpty(1);
+      assert.equal(second.generation, 1, 'no changes, no generation bump');
+      assert.equal(
+        fs.existsSync(path.join(root, 'foreign.txt')),
+        true,
+        'a legacy lease never sweeps a path outside the manifest',
+      );
+    } finally {
+      client.close();
+    }
+  });
+
   test('a default claim keeps today\'s contract and does not sweep on exec', { timeout: 60_000 }, async () => {
     const workspaceId = 'invariant-default-claim';
     const root = rootFor(workspaceId);

@@ -127,6 +127,10 @@ pub struct TxnRecord {
     /// transactions that only carry raw patterns.
     #[serde(default, rename = "matcherDigest")]
     pub matcher_digest: Option<String>,
+    /// The `invariant` contract is the only one that classifies, requires a grant for, and sweeps
+    /// foreign paths. A default `claim` and the legacy `lease` keep the verify/repair behavior.
+    #[serde(default)]
+    pub sweep: bool,
     #[serde(default, rename = "leaseId")]
     pub lease_id: String,
     /// The pool claim that owns this transaction. Old journals have an empty value and are owned
@@ -197,6 +201,7 @@ pub fn begin(
         None,
         None,
         Vec::new(),
+        false,
     )
 }
 
@@ -212,6 +217,7 @@ pub fn begin_with_entries(
     source_manifest: Option<String>,
     matcher_digest: Option<String>,
     entries: Vec<Entry>,
+    sweep: bool,
 ) -> Result<TxnRecord, String> {
     if workspace::read_journal(&replica.state)?.is_some() {
         return Err("RECOVERY_REQUIRED workspace has an unfinished transaction".into());
@@ -233,6 +239,7 @@ pub fn begin_with_entries(
         phase: "entries".into(),
         policy,
         matcher_digest,
+        sweep,
         lease_id: claim_id.to_string(),
         claim_id: claim_id.to_string(),
         replica_id: replica.id,
@@ -365,7 +372,13 @@ pub struct PlanResult {
 }
 
 pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, SyncError> {
-    let probe = probe::probe_root(&replica.root);
+    // Only the invariant contract classifies names and ownership. A claim or lease transaction
+    // never probes the filesystem and never rejects a pair the destination folds together.
+    let probe = if record.sweep {
+        probe::probe_root(&replica.root)
+    } else {
+        FsProbe::exact()
+    };
     let result = compute(record, replica, &probe)?;
     {
         let _lock = workspace::registry_lock()?;
@@ -446,13 +459,18 @@ pub fn compute(
     let desired = Manifest::from_entries(desired_entries)?;
 
     // A folding destination filesystem cannot hold two names that fold to one entry. Refuse the
-    // pair before anything is written; an exact filesystem keeps both.
-    if let Some((left, right, fold)) = name_collision(&desired, probe) {
-        return Err(SyncError::with_data(
-            "NAME_COLLISION",
-            format!("{left} and {right} fold to one name on the destination filesystem ({fold})"),
-            json!({"paths": [left, right], "fold": fold}),
-        ));
+    // pair before anything is written; an exact filesystem keeps both. Only the invariant contract
+    // checks this: a claim or lease keeps the pre-invariant wire behavior.
+    if record.sweep {
+        if let Some((left, right, fold)) = name_collision(&desired, probe) {
+            return Err(SyncError::with_data(
+                "NAME_COLLISION",
+                format!(
+                    "{left} and {right} fold to one name on the destination filesystem ({fold})"
+                ),
+                json!({"paths": [left, right], "fold": fold}),
+            ));
+        }
     }
 
     let desired_dirs: HashSet<&str> = desired
@@ -523,7 +541,14 @@ pub fn compute(
     changes.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
     needed.sort();
     needed.dedup();
-    let scan = classify_ownership(replica, &desired, &record.policy, &policy, probe)?;
+    let scan = classify_ownership(
+        replica,
+        &desired,
+        &record.policy,
+        &policy,
+        probe,
+        record.sweep,
+    )?;
     let plan_digest = digest_of_changes_and_ownership(&changes, &scan.entries);
 
     record.phase = "planned".into();
@@ -545,21 +570,39 @@ pub fn compute(
     })
 }
 
+fn empty_scan() -> OwnershipScan {
+    OwnershipScan {
+        entries: Vec::new(),
+        digest: ownership::digest(&[]),
+        required: false,
+        retained: Vec::new(),
+    }
+}
+
 fn classify_ownership(
     replica: &Replica,
     desired: &Manifest,
     policy: &Policy,
     compiled: &crate::model::CompiledPolicy,
     probe: &FsProbe,
+    sweep: bool,
 ) -> Result<OwnershipScan, SyncError> {
+    if !sweep {
+        // A claim or lease never classifies, never requires a grant and never sweeps.
+        return Ok(empty_scan());
+    }
+    if !probe.preserving && !probe.folds() {
+        // The filesystem rewrites names arbitrarily, so no manifest path can be trusted and the
+        // invariant cannot be established.
+        return Err(SyncError::with_data(
+            "UNSUPPORTED_METADATA",
+            "the destination filesystem does not preserve names; the invariant cannot be established",
+            json!({"reason": "non-preserving"}),
+        ));
+    }
     if !replica.root.exists() {
         // A preview of an absent replica has no disk to classify.
-        return Ok(OwnershipScan {
-            entries: Vec::new(),
-            digest: ownership::digest(&[]),
-            required: false,
-            retained: Vec::new(),
-        });
+        return Ok(empty_scan());
     }
     let current_policy_digest = policy_digest(policy)?;
     ownership::scan(&ownership::ScanInput {
@@ -573,7 +616,14 @@ fn classify_ownership(
         current_policy_digest: &current_policy_digest,
         probe,
     })
-    .map_err(SyncError::from)
+    .map_err(|error| match error {
+        ownership::ScanError::Io(message) => SyncError::from(message),
+        ownership::ScanError::Unsupported { path, reason } => SyncError::with_data(
+            "UNSUPPORTED_METADATA",
+            format!("{reason} at {path} cannot be represented in a manifest"),
+            json!({"path": path, "reason": reason}),
+        ),
+    })
 }
 
 fn same_entry(left: &Entry, right: &Entry) -> bool {
@@ -752,23 +802,47 @@ pub fn commit(
 
     // Recompute the ownership set under the claim. The plan digest binds it, so a path that
     // appeared or disappeared since the plan is a stale plan, not a silent delete. A replaced
-    // inode keeps the same set and is handled per entry during apply.
-    let probe = probe::probe_root(&replica.root);
-    let scan = classify_ownership(replica, &desired, &record.policy, &policy, &probe)?;
+    // inode keeps the same set and is handled per entry during apply. A claim or lease keeps an
+    // empty set and never resolves a grant.
+    let probe = if record.sweep {
+        probe::probe_root(&replica.root)
+    } else {
+        FsProbe::exact()
+    };
+    let scan = classify_ownership(
+        replica,
+        &desired,
+        &record.policy,
+        &policy,
+        &probe,
+        record.sweep,
+    )?;
     if record.ownership_digest.as_deref() != Some(scan.digest.as_str()) {
         return Err(SyncError::new(
             "PLAN_MISMATCH",
             "the ownership set changed since the plan; plan again",
         ));
     }
-    let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
-    let accepted = resolve_grant(replica, &scan, grant, &current_matcher)?;
+    let accepted = if record.sweep {
+        let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
+        resolve_grant(replica, &scan, grant, &current_matcher)?
+    } else {
+        None
+    };
+    // A root replaced since the journal was written must not receive an apply under any contract.
+    check_root_identity(replica)?;
     // Keep the plan's entries: their recorded identity is the TOCTOU guard for the sweep. The
-    // digest covers path/type/action only, so a replaced inode still matches the plan.
+    // digest covers path/type/action only, so a replaced inode still matches the plan. Without a
+    // sweep there is no ownership entry at all.
+    if !record.sweep {
+        record.ownership = Vec::new();
+        record.retained = Vec::new();
+    } else {
+        record.retained = scan.retained.clone();
+    }
     record.ownership_digest = Some(scan.digest.clone());
     record.ownership_required = scan.required;
     record.ownership_grant = accepted;
-    record.retained = scan.retained.clone();
 
     // The apply phase is recorded first: a crash from here on is recovered by completion. An empty
     // plan verifies against the desired manifest in `finish`; it must not verify the old manifest,
@@ -805,6 +879,12 @@ pub fn resume(
     }
     // A root replaced since the journal was written must not receive a resume.
     check_root_identity(replica)?;
+    // An older `claim` journal may carry an ownership set. Without the invariant flag it must not
+    // sweep on recovery either.
+    if !record.sweep {
+        record.ownership = Vec::new();
+        record.retained = Vec::new();
+    }
     let desired = Manifest::from_entries(record.entries.clone())?;
     let policy = record.policy.compile()?;
     fault_point()?;
@@ -969,7 +1049,11 @@ fn sweep_entries(
             reason: entry.reason.clone(),
         })
         .collect();
-    for entry in ownership {
+    // Deepest first, so a directory is empty when its own turn comes. The ownership list is sorted
+    // by path bytes; the stable sort keeps that order within one depth.
+    let mut ordered: Vec<&OwnershipEntry> = ownership.iter().collect();
+    ordered.sort_by_key(|entry| std::cmp::Reverse(entry.path.matches('/').count()));
+    for entry in ordered {
         if entry.action != "delete" {
             continue;
         }
@@ -1279,7 +1363,7 @@ pub fn establish_verify_only(
 pub fn ownership_scan(replica: &Replica, policy: &Policy) -> Result<OwnershipScan, SyncError> {
     let compiled = policy.compile()?;
     let probe = probe::probe_root(&replica.root);
-    classify_ownership(replica, &replica.manifest, policy, &compiled, &probe)
+    classify_ownership(replica, &replica.manifest, policy, &compiled, &probe, true)
 }
 
 /// Establish the invariant at a point of use with no planned manifest change: verify, repair and
@@ -1291,7 +1375,7 @@ pub fn establish_for_exec(
     let compiled = policy.compile()?;
     let manifest = replica.manifest.clone();
     let probe = probe::probe_root(&replica.root);
-    let scan = classify_ownership(replica, &manifest, policy, &compiled, &probe)?;
+    let scan = classify_ownership(replica, &manifest, policy, &compiled, &probe, true)?;
     let matcher = crate::model::matcher_digest_for(&policy.excludes)?;
     let current_root = check_root_identity(replica)?;
     let durable = matches!(
@@ -1387,6 +1471,9 @@ struct DeleteTarget {
     type_transition: bool,
     identity: Option<(u64, u64)>,
     ownership: bool,
+    /// An ownership overwrite. Its identity guard is fatal: the planned write must not replace a
+    /// path that a later process put there.
+    overwrite: bool,
 }
 
 fn apply(
@@ -1435,6 +1522,10 @@ fn apply(
         target.ownership = true;
         if entry.action == "overwrite" {
             target.type_transition = true;
+            if entry.dev != 0 || entry.ino != 0 {
+                target.identity = Some((entry.dev, entry.ino));
+                target.overwrite = true;
+            }
         } else if entry.dev != 0 || entry.ino != 0 {
             target.identity = Some((entry.dev, entry.ino));
         }
@@ -1470,6 +1561,11 @@ fn apply(
         }
         if let Some((dev, ino)) = target.identity {
             if metadata.dev() != dev || metadata.ino() != ino {
+                if target.overwrite {
+                    return Err(format!(
+                        "PLAN_MISMATCH {path} was replaced after the plan; plan again"
+                    ));
+                }
                 if target.ownership {
                     skipped.push(SweepSkip {
                         path: path.to_string(),
@@ -1783,6 +1879,7 @@ pub fn inspect(state: &Path) -> Result<Option<TxnRecord>, String> {
 mod tests {
     use super::*;
     use crate::model::sha256_hex;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
     fn temp_workspace(name: &str) -> (PathBuf, PathBuf) {
@@ -1813,6 +1910,26 @@ mod tests {
             policy: None,
             root_identity: None,
         }
+    }
+
+    fn begin_sweep(
+        replica: &Replica,
+        policy: Policy,
+        base_generation: u64,
+        txn_id: &str,
+        claim_id: &str,
+    ) -> Result<TxnRecord, String> {
+        begin_with_entries(
+            replica,
+            policy,
+            base_generation,
+            txn_id,
+            claim_id,
+            None,
+            None,
+            Vec::new(),
+            true,
+        )
     }
 
     fn file_entry(path: &str, content: &str) -> (Entry, String) {
@@ -1847,7 +1964,7 @@ mod tests {
     fn plan_commit_and_idempotent_replan() {
         let (root, state) = temp_workspace("commit");
         let mut replica = replica(&root, &state);
-        let mut txn = begin(&replica, Policy::default(), 0, "txn1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "txn1", "lease").unwrap();
         let (entry, digest) = file_entry("src/app.txt", "hello\n");
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let result = plan(&mut txn, &replica).unwrap();
@@ -1862,7 +1979,7 @@ mod tests {
         );
         assert!(replica.state.join("stat.json").exists());
 
-        let mut txn2 = begin(&replica, Policy::default(), 1, "txn2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "txn2", "lease").unwrap();
         let (entry2, _) = file_entry("src/app.txt", "hello\n");
         add_entries(&mut txn2, vec![entry2], &replica).unwrap();
         let result2 = plan(&mut txn2, &replica).unwrap();
@@ -1896,7 +2013,7 @@ mod tests {
         ] {
             put_blob(&replica, &digest, entry_content(&entry.path)).unwrap();
         }
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, first_entries.split_off(0), &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -1965,7 +2082,7 @@ mod tests {
             normalization_insensitive: false,
             preserving: true,
         });
-        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         let (upper, _) = file_entry("Foo.txt", "same");
         let (lower, _) = file_entry("foo.txt", "same");
         add_entries(&mut txn, vec![upper, lower], &replica).unwrap();
@@ -1991,7 +2108,7 @@ mod tests {
             normalization_insensitive: true,
             preserving: true,
         });
-        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         let (nfc, _) = file_entry("caf\u{e9}.txt", "same");
         let (nfd, _) = file_entry("cafe\u{301}.txt", "same");
         add_entries(&mut txn, vec![nfc, nfd], &replica).unwrap();
@@ -2005,7 +2122,7 @@ mod tests {
         let (root, state) = temp_workspace("name-distinct");
         let mut replica = replica(&root, &state);
         let _guard = crate::probe::set_test_probe(crate::probe::FsProbe::exact());
-        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         let (upper, upper_digest) = file_entry("Foo.txt", "upper");
         let (lower, lower_digest) = file_entry("foo.txt", "lower");
         put_blob(&replica, &upper_digest, b"upper").unwrap();
@@ -2045,7 +2162,7 @@ mod tests {
             link: None,
         }])
         .unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         add_entries(
             &mut txn,
             vec![Entry {
@@ -2076,7 +2193,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         replica.origin = workspace::Origin::Adopted;
         replica.root_identity = workspace::current_root_identity(&root);
-        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         add_entries(
             &mut txn,
             vec![Entry {
@@ -2104,7 +2221,7 @@ mod tests {
     fn generation_mismatch_is_refused() {
         let (root, state) = temp_workspace("generation");
         let replica = replica(&root, &state);
-        let error = begin(&replica, Policy::default(), 5, "txn", "lease").unwrap_err();
+        let error = begin_sweep(&replica, Policy::default(), 5, "txn", "lease").unwrap_err();
         assert!(error.contains("GENERATION_MISMATCH"));
     }
 
@@ -2112,7 +2229,7 @@ mod tests {
     fn deleted_entries_are_removed_but_preserved_paths_survive() {
         let (root, state) = temp_workspace("delete");
         let mut replica = replica(&root, &state);
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         let (a, da) = file_entry("a.txt", "a\n");
         let (b, db) = file_entry("target/keep.bin", "keep\n");
         add_entries(&mut txn, vec![a, b], &replica).unwrap();
@@ -2126,7 +2243,7 @@ mod tests {
             preserve: vec!["target/".into()],
             delete_managed: true,
         };
-        let mut txn2 = begin(&replica, policy, 1, "t2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, policy, 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         let deleted: Vec<_> = planned2
@@ -2144,7 +2261,7 @@ mod tests {
     fn unsafe_entry_paths_are_rejected_before_apply() {
         let (root, state) = temp_workspace("unsafe");
         let replica = replica(&root, &state);
-        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         let mut entry = file_entry("ok.txt", "x").0;
         entry.path = "../escape".into();
         assert!(add_entries(&mut txn, vec![entry], &replica).is_err());
@@ -2154,7 +2271,7 @@ mod tests {
     fn symlinks_are_created_not_followed() {
         let (root, state) = temp_workspace("symlink");
         let mut replica = replica(&root, &state);
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         let entry = Entry {
             path: "link".into(),
             kind: "symlink".into(),
@@ -2173,7 +2290,7 @@ mod tests {
         );
 
         // A file below a symlinked directory must be refused, never followed.
-        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         let digest = format!("sha256:{}", sha256_hex(b"x"));
         let file = Entry {
             path: "linkdir/file".into(),
@@ -2198,7 +2315,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "canonical");
         put_blob(&replica, &da, b"canonical").unwrap();
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
@@ -2206,7 +2323,7 @@ mod tests {
         fs::write(root.join("a.txt"), b"tampered").unwrap();
         let (b, db) = file_entry("b.txt", "new");
         put_blob(&replica, &db, b"new").unwrap();
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![a, b], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert_eq!(second_plan.changes.len(), 1, "only b is a planned change");
@@ -2221,13 +2338,13 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "canonical");
         put_blob(&replica, &da, b"canonical").unwrap();
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::write(root.join("a.txt"), b"tampered").unwrap();
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![a], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
@@ -2243,13 +2360,13 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "x");
         put_blob(&replica, &digest, b"x").unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
         let (entry2, _) = file_entry("a.txt", "x");
-        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![entry2], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         assert!(planned2.changes.is_empty());
@@ -2268,7 +2385,7 @@ mod tests {
         let (b, db) = file_entry("b.txt", "one");
         put_blob(&replica, &da, b"good").unwrap();
         put_blob(&replica, &db, b"one").unwrap();
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone(), b], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
@@ -2277,7 +2394,7 @@ mod tests {
         fs::write(root.join("a.txt"), b"BAD!").unwrap();
         let (b_two, db_two) = file_entry("b.txt", "two");
         put_blob(&replica, &db_two, b"two").unwrap();
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![a.clone(), b_two], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert_eq!(second_plan.changes.len(), 1);
@@ -2296,7 +2413,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "good");
         put_blob(&replica, &da, b"good").unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![a], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2317,7 +2434,7 @@ mod tests {
         let (b, db) = file_entry("b.txt", "one");
         put_blob(&replica, &da, b"good").unwrap();
         put_blob(&replica, &db, b"one").unwrap();
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![a.clone(), b], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
@@ -2326,7 +2443,7 @@ mod tests {
         fs::write(root.join("a.txt"), b"BAD!").unwrap();
         let (b_two, db_two) = file_entry("b.txt", "two");
         put_blob(&replica, &db_two, b"two").unwrap();
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![a, b_two], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         commit(&mut second, &mut replica, &second_plan.plan_digest, None).unwrap();
@@ -2340,7 +2457,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "good");
         put_blob(&replica, &da, b"good").unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![a], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2363,7 +2480,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "same");
         put_blob(&replica, &digest, b"same").unwrap();
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
@@ -2374,7 +2491,7 @@ mod tests {
         let mut desired_entry = entry;
         desired_entry.mtime_ms = 9_999;
         let desired = Manifest::from_entries(vec![desired_entry.clone()]).unwrap();
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![desired_entry], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
@@ -2410,14 +2527,14 @@ mod tests {
             digest: None,
             link: Some("one".into()),
         };
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![dir.clone(), link.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         let mut dir_desired = dir;
         dir_desired.mtime_ms = 5_000;
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![dir_desired, link.clone()], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
@@ -2425,7 +2542,7 @@ mod tests {
 
         let mut link_desired = link;
         link_desired.link = Some("two".into());
-        let mut third = begin(&replica, Policy::default(), 1, "t3", "lease").unwrap();
+        let mut third = begin_sweep(&replica, Policy::default(), 1, "t3", "lease").unwrap();
         add_entries(&mut third, vec![link_desired], &replica).unwrap();
         let third_plan = plan(&mut third, &replica).unwrap();
         assert_eq!(third_plan.changes.len(), 1);
@@ -2464,7 +2581,7 @@ mod tests {
             put_blob(&replica, &digest, content.as_bytes()).unwrap();
             entries.push(entry);
         }
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, entries, &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2549,7 +2666,7 @@ mod tests {
         put_blob(&replica, &first_digest, b"one\n").unwrap();
         let mut entries = directories.clone();
         entries.push(first);
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, entries, &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2563,7 +2680,7 @@ mod tests {
         put_blob(&replica, &second_digest, b"two\n").unwrap();
         let mut entries = directories;
         entries.push(second);
-        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, entries, &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         assert_eq!(planned2.changes.len(), 1);
@@ -2592,7 +2709,7 @@ mod tests {
         let dir = dir_entry("d", "0750");
         let (first, first_digest) = file_entry("d/a.txt", "one");
         put_blob(&replica, &first_digest, b"one").unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![dir.clone(), first], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2605,7 +2722,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
         let (second, second_digest) = file_entry("d/a.txt", "two");
         put_blob(&replica, &second_digest, b"two").unwrap();
-        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![dir, second], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
@@ -2643,13 +2760,13 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "store repair");
         put_blob(&replica, &digest, b"store repair").unwrap();
-        let mut first = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let first_plan = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &first_plan.plan_digest, None).unwrap();
 
         fs::remove_file(store::blob_path(&replica.store, &digest)).unwrap();
-        let mut second = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut second, vec![entry], &replica).unwrap();
         let second_plan = plan(&mut second, &replica).unwrap();
         assert!(second_plan.changes.is_empty());
@@ -2669,7 +2786,7 @@ mod tests {
         let content = b"reflink payload\n";
         let (entry, digest) = file_entry("a.txt", "reflink payload\n");
         put_blob(&replica, &digest, content).unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2728,7 +2845,7 @@ mod tests {
     fn scan_now(replica: &Replica, desired: &Manifest, policy: &Policy) -> OwnershipScan {
         let compiled = policy.compile().unwrap();
         let probe = probe::probe_root(&replica.root);
-        classify_ownership(replica, desired, policy, &compiled, &probe).unwrap()
+        classify_ownership(replica, desired, policy, &compiled, &probe, true).unwrap()
     }
 
     fn managed_policy() -> Policy {
@@ -2751,7 +2868,7 @@ mod tests {
         put_blob(&replica, &keep_digest, b"keep").unwrap();
 
         // M0 minus M_new: the pre-existing file not in the source is an owned managed delete.
-        let mut first = begin(&replica, policy.clone(), 0, "adopt-1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "adopt-1", "lease").unwrap();
         add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
         let planned = plan(&mut first, &replica).unwrap();
         assert!(planned.ownership.is_empty());
@@ -2762,7 +2879,7 @@ mod tests {
 
         // A path that appeared after M0 is foreign and needs a grant.
         fs::write(root.join("late.txt"), b"late").unwrap();
-        let mut second = begin(&replica, policy.clone(), 1, "adopt-2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, policy.clone(), 1, "adopt-2", "lease").unwrap();
         add_entries(&mut second, vec![keep.clone()], &replica).unwrap();
         let planned2 = plan(&mut second, &replica).unwrap();
         assert_eq!(planned2.ownership.len(), 1);
@@ -2805,7 +2922,7 @@ mod tests {
         fs::write(root.join("later.txt"), b"later").unwrap();
         let loaded = Replica::load("test", 0, root.clone(), state.join("test")).unwrap();
         let mut replica = loaded;
-        let mut later = begin(&replica, policy.clone(), 1, "adopt-3", "lease").unwrap();
+        let mut later = begin_sweep(&replica, policy.clone(), 1, "adopt-3", "lease").unwrap();
         add_entries(&mut later, vec![keep], &replica).unwrap();
         let planned4 = plan(&mut later, &replica).unwrap();
         assert_eq!(planned4.ownership.len(), 1);
@@ -2844,7 +2961,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "one");
         put_blob(&replica, &digest, b"one").unwrap();
-        let mut first = begin(&replica, managed_policy(), 0, "root-1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, managed_policy(), 0, "root-1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let planned = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2856,7 +2973,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         fs::rename(&replacement, &root).unwrap();
         let mut replica = loaded;
-        let mut second = begin(&replica, managed_policy(), 1, "root-2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, managed_policy(), 1, "root-2", "lease").unwrap();
         add_entries(&mut second, vec![entry], &replica).unwrap();
         let planned2 = plan(&mut second, &replica).unwrap();
         let error = commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap_err();
@@ -2882,7 +2999,7 @@ mod tests {
         let policy = managed_policy();
         let (entry, digest) = file_entry("secret.txt", "secret");
         put_blob(&replica, &digest, b"secret").unwrap();
-        let mut txn = begin(&replica, policy.clone(), 0, "policy-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "policy-1", "lease").unwrap();
         add_entries(&mut txn, vec![entry.clone()], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert!(planned.ownership_required);
@@ -2910,7 +3027,7 @@ mod tests {
         let policy = managed_policy();
         let (entry, digest) = file_entry("a.txt", "a");
         put_blob(&replica, &digest, b"a").unwrap();
-        let mut txn = begin(&replica, policy.clone(), 0, "empty-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "empty-1", "lease").unwrap();
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert!(planned.ownership.is_empty());
@@ -2932,7 +3049,7 @@ mod tests {
         let policy = managed_policy();
         let (entry, digest) = file_entry("x.txt", "x");
         put_blob(&replica, &digest, b"x").unwrap();
-        let mut txn = begin(&replica, policy.clone(), 0, "conservative-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "conservative-1", "lease").unwrap();
         add_entries(&mut txn, vec![entry.clone()], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert!(planned.ownership_required);
@@ -2940,7 +3057,8 @@ mod tests {
         // The current digest is not conservative: a created replica owns the path.
         let mut replica2 = replica.clone();
         replica2.policy_digest = Some(policy_digest(&policy).unwrap());
-        let mut txn2 = begin(&replica2, policy.clone(), 0, "conservative-2", "lease").unwrap();
+        let mut txn2 =
+            begin_sweep(&replica2, policy.clone(), 0, "conservative-2", "lease").unwrap();
         add_entries(&mut txn2, vec![entry], &replica2).unwrap();
         let planned2 = plan(&mut txn2, &replica2).unwrap();
         assert!(!planned2.ownership_required);
@@ -2954,7 +3072,7 @@ mod tests {
         let policy = managed_policy();
         let (keep, keep_digest) = file_entry("keep.txt", "keep");
         put_blob(&replica, &keep_digest, b"keep").unwrap();
-        let mut first = begin(&replica, policy.clone(), 0, "link-1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "link-1", "lease").unwrap();
         add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
         let planned = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
@@ -2966,7 +3084,7 @@ mod tests {
         fs::hard_link(root.join("keep.txt"), root.join("foreign-link.txt")).unwrap();
         assert_eq!(fs::metadata(root.join("keep.txt")).unwrap().nlink(), 2);
 
-        let mut second = begin(&replica, policy.clone(), 1, "link-2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, policy.clone(), 1, "link-2", "lease").unwrap();
         add_entries(&mut second, vec![keep.clone()], &replica).unwrap();
         let planned2 = plan(&mut second, &replica).unwrap();
         assert_eq!(planned2.ownership.len(), 1);
@@ -2977,7 +3095,7 @@ mod tests {
 
         // Rename a managed file: the old name is repaired, the new name is foreign.
         fs::rename(root.join("keep.txt"), root.join("moved.txt")).unwrap();
-        let mut third = begin(&replica, policy.clone(), 1, "link-3", "lease").unwrap();
+        let mut third = begin_sweep(&replica, policy.clone(), 1, "link-3", "lease").unwrap();
         add_entries(&mut third, vec![keep], &replica).unwrap();
         let planned3 = plan(&mut third, &replica).unwrap();
         assert_eq!(
@@ -3000,7 +3118,7 @@ mod tests {
         let policy = managed_policy();
         let (keep, keep_digest) = file_entry("keep.txt", "keep");
         put_blob(&replica, &keep_digest, b"keep").unwrap();
-        let mut first = begin(&replica, policy.clone(), 0, "stat-1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "stat-1", "lease").unwrap();
         add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
         let planned = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
@@ -3036,7 +3154,7 @@ mod tests {
             normalization_insensitive: false,
             preserving: true,
         });
-        let mut txn = begin(&replica, policy.clone(), 0, "alias-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "alias-1", "lease").unwrap();
         add_entries(&mut txn, vec![entry], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert!(planned.ownership.is_empty(), "an alias is not foreign");
@@ -3055,14 +3173,14 @@ mod tests {
         let policy = managed_policy();
         let (entry, digest) = file_entry("a.txt", "a");
         put_blob(&replica, &digest, b"a").unwrap();
-        let mut first = begin(&replica, policy.clone(), 0, "sweep-1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "sweep-1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let planned = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
         assert_eq!(replica.generation, 1);
 
         fs::write(root.join("foreign.txt"), b"foreign").unwrap();
-        let mut second = begin(&replica, policy.clone(), 1, "sweep-2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, policy.clone(), 1, "sweep-2", "lease").unwrap();
         add_entries(&mut second, vec![entry.clone()], &replica).unwrap();
         let planned2 = plan(&mut second, &replica).unwrap();
         assert!(planned2.changes.is_empty());
@@ -3075,7 +3193,7 @@ mod tests {
 
         // Simulate an interrupted applying journal whose sweep already ran, then run it twice.
         fs::write(root.join("foreign.txt"), b"foreign").unwrap();
-        let mut second = begin(&replica, policy.clone(), 1, "sweep-3", "lease").unwrap();
+        let mut second = begin_sweep(&replica, policy.clone(), 1, "sweep-3", "lease").unwrap();
         add_entries(&mut second, vec![file_entry("a.txt", "a").0], &replica).unwrap();
         let planned4 = plan(&mut second, &replica).unwrap();
         let mut record = second.clone();
@@ -3104,13 +3222,13 @@ mod tests {
         let policy = managed_policy();
         let (entry, digest) = file_entry("a.txt", "a");
         put_blob(&replica, &digest, b"a").unwrap();
-        let mut first = begin(&replica, policy.clone(), 0, "changed-1", "lease").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "changed-1", "lease").unwrap();
         add_entries(&mut first, vec![entry.clone()], &replica).unwrap();
         let planned = plan(&mut first, &replica).unwrap();
         commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
 
         fs::write(root.join("target.txt"), b"old").unwrap();
-        let mut second = begin(&replica, policy.clone(), 1, "changed-2", "lease").unwrap();
+        let mut second = begin_sweep(&replica, policy.clone(), 1, "changed-2", "lease").unwrap();
         add_entries(&mut second, vec![entry.clone()], &replica).unwrap();
         let planned2 = plan(&mut second, &replica).unwrap();
         assert_eq!(planned2.ownership.len(), 1);
@@ -3140,7 +3258,7 @@ mod tests {
         replica.manifest = Manifest::from_entries(vec![dir.clone(), keep.clone()]).unwrap();
         replica.generation = 1;
         let policy = managed_policy();
-        let mut txn = begin(&replica, policy.clone(), 1, "dir-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 1, "dir-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert!(planned.ownership_required);
@@ -3180,7 +3298,7 @@ mod tests {
             1,
             "only the root is read; the excluded directory is not entered"
         );
-        let mut txn = begin(&replica, policy.clone(), 0, "excluded-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "excluded-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -3195,7 +3313,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let _mount = crate::ownership::set_test_mount(root.join("mnt"));
-        let mut txn = begin(&replica, policy.clone(), 0, "mount-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "mount-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         assert!(planned.ownership.is_empty());
@@ -3218,7 +3336,7 @@ mod tests {
             fs::write(root.join(format!("foreign-{index:03}.txt")), b"x").unwrap();
         }
         let policy = managed_policy();
-        let mut txn = begin(&replica, policy.clone(), 0, "truncated-1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "truncated-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
@@ -3244,6 +3362,7 @@ mod tests {
             phase: "entries".into(),
             policy: policy.clone(),
             matcher_digest: None,
+            sweep: true,
             lease_id: String::new(),
             claim_id: String::new(),
             replica_id: 0,
@@ -3274,7 +3393,7 @@ mod tests {
         let mut replica = replica(&root, &state);
         let (first, first_digest) = file_entry("a.txt", "one");
         put_blob(&replica, &first_digest, b"one").unwrap();
-        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         add_entries(&mut txn, vec![first], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
@@ -3286,7 +3405,7 @@ mod tests {
 
         let (second, second_digest) = file_entry("a.txt", "two");
         put_blob(&replica, &second_digest, b"two").unwrap();
-        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        let mut txn2 = begin_sweep(&replica, Policy::default(), 1, "t2", "lease").unwrap();
         add_entries(&mut txn2, vec![second], &replica).unwrap();
         let planned2 = plan(&mut txn2, &replica).unwrap();
         commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
@@ -3297,6 +3416,305 @@ mod tests {
             "replacement mtime {after} must exceed the previous {future}"
         );
         assert_eq!(fs::read(&target).unwrap(), b"two");
+    }
+
+    #[test]
+    fn a_claim_transaction_never_sweeps_and_never_requires_a_grant() {
+        let (root, state) = temp_workspace("claim-no-sweep");
+        let mut replica = adopted_replica(&root, &state, &[("kept.txt", "keep")]);
+        let policy = managed_policy();
+        let (keep, keep_digest) = file_entry("kept.txt", "keep");
+        put_blob(&replica, &keep_digest, b"keep").unwrap();
+        let mut first = begin(&replica, policy.clone(), 0, "claim-1", "lease").unwrap();
+        add_entries(&mut first, vec![keep.clone()], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        assert!(planned.ownership.is_empty());
+        let (generation, _, _) =
+            commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        let mut second = begin(&replica, policy.clone(), generation, "claim-2", "lease").unwrap();
+        add_entries(&mut second, vec![keep], &replica).unwrap();
+        let planned2 = plan(&mut second, &replica).unwrap();
+        assert!(planned2.changes.is_empty());
+        assert!(planned2.ownership.is_empty());
+        assert!(!planned2.ownership_required);
+        let (generation2, _, skipped) =
+            commit(&mut second, &mut replica, &planned2.plan_digest, None).unwrap();
+        assert_eq!(
+            generation2, generation,
+            "a claim sync has no changes to commit"
+        );
+        assert!(skipped.is_empty());
+        assert!(
+            root.join("foreign.txt").exists(),
+            "a claim transaction never sweeps a foreign path"
+        );
+    }
+
+    #[test]
+    fn a_claim_commit_still_checks_the_root_identity() {
+        let (root, state) = temp_workspace("claim-root-mismatch");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        let (entry, digest) = file_entry("a.txt", "one");
+        put_blob(&replica, &digest, b"one").unwrap();
+        let mut txn = begin(&replica, managed_policy(), 0, "claim-root", "lease").unwrap();
+        add_entries(&mut txn, vec![entry], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let replacement = state.join("replacement-root");
+        fs::create_dir(&replacement).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::rename(&replacement, &root).unwrap();
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "ROOT_MISMATCH", "{error}");
+    }
+
+    #[test]
+    fn a_foreign_directory_with_retained_content_is_not_planned_as_a_delete() {
+        let (root, state) = temp_workspace("retained-content");
+        let mut replica = replica(&root, &state);
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/x.log"), b"x").unwrap();
+        let policy = Policy {
+            excludes: vec!["*.log".into()],
+            ..managed_policy()
+        };
+        let mut txn = begin_sweep(&replica, policy, 0, "retained-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.changes.is_empty());
+        assert!(
+            planned.ownership.is_empty(),
+            "an undeletable parent is not foreign"
+        );
+        assert_eq!(
+            txn.retained,
+            vec![RetainedEntry {
+                path: "a".into(),
+                reason: "content".into(),
+            }]
+        );
+        let (_, _, skipped) = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(
+            skipped,
+            vec![SweepSkip {
+                path: "a".into(),
+                reason: "content".into(),
+            }]
+        );
+        assert!(root.join("a").is_dir(), "the retained directory survives");
+        assert!(root.join("a/x.log").exists());
+    }
+
+    #[test]
+    fn a_fully_foreign_directory_is_deleted_with_its_children() {
+        let (root, state) = temp_workspace("foreign-dir-delete");
+        let mut replica = replica(&root, &state);
+        fs::create_dir_all(root.join("a/nested")).unwrap();
+        fs::write(root.join("a/one"), b"1").unwrap();
+        fs::write(root.join("a/nested/two"), b"2").unwrap();
+        let mut txn = begin_sweep(&replica, managed_policy(), 0, "foreign-dir-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert_eq!(
+            planned
+                .ownership
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "a/nested", "a/nested/two", "a/one"]
+        );
+        assert!(
+            !planned.ownership_required,
+            "a created replica owns the paths"
+        );
+        let (_, _, skipped) = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(!root.join("a").exists(), "the whole foreign tree is swept");
+    }
+
+    #[test]
+    fn a_normalization_alias_is_kept() {
+        let (root, state) = temp_workspace("normalization-alias");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        replica.manifest =
+            Manifest::from_entries(vec![file_entry("caf\u{e9}.txt", "x").0]).unwrap();
+        fs::write(root.join("cafe\u{301}.txt"), b"x").unwrap();
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: false,
+            normalization_insensitive: true,
+            preserving: true,
+        });
+        let mut txn = begin_sweep(
+            &replica,
+            managed_policy(),
+            0,
+            "normalization-alias-1",
+            "lease",
+        )
+        .unwrap();
+        add_entries(&mut txn, vec![file_entry("caf\u{e9}.txt", "x").0], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(
+            planned.ownership.is_empty(),
+            "an NFD spelling of a managed NFC name is an alias"
+        );
+        abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn an_alias_directory_matches_its_children_against_the_managed_names() {
+        let (root, state) = temp_workspace("alias-children");
+        let mut replica = adopted_replica(&root, &state, &[]);
+        // The manifest names the file but omits the parent directory entry; the parent is still
+        // managed by implication for alias detection.
+        replica.manifest =
+            Manifest::from_entries(vec![file_entry("Dir/app.txt", "app").0]).unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/app.txt"), b"app").unwrap();
+        fs::write(root.join("dir/foreign.txt"), b"foreign").unwrap();
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: true,
+            normalization_insensitive: false,
+            preserving: true,
+        });
+        let mut txn =
+            begin_sweep(&replica, managed_policy(), 0, "alias-children-1", "lease").unwrap();
+        add_entries(&mut txn, vec![file_entry("Dir/app.txt", "app").0], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert_eq!(
+            planned
+                .ownership
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Dir/foreign.txt"],
+            "children of an alias are matched under the managed spelling"
+        );
+        assert!(planned.changes.is_empty());
+        abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn a_special_file_is_refused_loudly() {
+        let (root, state) = temp_workspace("special-file");
+        let fifo = root.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let replica = adopted_replica(&root, &state, &[]);
+        let mut txn = begin_sweep(&replica, managed_policy(), 0, "special-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let error = plan(&mut txn, &replica).unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_METADATA");
+        let data = error.data.unwrap();
+        assert_eq!(data["reason"], "special-file");
+        assert_eq!(data["path"], "pipe");
+        assert_eq!(
+            inspect(&replica.state).unwrap().unwrap().phase,
+            "entries",
+            "the transaction does not advance to planned"
+        );
+        abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn a_special_file_inside_an_excluded_directory_is_not_entered() {
+        let (root, state) = temp_workspace("special-file-excluded");
+        fs::create_dir_all(root.join("excluded")).unwrap();
+        let fifo = root.join("excluded/pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let replica = adopted_replica(&root, &state, &[]);
+        let policy = Policy {
+            excludes: vec!["excluded/".into()],
+            ..managed_policy()
+        };
+        let mut txn = begin_sweep(&replica, policy, 0, "special-2", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership.is_empty());
+        assert!(planned.changes.is_empty());
+        abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn a_non_utf8_name_is_refused_loudly() {
+        use std::os::unix::ffi::OsStringExt;
+        let (root, state) = temp_workspace("non-utf8");
+        let name = std::ffi::OsString::from_vec(vec![b'f', 0xFF]);
+        fs::write(root.join(&name), b"x").unwrap();
+        let replica = adopted_replica(&root, &state, &[]);
+        let mut txn = begin_sweep(&replica, managed_policy(), 0, "non-utf8-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let error = plan(&mut txn, &replica).unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_METADATA");
+        let data = error.data.unwrap();
+        assert_eq!(data["reason"], "non-utf8");
+        assert_eq!(data["path"], "f\u{fffd}");
+        abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn a_non_preserving_exact_filesystem_is_refused_before_the_plan() {
+        let (root, state) = temp_workspace("non-preserving");
+        let replica = adopted_replica(&root, &state, &[]);
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: false,
+            normalization_insensitive: false,
+            preserving: false,
+        });
+        let mut txn =
+            begin_sweep(&replica, managed_policy(), 0, "non-preserving-1", "lease").unwrap();
+        add_entries(&mut txn, vec![], &replica).unwrap();
+        let error = plan(&mut txn, &replica).unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_METADATA");
+        assert_eq!(error.data.unwrap()["reason"], "non-preserving");
+        assert_eq!(
+            inspect(&replica.state).unwrap().unwrap().phase,
+            "entries",
+            "the plan was refused before it was computed"
+        );
+        abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_ownership_overwrite_is_a_plan_mismatch() {
+        let (root, state) = temp_workspace("overwrite-toctou");
+        let mut replica = replica(&root, &state);
+        let (first, first_digest) = file_entry("a.txt", "a");
+        put_blob(&replica, &first_digest, b"a").unwrap();
+        let mut initial =
+            begin_sweep(&replica, managed_policy(), 0, "overwrite-1", "lease").unwrap();
+        add_entries(&mut initial, vec![first.clone()], &replica).unwrap();
+        let planned = plan(&mut initial, &replica).unwrap();
+        commit(&mut initial, &mut replica, &planned.plan_digest, None).unwrap();
+
+        // b.txt exists on disk but not in the previous manifest, so writing it is a foreign
+        // overwrite with a recorded identity.
+        fs::write(root.join("b.txt"), b"old").unwrap();
+        let (second, second_digest) = file_entry("b.txt", "new");
+        put_blob(&replica, &second_digest, b"new").unwrap();
+        let mut txn = begin_sweep(&replica, managed_policy(), 1, "overwrite-2", "lease").unwrap();
+        add_entries(&mut txn, vec![first, second], &replica).unwrap();
+        let planned2 = plan(&mut txn, &replica).unwrap();
+        assert_eq!(
+            planned2
+                .ownership
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.action.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("b.txt", "overwrite")]
+        );
+        // Replace the target after the plan but before the delete pass.
+        fs::write(root.join("replacement.txt"), b"someone else").unwrap();
+        fs::rename(root.join("replacement.txt"), root.join("b.txt")).unwrap();
+        let error = commit(&mut txn, &mut replica, &planned2.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "PLAN_MISMATCH", "{error}");
+        assert_eq!(
+            fs::read(root.join("b.txt")).unwrap(),
+            b"someone else",
+            "a replaced target is never overwritten"
+        );
     }
 }
 

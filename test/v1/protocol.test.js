@@ -78,6 +78,44 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     assert.equal(noop.generation, result.generation, 'a no-op apply must not bump the generation');
   });
 
+  test('plans and applies names that differ only in case on an exact filesystem', async (t) => {
+    const caseSource = path.join(base, 'case-source');
+    const caseReplica = path.join(base, 'case-replica');
+    fs.mkdirSync(caseSource, { recursive: true });
+    fs.writeFileSync(path.join(caseSource, 'Makefile'), 'upper\n');
+    fs.writeFileSync(path.join(caseSource, 'makefile'), 'lower\n');
+    const probe = path.join(base, 'CASE-PROBE');
+    fs.writeFileSync(probe, '');
+    const folds = fs.existsSync(probe.toLowerCase());
+    fs.rmSync(probe, { force: true });
+    if (folds) {
+      t.skip('case-folding filesystem');
+      return;
+    }
+    const plan = await syncWorkspace(client, matcher, {
+      mode: 'plan',
+      workspaceId: 'v1-case-names',
+      source: caseSource,
+      root: caseReplica,
+      excludes: [],
+    });
+    assert.equal(
+      plan.changes.filter((change) => change.action === 'add').length,
+      2,
+      JSON.stringify(plan.changes),
+    );
+    const applied = await syncWorkspace(client, matcher, {
+      mode: 'apply',
+      workspaceId: 'v1-case-names',
+      source: caseSource,
+      root: caseReplica,
+      excludes: [],
+    });
+    assert.ok(applied.generation >= 1, JSON.stringify(applied));
+    assert.equal(fs.readFileSync(path.join(caseReplica, 'Makefile'), 'utf8'), 'upper\n');
+    assert.equal(fs.readFileSync(path.join(caseReplica, 'makefile'), 'utf8'), 'lower\n');
+  });
+
   test('batches a manifest larger than one control frame', async () => {
     const many = path.join(base, 'many-source');
     const manyReplica = path.join(base, 'many-replica');

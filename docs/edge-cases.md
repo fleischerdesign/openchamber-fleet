@@ -218,13 +218,16 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | INV-05 | A legacy state without the ownership fields is adopted with no grant, no policy and no root identity | `agent/src/sync.rs` tests |
 | INV-06 | Classification is by byte-exact path: a recycled inode, a hardlink and a rename never make a foreign path managed; a hardlink is only unlinked | `agent/src/sync.rs` tests |
 | INV-07 | A missing, corrupt or stale stat cache does not change ownership classification | `agent/src/sync.rs` tests |
-| INV-08 | A disk name that folds to a managed sibling is an alias and is never deleted | `agent/src/sync.rs` tests |
-| INV-09 | Two new names that fold to one entry are `NAME_COLLISION` before a journal; an exact filesystem keeps `Foo` and `foo` | `agent/src/sync.rs`, `agent/src/probe.rs` tests |
+| INV-08 | A disk name that folds to a managed sibling is an alias and is never deleted; a directory alias is entered under the managed spelling and its children are compared with the managed names | `agent/src/sync.rs` tests |
+| INV-09 | Two new names that fold to one entry are `NAME_COLLISION` before a journal; an exact filesystem keeps `Foo` and `foo`; a preview treats uncached names as exact and its collision is a hint, while the claim-time probe is authoritative | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/v1/protocol.test.js` |
 | INV-10 | File→directory, directory→file and file↔symlink transitions complete without `UNSUPPORTED_METADATA` and clear the journal | `agent/src/sync.rs` tests |
-| INV-11 | A pure sweep keeps the generation; a replaced sweep target is skipped as `changed`; resume is idempotent; the sweep never enters an excluded directory and retains/reports a mount | `agent/src/sync.rs` tests |
-| INV-12 | An invariant no-op is only taken with an empty ownership set; exec under an invariant claim sweeps, a default claim does not; an adopt preview scans an unmanaged root read-only | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
-| INV-13 | A root identity mismatch is `ROOT_MISMATCH` before applying and never wipes state | `agent/src/sync.rs` tests |
+| INV-11 | A pure sweep keeps the generation and runs deepest first; a replaced delete target is skipped as `changed`; a replaced ownership overwrite is `PLAN_MISMATCH`; resume is idempotent; the sweep never enters an excluded directory and retains/reports a mount or a directory with retained content | `agent/src/sync.rs` tests |
+| INV-12 | Only an invariant claim sweeps: at plan/commit, at a no-op, and at an exec before the invariant was established under that claim. `claim` and `lease` never sweep or require a grant; after a first exec, a later exec verifies/repairs and keeps the first command's output. An adopt preview scans an unmanaged root read-only | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
+| INV-13 | A root identity mismatch is `ROOT_MISMATCH` before applying for every contract and never wipes state | `agent/src/sync.rs` tests |
 | INV-14 | `fleet workspaces own` lists the paths, does not grant without `--yes`, and grants exactly the listed set with it | `test/unit/cli.test.js` |
+| INV-15 | A non-UTF-8 name or special file outside an excluded/preserved subtree is `UNSUPPORTED_METADATA` with `path` and `reason`; an excluded subtree is not entered; a destination that rewrites names without folding is refused as `non-preserving` before the plan | `agent/src/sync.rs` tests |
+| INV-16 | Names fold with full NFD and full default case folding: `é` NFC/NFD, `ß`/`ss` and Greek sigma pairs classify correctly, and an exact filesystem never folds | `agent/src/probe.rs` tests |
+| INV-17 | A raw legacy lease flow (`workspace.lease`, `sync.begin` without `matcherDigest`, empty entries, plan, commit, then a new untracked file) succeeds and keeps the file; generation does not change | `agent/src/session.rs` test, `test/v1/invariant.test.js` |
 
 ## Recovery, failure, performance
 
