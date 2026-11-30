@@ -225,6 +225,9 @@ cargo test --manifest-path agent/Cargo.toml
 npm test             # TypeScript tests; set FLEET_AGENT_BIN to the built agent
 ```
 
+The released-agent compatibility gates skip when their variable is unset: `FLEET_AGENT_OLD_BIN`
+names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous release (v0.12.x).
+
 ## License
 
 MIT.

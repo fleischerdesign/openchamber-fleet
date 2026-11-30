@@ -1,7 +1,9 @@
 # Test coverage
 
 The ledger for [`edge-cases.md`](edge-cases.md). Rust tests run with `cargo test`; the controller
-tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent.
+tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent. The
+released-agent gates skip with a message when their variable is unset: `FLEET_AGENT_OLD_BIN`
+names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous release (v0.12.x).
 
 ## Covered
 
@@ -74,6 +76,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| Previous-release (v0.12) agent: probe fallback, pool claim, noop, fetch, changed content | CTL-45 | `test/v1/previous-release.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/v1/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |

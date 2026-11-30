@@ -36,6 +36,38 @@ jobs:
       - name: Bundles match the TypeScript sources
         run: git diff --exit-code extensions/openchamber/plugin/dist extensions/openchamber/service extensions/openchamber/supervisor
 
+  previous-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download the v0.12.0 agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/previous-release"
+          gh release download v0.12.0 \
+            --repo fleischerdesign/openchamber-fleet \
+            --pattern fleet-agent-x86_64-unknown-linux-gnu \
+            --pattern SHA256SUMS \
+            --dir "$RUNNER_TEMP/previous-release"
+          cd "$RUNNER_TEMP/previous-release"
+          sha256sum --check --ignore-missing SHA256SUMS
+          chmod +x fleet-agent-x86_64-unknown-linux-gnu
+      - name: Build
+        run: |
+          npm ci
+          npm run build
+          cargo build --manifest-path agent/Cargo.toml
+      - name: Previous release compatibility
+        env:
+          FLEET_AGENT_BIN: agent/target/debug/fleet-agent
+          FLEET_AGENT_PREV_BIN: ${{ runner.temp }}/previous-release/fleet-agent-x86_64-unknown-linux-gnu
+        run: node --test test/v1/previous-release.test.js
+
   nix:
     runs-on: ubuntu-latest
     steps:
