@@ -8,7 +8,7 @@
 //! and a new controller contend on the same primitive. Replicas 1..N-1 are roots below
 //! `<root>.fleet/replicas/<id>` and state below `<state>/<ws>/replicas/<id>`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -475,6 +475,22 @@ fn exists(workspace: &Workspace, id: u64) -> bool {
     workspace::replica_state(&workspace.state, id).exists()
 }
 
+/// Read the committed generation and digest from `state.json` only. A derived replica without a
+/// state file is a fresh empty replica; a corrupt or unreadable state file yields `None`.
+fn state_content(workspace: &Workspace, id: u64) -> Option<(u64, String)> {
+    let state_file = workspace::replica_state(&workspace.state, id).join("state.json");
+    if !state_file.exists() {
+        return if id == 0 {
+            None
+        } else {
+            Some((0, Manifest::empty().digest))
+        };
+    }
+    let text = fs::read_to_string(state_file).ok()?;
+    let state: workspace::WorkspaceState = serde_json::from_str(&text).ok()?;
+    Some((state.generation, state.manifest_digest))
+}
+
 fn snapshot(workspace: &Workspace, id: u64) -> (String, Option<u64>, Option<String>) {
     let state = workspace::replica_state(&workspace.state, id);
     let digest = workspace::Replica::load(
@@ -489,63 +505,98 @@ fn snapshot(workspace: &Workspace, id: u64) -> (String, Option<u64>, Option<Stri
     (digest, meta.last_used_at, meta.last_owner)
 }
 
-/// Identity captured while candidates are enumerated. The claim rechecks it under the registry
-/// lock before and after taking the claim lock, so a sweep that renamed a replica to trash between
-/// enumeration and lock cannot be mistaken for a freshly recreated empty replica.
-#[derive(Clone, Debug)]
+/// Identity captured while candidates are enumerated. A slot is a candidate when it exists, not
+/// when it loads cleanly: a damaged derived replica must still be selectable so the claim can wipe
+/// and heal it. The claim rechecks this identity under the registry lock before and after taking
+/// the claim lock, so a sweep that renamed a replica to trash between enumeration and lock cannot
+/// be mistaken for a freshly recreated empty replica.
+#[derive(Clone)]
 struct Candidate {
     id: u64,
-    generation: u64,
-    manifest_digest: String,
     state_dev: u64,
     state_ino: u64,
-    root_dev: u64,
-    root_ino: u64,
+    root: Option<(u64, u64)>,
+    content: Option<(u64, String)>,
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
 fn candidate_identity(workspace: &Workspace, id: u64) -> Option<Candidate> {
     let state = workspace::replica_state(&workspace.state, id);
-    let root = workspace::replica_root(&workspace.root, id);
-    let state_meta = fs::metadata(&state).ok()?;
-    let root_meta = fs::metadata(&root).ok()?;
-    if !state_meta.is_dir() || !root_meta.is_dir() {
+    if id == 0 && !state.join("state.json").exists() {
         return None;
     }
-    let replica = Replica::load(&workspace.id, id, root, state).ok()?;
+    let state_meta = fs::metadata(&state).ok()?;
+    if !state_meta.is_dir() {
+        return None;
+    }
     Some(Candidate {
         id,
-        generation: replica.generation,
-        manifest_digest: replica.manifest.digest,
         state_dev: state_meta.dev(),
         state_ino: state_meta.ino(),
-        root_dev: root_meta.dev(),
-        root_ino: root_meta.ino(),
+        root: file_identity(&workspace::replica_root(&workspace.root, id)),
+        content: state_content(workspace, id),
     })
 }
 
-fn candidate_matches(workspace: &Workspace, candidate: &Candidate) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateStatus {
+    Match,
+    Skipped,
+    Changed,
+}
+
+fn candidate_status(workspace: &Workspace, candidate: &Candidate) -> CandidateStatus {
     let state = workspace::replica_state(&workspace.state, candidate.id);
-    let root = workspace::replica_root(&workspace.root, candidate.id);
+    let Ok(state_meta) = fs::metadata(&state) else {
+        return CandidateStatus::Skipped;
+    };
+    if !state_meta.is_dir()
+        || state_meta.dev() != candidate.state_dev
+        || state_meta.ino() != candidate.state_ino
+    {
+        return CandidateStatus::Skipped;
+    }
+    if file_identity(&workspace::replica_root(&workspace.root, candidate.id)) != candidate.root {
+        return CandidateStatus::Skipped;
+    }
+    match &candidate.content {
+        Some((generation, digest)) => match state_content(workspace, candidate.id) {
+            Some((current_generation, current_digest))
+                if current_generation == *generation && current_digest == *digest =>
+            {
+                CandidateStatus::Match
+            }
+            _ => CandidateStatus::Changed,
+        },
+        None => CandidateStatus::Match,
+    }
+}
+
+fn candidate_identity_matches(workspace: &Workspace, candidate: &Candidate) -> bool {
+    let state = workspace::replica_state(&workspace.state, candidate.id);
     let Ok(state_meta) = fs::metadata(&state) else {
         return false;
     };
-    let Ok(root_meta) = fs::metadata(&root) else {
-        return false;
-    };
-    if state_meta.dev() != candidate.state_dev
-        || state_meta.ino() != candidate.state_ino
-        || root_meta.dev() != candidate.root_dev
-        || root_meta.ino() != candidate.root_ino
-    {
-        return false;
-    }
-    match Replica::load(&workspace.id, candidate.id, root, state) {
-        Ok(replica) => {
-            replica.generation == candidate.generation
-                && replica.manifest.digest == candidate.manifest_digest
-        }
-        Err(_) => false,
-    }
+    state_meta.is_dir()
+        && state_meta.dev() == candidate.state_dev
+        && state_meta.ino() == candidate.state_ino
+        && file_identity(&workspace::replica_root(&workspace.root, candidate.id)) == candidate.root
+}
+
+fn enumerate_candidates(workspace: &Workspace, request: &ClaimRequest, max: u64) -> Vec<Candidate> {
+    ordered_candidates(workspace, request, max)
+        .into_iter()
+        .filter_map(|id| candidate_identity(workspace, id))
+        .collect()
+}
+
+enum CandidateLock {
+    Locked(File, Replica),
+    Skipped,
+    Changed,
 }
 
 /// Lock only an existing candidate. This never creates the replica's state directory or root, so a
@@ -586,14 +637,14 @@ fn acquire_existing(lock_path: &Path) -> Result<Option<File>, String> {
 }
 
 /// Take a candidate's claim lock only after rechecking its enumerated identity under the registry
-/// lock. The registry lock is released before healing/verification, while the claim lock is held.
-fn lock_candidate(
-    workspace: &Workspace,
-    candidate: &Candidate,
-) -> PoolResult<Option<(File, Replica)>> {
+/// lock. Identity checks read `stat` and `state.json` only; the one full `Replica::load` happens
+/// after the registry lock is released and the claim lock is held.
+fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<CandidateLock> {
     let registry = workspace::registry_lock().map_err(PoolError::other)?;
-    if !candidate_matches(workspace, candidate) {
-        return Ok(None);
+    match candidate_status(workspace, candidate) {
+        CandidateStatus::Skipped => return Ok(CandidateLock::Skipped),
+        CandidateStatus::Changed => return Ok(CandidateLock::Changed),
+        CandidateStatus::Match => {}
     }
     let state = workspace::replica_state(&workspace.state, candidate.id);
     let root = workspace::replica_root(&workspace.root, candidate.id);
@@ -604,18 +655,32 @@ fn lock_candidate(
     }))
     .map_err(PoolError::other)?
     else {
-        return Ok(None);
+        return Ok(CandidateLock::Skipped);
     };
-    if !candidate_matches(workspace, candidate) {
+    if !candidate_identity_matches(workspace, candidate) {
         drop(file);
-        return Ok(None);
+        return Ok(CandidateLock::Skipped);
     }
-    let loaded = Replica::load(&workspace.id, candidate.id, root, state);
     drop(registry);
-    match loaded {
-        Ok(replica) => Ok(Some((file, replica))),
-        Err(_) if candidate.id != 0 => Ok(None),
-        Err(error) => Err(PoolError::other(error)),
+    match Replica::load(&workspace.id, candidate.id, root.clone(), state.clone()) {
+        Ok(replica) => Ok(CandidateLock::Locked(file, replica)),
+        Err(_) if candidate.id != 0 => Ok(CandidateLock::Locked(
+            file,
+            Replica {
+                workspace_id: workspace.id.clone(),
+                id: candidate.id,
+                root,
+                state: state.clone(),
+                store: workspace::store_root_for(candidate.id, &state),
+                generation: 0,
+                manifest: Manifest::empty(),
+                policy_digest: None,
+            },
+        )),
+        Err(error) => {
+            drop(file);
+            Err(PoolError::from_message(error))
+        }
     }
 }
 
@@ -626,21 +691,26 @@ fn ordered_candidates(workspace: &Workspace, request: &ClaimRequest, max: u64) -
             all.push(id);
         }
     }
+    // Selection reads each candidate once; the manifest load happens outside the registry lock.
+    let snapshots: HashMap<u64, (String, Option<u64>, Option<String>)> = all
+        .iter()
+        .map(|id| (*id, snapshot(workspace, *id)))
+        .collect();
     let digest_matches: HashSet<u64> = match request.desired_manifest_digest.as_deref() {
         Some(desired) => all
             .iter()
             .copied()
-            .filter(|id| snapshot(workspace, *id).0 == desired)
+            .filter(|id| snapshots[id].0 == desired)
             .collect(),
         None => HashSet::new(),
     };
     let affinity: HashSet<u64> = all
         .iter()
         .copied()
-        .filter(|id| snapshot(workspace, *id).2.as_deref() == Some(request.owner.as_str()))
+        .filter(|id| snapshots[id].2.as_deref() == Some(request.owner.as_str()))
         .collect();
     let mut mru = all.clone();
-    mru.sort_by_key(|id| std::cmp::Reverse(snapshot(workspace, *id).1.unwrap_or(0)));
+    mru.sort_by_key(|id| std::cmp::Reverse(snapshots[id].1.unwrap_or(0)));
 
     let mut ordered = Vec::new();
     let push = |id: u64, ordered: &mut Vec<u64>| {
@@ -885,21 +955,37 @@ pub fn claim(
         eprintln!("fleet-agent: idle replica sweep failed: {error}");
     }
 
-    let ordered = ordered_candidates(workspace, request, max);
-    let mut candidates: Vec<Candidate> = ordered
-        .into_iter()
-        .filter_map(|id| candidate_identity(workspace, id))
-        .collect();
+    let mut candidates = enumerate_candidates(workspace, request, max);
     if c0_stale {
         candidates.retain(|candidate| candidate.id != 0);
     }
     if explicit_zero && !candidates.iter().any(|candidate| candidate.id == 0) {
         return Err(recovery_required_zero());
     }
-    for candidate in candidates {
+    let mut reenumerated = false;
+    let mut index = 0;
+    while index < candidates.len() {
+        let candidate = candidates[index].clone();
         let id = candidate.id;
-        let Some((file, mut replica)) = lock_candidate(workspace, &candidate)? else {
-            continue;
+        let (file, mut replica) = match lock_candidate(workspace, &candidate)? {
+            CandidateLock::Skipped => {
+                index += 1;
+                continue;
+            }
+            CandidateLock::Changed => {
+                if reenumerated {
+                    index += 1;
+                    continue;
+                }
+                reenumerated = true;
+                candidates = enumerate_candidates(workspace, request, max);
+                if c0_stale {
+                    candidates.retain(|candidate| candidate.id != 0);
+                }
+                index = 0;
+                continue;
+            }
+            CandidateLock::Locked(file, replica) => (file, replica),
         };
         if id == 0 {
             if workspace::journal_exists(&replica.state) {
@@ -909,6 +995,7 @@ pub fn claim(
                 }
                 // c0 became stale after the candidate scan; skip it and keep looking.
                 c0_stale = true;
+                index += 1;
                 continue;
             }
         } else if let Err(error) = heal_derived(workspace, &mut replica) {
@@ -1125,6 +1212,21 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             return Ok(0);
         };
         mkdir_private(&trash_dir)?;
+        // Collect leftovers from earlier interrupted sweeps while the registry lock is held and
+        // before this sweep renames anything. A root renamed by another sweep that still has to be
+        // renamed back is never in this list. A new eviction's unique stamp cannot collide.
+        if let Ok(leftovers) = fs::read_dir(&trash_dir) {
+            for entry in leftovers.flatten() {
+                trash.push(entry.path());
+            }
+        }
+        if let Ok(leftovers) = fs::read_dir(&replicas_dir) {
+            for entry in leftovers.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(".trash-") {
+                    trash.push(entry.path());
+                }
+            }
+        }
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.chars().all(|character| character.is_ascii_digit()) {
@@ -1195,27 +1297,17 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             drop(lock);
         }
     }
-    // Reclaim leftovers from earlier interrupted sweeps. Deletion stays outside the registry lock.
-    let mut leftover = Vec::new();
-    if let Ok(entries) = fs::read_dir(&trash_dir) {
-        for entry in entries.flatten() {
-            leftover.push(entry.path());
-        }
-    }
-    if let Ok(entries) = fs::read_dir(&replicas_dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(".trash-") {
-                leftover.push(entry.path());
-            }
-        }
-    }
-    leftover.extend(trash);
-    for path in leftover {
-        if let Err(error) = fs::remove_dir_all(&path) {
-            eprintln!(
+    // Deletion stays outside the registry lock. The list was collected under the lock, so a
+    // leftover root that another sweep renamed back cannot be deleted here. A concurrent sweep may
+    // have won a path; `NotFound` is success.
+    for path in trash {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
                 "fleet-agent: could not delete eviction trash {}: {error}",
                 path.display()
-            );
+            ),
         }
     }
     Ok(evicted)
@@ -1364,6 +1456,31 @@ mod tests {
         };
         workspace::write_json_atomic(&ws.state.join("state.json"), &value).unwrap();
         workspace::write_json_atomic(&ws.state.join("manifest.json"), manifest).unwrap();
+    }
+
+    fn seed_derived(
+        ws: &Workspace,
+        id: u64,
+        generation: u64,
+        manifest: &Manifest,
+    ) -> (PathBuf, PathBuf) {
+        let state = workspace::replica_state(&ws.state, id);
+        let root = workspace::replica_root(&ws.root, id);
+        mkdir_private(&state).unwrap();
+        mkdir_private(&root).unwrap();
+        let derived = Workspace {
+            state: state.clone(),
+            root: root.clone(),
+            ..ws.clone()
+        };
+        seed_state(&derived, generation, manifest);
+        let mut meta = read_meta(ws, id);
+        meta.replica_id = id;
+        meta.root = root.to_string_lossy().to_string();
+        meta.created_at = 1;
+        meta.last_used_at = Some(now_ms().saturating_sub(60_000));
+        workspace::write_json_atomic(&meta_path(ws, id), &meta).unwrap();
+        (state, root)
     }
 
     fn request(owner: &str) -> ClaimRequest {
@@ -1587,7 +1704,10 @@ mod tests {
         assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 1);
         assert!(!state1.exists());
         assert!(!root1.exists());
-        assert!(lock_candidate(&ws, &identity).unwrap().is_none());
+        assert!(matches!(
+            lock_candidate(&ws, &identity).unwrap(),
+            CandidateLock::Skipped
+        ));
         assert!(
             !state1.exists(),
             "a vanished candidate must not be recreated empty"
@@ -1607,9 +1727,191 @@ mod tests {
         };
         seed_state(&derived_ws, 0, &Manifest::empty());
         let recreated = candidate_identity(&ws, 1).unwrap();
-        assert_ne!(identity.state_ino, recreated.state_ino);
-        assert!(lock_candidate(&ws, &identity).unwrap().is_none());
-        assert!(lock_candidate(&ws, &recreated).unwrap().is_some());
+        assert!(matches!(
+            lock_candidate(&ws, &identity).unwrap(),
+            CandidateLock::Skipped
+        ));
+        assert!(matches!(
+            lock_candidate(&ws, &recreated).unwrap(),
+            CandidateLock::Locked(_, _)
+        ));
+    }
+
+    #[test]
+    fn a_changed_candidate_reports_changed_and_relocks() {
+        let base = temp("candidate-changed");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
+        let candidate = candidate_identity(&ws, 1).unwrap();
+        let content = b"changed";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let manifest = Manifest::from_entries(vec![Entry {
+            path: "a.txt".into(),
+            kind: "file".into(),
+            mode: "0644".into(),
+            size: content.len() as u64,
+            mtime_ms: 0,
+            digest: Some(digest),
+            link: None,
+        }])
+        .unwrap();
+        let derived = Workspace {
+            state: state1,
+            root: root1,
+            ..ws.clone()
+        };
+        seed_state(&derived, 1, &manifest);
+        assert!(matches!(
+            lock_candidate(&ws, &candidate).unwrap(),
+            CandidateLock::Changed
+        ));
+        let fresh = candidate_identity(&ws, 1).unwrap();
+        assert!(matches!(
+            lock_candidate(&ws, &fresh).unwrap(),
+            CandidateLock::Locked(_, _)
+        ));
+    }
+
+    #[test]
+    fn a_corrupt_derived_state_is_wiped_and_claimed() {
+        let base = temp("claim-corrupt-derived");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, _root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
+        fs::write(state1.join("state.json"), b"junk").unwrap();
+        fs::write(state1.join("manifest.json"), b"junk").unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
+        assert!(
+            !state1.join("state.json").exists(),
+            "a corrupt materialization is wiped, not trusted"
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_derived_replica_with_a_missing_root_is_wiped_and_claimed() {
+        let base = temp("claim-missing-root");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (_state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
+        fs::remove_dir_all(&root1).unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
+        assert!(root1.is_dir(), "healing recreates the derived root");
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn replica_zero_with_a_missing_root_stays_claimable() {
+        let base = temp("claim-zero-missing-root");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let zero = claim(&ws, &request("warm"), load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let derived = claim(&ws, &request("derived"), load_policy(&ws)).unwrap();
+        assert_eq!(derived.replica_id, 1);
+        drop(derived);
+        drop(zero);
+        fs::remove_dir_all(&ws.root).unwrap();
+
+        let mut preferred = request("preferred");
+        preferred.prefer = Some(0);
+        let claimed = claim(&ws, &preferred, load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 0);
+        assert!(
+            !ws.root.exists(),
+            "a candidate claim never recreates the root"
+        );
+        drop(claimed);
+
+        let mut only_zero = request("only-zero");
+        only_zero.max_replicas = Some(1);
+        let claimed = claim(&ws, &only_zero, load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 0);
+        assert!(!ws.root.exists());
+        drop(claimed);
+
+        let mut no_derived = request("no-derived");
+        no_derived.create_derived = false;
+        let claimed = claim(&ws, &no_derived, load_policy(&ws)).unwrap();
+        assert_eq!(
+            claimed.replica_id, 0,
+            "without derived creation a missing c0 root must not fall through to replica 1"
+        );
+        assert!(!ws.root.exists());
+        assert!(exists(&ws, 1), "replica 1 is left for a later pool claim");
+        drop(claimed);
+    }
+
+    #[test]
+    fn a_corrupt_replica_zero_manifest_is_store_corrupt() {
+        let base = temp("claim-corrupt-zero");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let zero = claim(&ws, &request("warm"), load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        drop(zero);
+        seed_derived(&ws, 1, 0, &Manifest::empty());
+        fs::write(ws.state.join("manifest.json"), b"junk").unwrap();
+
+        let error = claim(&ws, &request("victim"), load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "STORE_CORRUPT");
+        assert!(exists(&ws, 1), "replica 1 must not be silently claimed");
+
+        let mut preferred = request("preferred");
+        preferred.prefer = Some(0);
+        let error = claim(&ws, &preferred, load_policy(&ws)).unwrap_err();
+        assert_eq!(
+            error.code, "STORE_CORRUPT",
+            "prefer:0 must report the corrupt manifest, not a stale journal"
+        );
+    }
+
+    #[test]
+    fn a_failed_state_rename_undoes_the_root_rename_and_continues() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: permissions do not fail for root");
+            return;
+        }
+        let base = temp("sweep-undo");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
+        let (state2, root2) = seed_derived(&ws, 2, 0, &Manifest::empty());
+        let replicas = ws.state.join("replicas");
+        let mode = fs::metadata(&replicas).unwrap().permissions().mode();
+        fs::set_permissions(&replicas, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = sweep_idle(&ws, &idle_policy(3, 1));
+        fs::set_permissions(&replicas, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(result.unwrap(), 0);
+        for (state, root) in [(state1, root1), (state2, root2)] {
+            assert!(state.exists(), "the state rename failure keeps the state");
+            assert!(root.exists(), "the failed eviction must restore the root");
+        }
+        let trash = workspace::fleet_dir(&ws.root).join("trash");
+        assert_eq!(
+            fs::read_dir(&trash)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "an undone root rename leaves no trash"
+        );
     }
 
     #[test]
