@@ -55,7 +55,10 @@ desired path        page type differs from disk -> transition (delete pass), nev
 
 
 - `state.json` carries `origin`, `ownership`, `policy` and `rootIdentity`; a legacy state without
-  them is `adopted` with no grant and no policy.
+  them is `adopted` with no grant and no policy. `rootIdentity` is `{dev, ino, birthNs?}` and is
+  compared by `dev`, `ino` and the birth time: a recorded birth time must be present and equal, an
+  unrecorded one is not checked. `st_dev` may change across a reboot on btrfs, LVM or device-mapper;
+  that is reported as `ROOT_MISMATCH` and never wipes the state, the journal or the root.
 - A grant is durable per compiled matcher digest and valid only while the root identity matches.
   It is written with the generation in one state write.
 - `adopt=true` consents to M0. The first sync removes M0 minus M_new as owned paths. Anything that
@@ -100,26 +103,42 @@ desired path        page type differs from disk -> transition (delete pass), nev
   path that must end absent (a managed delete or a foreign sweep delete) whose object no longer
   matches `pre` is skipped as `changed`. Unchanged managed paths stay under drift repair.
 - The `applying` record carries `pre`: the object identity of every path named by a change,
-  transition or ownership entry, sorted by path bytes. Files and symlinks are
-  `(type, dev, ino, ctimeNs)`; directories are `(type, dev, ino)`. Ownership paths copy the plan
-  entry; every other path takes one commit-time `lstat`. A path with no `pre` entry was absent at
-  commit. Resume never rescans to build it.
+  transition or ownership entry, sorted by path bytes. A file or symlink is
+  `(type, dev, ino, birthNs?, size, mtimeNs)`; a directory is `(type, dev, ino, birthNs?)`;
+  `other` never matches. ctime, the link count, the mode and atime are never part of it. Ownership
+  paths copy the plan entry; every other path takes one commit-time `lstat`. A path with no `pre`
+  entry was absent at commit. Resume never rescans to build it.
+- "Disk == `pre`" means type, `dev` and `ino` are equal, a recorded `birthNs` is present and equal
+  on the current object (a missing current value fails closed) while an unrecorded one is not
+  checked, and for a non-directory `size` and `mtimeNs` are also equal. `pre` is tested before
+  desired everywhere a step is decided, so old content is hashed only for a path that does not
+  match `pre`.
 - Resume decides from `pre`, the desired entry and the plan class, never from the current disk
   type alone:
   - add: absent writes; disk equals desired is done; anything else blocks `appeared`;
   - plain update: absent writes; disk equals `pre` overwrites; disk equals desired is done;
     anything else blocks `replaced`;
-  - transition or granted file/symlink overwrite: absent writes; disk equals `pre` deletes then
-    writes; disk equals desired is done; anything else blocks `replaced`;
+  - transition to a file or symlink, or granted file/symlink overwrite: absent writes; disk equals
+    `pre` deletes then writes; disk equals desired is done; anything else blocks `replaced`;
+  - transition to a directory: absent creates; disk equals `pre` deletes then creates; a directory
+    whose check holds is adopted and receives the manifest mode; anything else blocks `replaced`;
   - granted directory/directory overwrite: absent creates; the planned directory whose `pre`
     identity matches and whose directory check holds is kept; anything else blocks `replaced`;
-  - directory Fleet creates: absent creates; a directory whose check holds is done; anything else
-    blocks;
+  - directory Fleet creates: absent creates; a directory whose check holds is adopted; anything
+    else blocks;
   - managed delete and foreign sweep delete: absent is done; disk equals `pre` is deleted (`rmdir`
-    for a directory); anything else skips `changed`.
-  - The directory check requires a real directory on the root's device, the `pre` `(dev, ino)` when
-    `pre` was a directory, and every child to be a desired path, a delete change, an ownership
-    path, a retained path, excluded by the journal's policy, or `.fleet-tmp-*`/`.fleet-probe-*`.
+    for a directory); anything else, including a directory that is not the `pre` object, skips
+    `changed`.
+  - The directory check requires a real directory on the root's device, the `pre` type, device,
+    inode and birth time when `pre` was a directory, and every child to be a desired path, a delete
+    change, an ownership path, a retained path, excluded by the journal's policy, or
+    `.fleet-tmp-*`/`.fleet-probe-*`.
+  - A directory Fleet creates after commit — an add, a transition to a directory, or an absent
+    directory/directory overwrite — is adopted only when the check holds; it receives the manifest
+    mode, is never deleted, and no third-party child is touched. Without a birth time a directory
+    falls back to `(dev, ino)`; inode reuse can then look like the recorded directory, but adoption
+    never deletes and no child is touched, and `rmdir` removes only an empty directory. A file
+    handle from `name_to_handle_at` would be stronger and is not used in this round.
   - A schema-2 journal from an earlier build has no `pre`: it writes absent paths, finishes paths
     that already equal the desired entry, blocks planned paths that must hold an entry, and skips
     deletes. It never deletes.
@@ -135,7 +154,7 @@ Crash windows:
 | part of the delete pass | journal `applying`; resume deletes only objects matching `pre` and blocks a mandatory path that no longer matches |
 | a sweep delete target was replaced by another process | `pre` differs: skipped as `changed` and reported; the third party's object stays |
 | an overwrite or transition target was replaced | recoverable `PLAN_MISMATCH`; the journal is kept and the third party's object is untouched |
-| directories created, before writes | a planned directory whose check holds is done; a replacement directory or unexpected child blocks |
+| directories created, before writes | a planned directory whose check holds is adopted with the manifest mode; a replacement directory, a new birth time or an unexpected child blocks |
 | state written, before journal clear | resume repeats the idempotent finish |
 | root replaced | `ROOT_MISMATCH`; state and journal are not wiped |
 | pre-0.13 or newer journal | `STATE_TOO_OLD`/`STATE_TOO_NEW`; nothing is resumed, wiped or deleted |
@@ -194,7 +213,7 @@ Derived healing under a fresh claim:
 | committed state, no journal | use the replica as-is |
 | `state.json`/`manifest.json` exists but does not load | retained: `STORE_CORRUPT`; never wiped |
 | `state.json` loads but records another root path | retained: `ROOT_MISMATCH`; never wiped |
-| root missing, unreadable or at a different `(dev,ino)` than the recorded `rootIdentity` | retained: `ROOT_MISMATCH`; state, journal and the object at the path are untouched |
+| root missing, unreadable or at a different `(dev, ino, birthNs)` than the recorded `rootIdentity` | retained: `ROOT_MISMATCH`; state, journal and the object at the path are untouched |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a

@@ -173,7 +173,7 @@
     {
       "code": "ROOT_MISMATCH",
       "retryable": false,
-      "meaning": "the replica root (dev, ino) differs from the identity recorded in state; the tree was replaced"
+      "meaning": "the replica root (dev, ino, birthNs) differs from the identity recorded in state; the tree was replaced"
     }
   ]
 }

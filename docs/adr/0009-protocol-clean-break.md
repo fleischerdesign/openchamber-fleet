@@ -42,10 +42,17 @@ Protocol 1.3 is a clean break.
   journal with 0.12 before upgrading, upgrade the agent for a newer one, or remove the workspace
   state and re-adopt the root deliberately.
 - A schema-2 journal carries `pre`, the object identity of every planned path at the `applying`
-  record. The field is additive and defaulted: a journal from an earlier unreleased 0.13 build has
-  no `pre` and resumes as "no recorded object" — it writes absent paths, finishes paths that
-  already equal the desired entry, blocks planned paths that must hold an entry, and skips
-  deletes. It never deletes on an unrecorded identity.
+  record: `(type, dev, ino, birthNs?, size, mtimeNs)` for a file or symlink and
+  `(type, dev, ino, birthNs?)` for a directory. ctime, the link count, the mode and atime are never
+  part of it, because Fleet's own unlink or rename of one hardlink changes the ctime of the other
+  link and a directory's ctime changes whenever a child changes. The field is additive and
+  defaulted: a journal from an earlier unreleased 0.13 build has no `pre` and resumes as "no
+  recorded object" — it writes absent paths, finishes paths that already equal the desired entry,
+  blocks planned paths that must hold an entry, and skips deletes. It never deletes on an
+  unrecorded identity. A directory Fleet creates after commit (an add, a transition to a directory,
+  or an absent directory/directory overwrite) is adopted only when the directory check holds; it is
+  never deleted, no third-party child is touched, and without a birth time its identity falls back
+  to `(dev, ino)`.
 - Derived replicas follow the same rule: a pre-0.13 or newer journal, a root mismatch, a blocked
   mandatory removal and unloadable authoritative state are errors, not damage, and are never
   wiped. A replica with such state keeps its pool slot. Protocol 1.3 has no `replica.evict` RPC

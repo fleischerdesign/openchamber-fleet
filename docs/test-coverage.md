@@ -135,6 +135,10 @@ not compatibility.
 | Boolean false is an opt-out, not consent | CLI-04 | `test/unit/cli.test.js` |
 | Ownership is rechecked before the remote start | HOST-11 | `src/v1/operations.ts`, `src/supervisor/core.ts` |
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
+| Journal identity without ctime; hardlinked siblings update, delete and are overwritten | SYNC-25, SYNC-26 | `agent/src/sync.rs`, `agent/src/stat.rs` tests |
+| Crash mid-write with hardlinked siblings recovers | SYNC-27 | `agent/src/sync.rs` test, `test/v1/strategy-d.test.js` |
+| Directory birth-time identity and post-commit adoption | SYNC-28, INV-19, INV-20 | `agent/src/sync.rs`, `agent/src/stat.rs` tests |
+| Root identity includes birth time; a reused inode is retained | INV-13 | `agent/src/pool.rs` test |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
 | Stale c0 skipped by pool; explicit/no-alternative recovery; recovery lock | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
 | Claim-time eviction of idle derived replicas only; held/0 survive; untracked removed | POOL-05 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
@@ -153,7 +157,7 @@ not compatibility.
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
 | Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/v1/clean-break.test.js` |
-| Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-18 | `test/v1/strategy-d.test.js`, `agent/src/sync.rs` tests |
+| Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-20 | `test/v1/strategy-d.test.js`, `agent/src/sync.rs` tests |
 
 ## Planned (the failure suite)
 
@@ -167,11 +171,11 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 150 passed.
+- `cd agent && nix develop .. -c cargo test`: 172 passed.
 - `NODE_ENV=development FLEET_AGENT_BIN=agent/target/debug/fleet-agent node --test
-  'test/**/*.test.js'`: 335 tests, 334 passed, 1 skipped (the migration suite without a v0.12
+  'test/**/*.test.js'`: 351 tests, 349 passed, 2 skipped (the migration suite without a v0.12
   binary).
-- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 335 tests, 335 passed, 0 skipped.
+- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 351 tests, 351 passed, 0 skipped.
 
 ## Rule
 

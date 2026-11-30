@@ -41,6 +41,10 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SYNC-09 | Two controllers cannot mutate one replica; different replicas proceed in parallel | `agent/src/pool.rs` claim contention tests, `test/v1/failure.test.js` |
 | SYNC-10 | Symlinks are recreated, never followed | planned (agent test) |
 | SYNC-24 | A replica file is reflinked or copied, never hardlinked; bytes, mode and monotonic mtime match | `agent/src/sync.rs` tests |
+| SYNC-25 | The journal `pre` identity is type/dev/ino/birth plus size and mtime for a non-directory; ctime, link count, mode and atime are never part of it, so unlinking one hardlink does not make its sibling look replaced | `sync::tests::hardlinked_siblings_update_in_one_sync_without_a_plan_mismatch`, `stat::tests::object_identity_ignores_the_unlink_of_a_hardlink_sibling` |
+| SYNC-26 | Both names of a hardlinked file are deleted in one delete pass, and a granted overwrite of two linked foreign files writes both | `sync::tests::hardlinked_siblings_are_both_deleted_in_one_sync`, `sync::tests::a_granted_overwrite_of_two_linked_foreign_files_writes_both` |
+| SYNC-27 | A crash mid-write with hardlinked siblings recovers without `PLAN_MISMATCH` | `sync::tests::a_crash_mid_write_with_hardlinks_recovers`, `test/v1/strategy-d.test.js` |
+| SYNC-28 | A directory that reuses a recorded inode number but has a new birth time is blocked for an overwrite and skipped as `changed` for a delete; the third-party directory stays | `sync::tests::a_reused_directory_inode_with_a_new_birth_time_blocks_or_skips` |
 
 ## Execution
 
@@ -223,12 +227,14 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | INV-10 | File→directory, directory→file and file↔symlink transitions complete without `UNSUPPORTED_METADATA` and clear the journal | `agent/src/sync.rs` tests |
 | INV-11 | A pure sweep keeps the generation and runs deepest first; a replaced delete target is skipped as `changed`; a replaced ownership overwrite is recoverable `PLAN_MISMATCH` after `applying`; resume is idempotent and uses the journal grant; the sweep never enters an excluded directory and retains/reports a mount or a directory with retained content | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
 | INV-12 | Every claim sweeps at plan/commit, at a no-op, and at an exec before the invariant was established under that claim; after a first exec a later exec verifies/repairs (filtered by the claim's excludes) and keeps the first command's output. An adopt preview scans an unmanaged root read-only | `agent/src/session.rs` tests, `test/v1/invariant.test.js`, `test/v1/strategy-d.test.js` |
-| INV-13 | A root identity mismatch is `ROOT_MISMATCH` before applying or repairing and never wipes state | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
+| INV-13 | A root identity mismatch is `ROOT_MISMATCH` before applying or repairing and never wipes state; the identity includes the birth time, so a replacement that reuses the inode number is still a mismatch | `agent/src/sync.rs` tests, `pool::tests::a_derived_root_with_a_reused_inode_and_a_new_birth_time_is_retained`, `test/v1/strategy-d.test.js` |
 | INV-14 | `fleet workspaces own` lists the paths, does not grant without `--yes`, and grants exactly the listed set with it | `test/unit/cli.test.js` |
 | INV-15 | A non-UTF-8 name or special file outside an excluded subtree is `UNSUPPORTED_METADATA` with `path` and `reason`; an excluded subtree is not entered; a destination that rewrites names without folding is refused as `non-preserving` before the plan; a type conflict is refused as `type-conflict` with `retained` | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
 | INV-16 | Names fold with full NFD and full default case folding: `é` NFC/NFD, `ß`/`ss` and Greek sigma pairs classify correctly, and an exact filesystem never folds | `agent/src/probe.rs` tests |
 | INV-17 | A 0.12 journal is `STATE_TOO_OLD` and untouched; a 0.13 controller refuses a 0.12 agent after one connection; removed fields (`contract`, `leaseId`, `preserve`, `deleteManaged`) are `INVALID_REQUEST` | `test/v1/migration.test.js`, `test/v1/clean-break.test.js` |
 | INV-18 | A managed directory replaced by a user file is repaired; a managed file replaced by a directory is swept and restored in sync and exec; a crash at any fault point recovers to the same generation and manifest | `test/v1/strategy-d.test.js` |
+| INV-19 | A directory Fleet creates after commit is adopted only when the directory check holds: it receives the manifest mode, is never deleted and no third-party child is touched; a non-planned child blocks as `replaced` | `sync::tests::a_transition_to_a_directory_adopts_only_a_directory_whose_check_holds` |
+| INV-20 | A missing recorded birth time falls back to the remaining identity, while a recorded birth time against a current object without one fails closed | `stat::tests::a_missing_recorded_birth_time_is_not_checked`, `stat::tests::a_recorded_birth_time_fails_closed_when_the_current_value_is_missing` |
 
 ## Recovery, failure, performance
 
