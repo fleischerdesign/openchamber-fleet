@@ -87,10 +87,20 @@ describe('protocol 1.3 clean break', { skip: !available && `agent binary not bui
     fs.writeFileSync(wrapper, `#!/bin/sh\nprintf x >> '${counter}'\nexec '${previousBinary}' "$@"\n`);
     fs.chmodSync(wrapper, 0o700);
     const before = snapshot(stateRoot);
-    await assert.rejects(
-      connectProcess(wrapper),
-      (error) => error.code === 'UNSUPPORTED_PROTOCOL',
-    );
+    // The 0.12 binary writes its own installation id on any start. Point it at a throwaway
+    // directory so the managed state directory stays byte-identical.
+    const oldState = path.join(base, 'old-agent-state');
+    fs.mkdirSync(oldState, { recursive: true });
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = oldState;
+    try {
+      await assert.rejects(
+        connectProcess(wrapper),
+        (error) => error.code === 'UNSUPPORTED_PROTOCOL',
+      );
+    } finally {
+      process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
     assert.equal(fs.readFileSync(counter, 'utf8'), 'x', 'exactly one connection attempt');
     assert.equal(snapshot(stateRoot), before, 'a refused handshake writes no state');
   });
