@@ -114,10 +114,12 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `{ino, size, mtimeNs, ctimeNs}` (and the link target for a symlink). Directories are not recorded:
   their mtime changes with children. A missing managed path is recorded explicitly as missing, not
   as a capture failure.
-- Verification is O(managed paths) of `lstat` calls and never hashes. A cache from another
-  generation is a stale baseline: it is discarded, the tree is compared against the manifest, real
-  drift is repaired from the store, and only then is a new baseline written. Corrupt JSON stays
-  `STORE_CORRUPT`. A missing blob is `BLOB_MISSING`/`STORE_CORRUPT`, never silently accepted.
+- Verification is O(managed paths) of `lstat` calls and never hashes on the normal trusted path. A
+  trusted baseline detects changes via ino/size/mtime/ctime. A missing or stale baseline is
+  re-verified by content hash against the committed manifest and its drift is repaired from the
+  store before a new baseline is written; this is the only path that hashes whole files. Corrupt
+  JSON stays `STORE_CORRUPT`. A missing blob is `BLOB_MISSING`/`STORE_CORRUPT`, never silently
+  accepted.
 - `replica.claim` verifies only when `verify:true`; the point of use (`exec.start` / noop
   `sync.begin`) verifies so a sync that follows does not pay twice.
 - The agent never copies controller mtimes. File replacements move mtime forward per replica, even
@@ -193,9 +195,12 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
 - **Background pin, materialize, requeue.** Foreground background preparation opens once, acquires
   one claim with the host policy, syncs under it, pins the committed/current manifest and only then
   releases the claim, in the order commit → pin → release. It never uses a second claim or a second
-  apply path. A plan or an old agent pins nothing. A `sync:"never"` job is different: preparation
-  reads the current replica list, chooses owner affinity then MRU, and pins that already committed
-  manifest without a claim or any mutation. If the manifest is not published, preparation fails with
+  apply path. A plan or an old agent pins nothing. A `sync:"never"` job is different: there is no
+  source scan or upload. Preparation reads the current replica list, chooses owner affinity then MRU,
+  and pins that committed snapshot without a claim or any mutation. The snapshot is a tree, not a
+  specific replica: whichever replica the supervisor claims is materialized with
+  `deleteManaged:true` and the workspace excludes, so its managed set becomes exactly the pinned
+  manifest (untracked files remain). If the manifest is not published, preparation fails with
   `STORE_CORRUPT` telling the caller to sync once; it never starts an unmaterializable job. A pin
   failure fails preparation and no job starts.
   The pin TTL is `min(7d, max(24h, effectiveTimeout + 1h))`, where an absent timeout means the
@@ -215,10 +220,13 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   and changing the replica leaves the blob intact.
 - **Replica addressing.** A read names a replica. `ExecResult`/`RunResult`, job records and tool/CLI
   output carry `replicaId`; `fleet_download`, `fleet_fetch` and the CLI accept `--replica`. A pool
-  agent resolves an explicit id, otherwise the only replica; more than one is controller-side
+  agent resolves an explicit id, otherwise the only replica; `replica.list` shows every existing
+  replica even above a lowered cap (the cap governs creation/eviction); more than one is controller-side
   `REPLICA_REQUIRED` with the list. An old agent is replica 0. A read never gates on replica 0
-  being `READY` when a named healthy replica exists; read-only open and digest verification catch a
-  mid-sync tree.
+  being `READY` when a named healthy replica exists. The agent serves the replica's live tree: each
+  file is opened once and its transferred bytes are SHA-256-verified, so a read concurrent with an
+  applying sync or a running command can see an old or a new version of a file (atomic rename, never
+  a torn file). There is no multi-file snapshot across calls and no read gate.
 - **Scratch transfers.** `fleet_upload`/`fleet_download` pass `unmanaged: true` for scratch. A
   replica-pool agent registers the root with `workspace.open {unmanaged:true}` and then uses
   `transfer.put`/`transfer.get`; an old agent keeps the managed open, and old managed scratch state
@@ -231,8 +239,9 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `replica.list` failure never turns status into an error, and an old agent reports no pool.
 - **Supervisor coexistence.** A protocol-1 supervisor is structurally valid but is never sent new
   work. A live protocol-1 lock is left in place; a dead one is cleared by instance and replaced by
-  protocol 2. The plugin runs new jobs in-process while a protocol-1 supervisor is live, releases
-  any preparation pin, and never grace-interrupts a live foreign supervisor's jobs.
+  protocol 2. The plugin asks a live protocol-1 supervisor to drain once (the existing
+  `supervisor.drain.json` handover), runs new jobs in-process until it exits, releases any
+  preparation pin, and never grace-interrupts a live foreign supervisor's jobs.
 - **SSH diagnostics.** While `session.initialize` is in flight the client keeps at most 1 KiB of
   transport stderr and strips control characters. If the transport ends, the `INVALID_FRAME`
   message carries that text, for example `agent connection failed: ssh: connect to host …:
@@ -296,9 +305,9 @@ test remain hard acceptance gates.
   fresh connection by workspace id. The default grace age keeps a useful warm cache; tests override
   `minAgeMs`.
 - `stat.json` is another file per replica. A missing or stale baseline is compared against the
-  committed manifest, real drift is repaired, and a missing managed path is recorded as missing
-  rather than turning capture into an error. Hashing is never part of the steady-state
-  claim/exec path.
+  committed manifest with a content hash for regular files, real drift is repaired, and a missing
+  managed path is recorded as missing rather than turning capture into an error. Hashing is never
+  part of the normal trusted claim/exec path.
 - The workspace-level `state_label` vocabulary stays `ABSENT/UNMANAGED/READY` for compatibility;
   per-replica `SYNCING/STALE` live in `replica.list` rather than the old status fields.
 
@@ -340,6 +349,12 @@ test remain hard acceptance gates.
 - Supervisor compatibility: `test/unit/health.test.js`, `test/unit/supervisor.test.js` and
   `test/unit/supervised.test.js` cover protocol-1 locks/discovery, live foreign jobs and cancel
   during a start attempt. `agent/src/stat.rs` and `agent/src/sync.rs` cover baseline/store repair.
+- Never snapshots and read caps: `test/v1/pin-lifecycle.test.js` materializes a pinned `{common,
+  only-A}` snapshot onto a `{common, only-B}` replica with an untracked file and proves managed
+  ghosts are deleted. `test/v1/legacy-state.test.js` hashes a poisoned same-size file under a stale
+  baseline and repairs it. `test/v1/pool.test.js` covers a lowered cap still listing every replica,
+  old-agent explicit-replica refusal and a running job's actual replica. `test/unit/plugin.test.js`
+  validates foreground/background output shapes; `test/unit/background.test.js` logs failed unpins.
 - Transport diagnostics: `test/unit/client.test.js` fails initialize with stderr and asserts the
   sanitized text in `INVALID_FRAME`.
 - Manual/phase-2 gate: two connections claim different replicas of one workspace and sync/exec

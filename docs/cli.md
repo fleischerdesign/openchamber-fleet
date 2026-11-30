@@ -48,7 +48,9 @@ then executes. `--sync plan` only plans and exits 6 without running a command wh
 change; `--sync never` is the low-level escape hatch when the caller knows the replica is current.
 A never run claims an existing replica only (`createDerived:false`), using owner affinity then most
 recent use, so it cannot land in a fresh empty derived tree; replica 0 still serves an adopted or
-never-synced workspace. The run and exec text output includes `replica N`, and `--json` includes
+never-synced workspace. A background `sync:"never"` job does no source scan/upload: it pins the
+current committed snapshot and the supervisor materializes that exact managed set, deleting managed
+files that are not in it, on whichever replica it claims (untracked files remain). The run and exec text output includes `replica N`, and `--json` includes
 `replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `fleet_run` has the same
 semantics and returns a structured result, including the sync summary. `fleet exec` remains the raw
 no-sync variant and also claims existing replicas only.

@@ -95,6 +95,11 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-26 | Cancellation during a start attempt wins over exhaustion; the job becomes cancelled and the pin is released | `test/unit/supervisor.test.js` |
 | CTL-27 | Materialization sends the preparing sync policy, so excluded previously managed paths are not deleted | `test/unit/operations.test.js`, `test/unit/background.test.js` |
 | CTL-28 | A failed claim release stays unreleased and is retried; a failed release does not mask the operation; the CLI owner is stable and a probe does not make a free replica look busy | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-29 | A background `sync:"never"` pins a committed snapshot and materializes exactly that managed set on the claimed replica, deleting old managed ghosts and keeping untracked files | `test/v1/pin-lifecycle.test.js` |
+| CTL-30 | A missing or stale stat baseline re-verifies regular files by content hash; a trusted baseline stays on ino/size/mtime/ctime and does not hash | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` tests |
+| CTL-31 | A live protocol-1 supervisor is asked to drain once, runs no new jobs, and its jobs are never interrupted; protocol 2 is unchanged | `test/unit/supervised.test.js` |
+| CTL-32 | A running background job exposes the actual replica from `exec.start`, not the preparation replica; output schemas match background/foreground results | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
+| CTL-33 | An old agent rejects an explicit non-zero replica; a failed best-effort unpin is logged; a lowered `maxReplicas` still lists existing replicas; reads make no multi-file snapshot promise | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs`, `docs/adr/0008-replica-pool.md` |
 
 ## Context, transfers and read-only operations
 

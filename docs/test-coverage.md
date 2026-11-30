@@ -51,6 +51,11 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
 | Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
 | Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Never snapshot materialization and ghost deletion | CTL-29 | `test/v1/pin-lifecycle.test.js` |
+| Stale-baseline content hashing | CTL-30 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` |
+| Protocol-1 drain handover | CTL-31 | `test/unit/supervised.test.js` |
+| Running job actual replica and output schemas | CTL-32 | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
+| Old-agent explicit replica, unpin logging, lowered-cap visibility, read guarantees | CTL-33 | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |

@@ -252,7 +252,9 @@ never created as an empty fallback. When every existing replica is held the erro
 manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, entries}], store:{blobs, bytes,
 manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
 no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). The call is read-only: it
-never creates a root, state directory or manifest.
+never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
+policy, not a visibility filter: every existing replica is listed even when the policy cap was
+lowered below its id.
 
 Eviction removes only free derived replicas (`id >= 1`) that Fleet created and that are idle longer
 than the policy. The root is renamed to `<root>.fleet/trash/<id>-<timestamp>` before deletion, so a
@@ -469,9 +471,10 @@ snapshot use the generation precondition.
 
 At apply time the agent records `stat.json` for every managed non-directory entry:
 `{ino, size, mtimeNs, ctimeNs}` (and the link target for a symlink). Directory mtimes are not
-recorded because children change them. Verification is O(managed paths) of `lstat` calls and never
-hashes file content. The agent never copies controller mtimes; a replacement's mtime only moves
-forward per replica, so make-style freshness stays correct.
+recorded because children change them. Verification is O(managed paths) of `lstat` calls and does
+not hash file content on the normal trusted path; a missing or stale baseline is re-verified by
+content hash as described in §7.7.1. The agent never copies controller mtimes; a replacement's mtime
+only moves forward per replica, so make-style freshness stays correct.
 
 ### 7.7 Recovery and liveness
 
@@ -506,8 +509,10 @@ committed under that claim), the agent lstats every managed path and compares it
 A mismatch is drift: the path is repaired from the store as the apply engine does. A missing blob
 for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A missing
 managed path is recorded as missing. A missing or stale baseline is compared against the committed
-manifest (missing paths, types, sizes, modes and link targets), real drift is repaired from the
-store, and only then is a new baseline written; corrupt cache JSON is `STORE_CORRUPT`. `claim`
+manifest (missing paths, types, sizes, modes and link targets) and every regular file is hashed
+against its entry digest; real drift is repaired from the store, and only then is a new baseline
+written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
+Corrupt cache JSON is `STORE_CORRUPT`. `claim`
 verifies only when `verify:true`; the point of use always verifies so a sync that follows does not
 pay twice.
 

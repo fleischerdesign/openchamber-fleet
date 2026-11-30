@@ -125,9 +125,10 @@ in-memory preview for `mode=plan`.
 - Entry-level atomicity (temp file, fsync, rename) is guaranteed; whole-tree atomicity is not. The
   per-replica generation precondition is how a caller asks for a coherent snapshot.
 - Drift verification lstats managed paths against `stat.json` before a no-op sync or an exec under a
-  claim and repairs from the store. It never hashes file content on every claim. A missing path is
-  recorded as missing; a cache from another generation is compared against the manifest, repaired,
-  and only then recaptured. Corrupt cache JSON stays `STORE_CORRUPT`.
+  claim and repairs from the store. It never hashes file content on the normal trusted path; that
+  path uses ino/size/mtime/ctime. A missing path is recorded as missing; a missing or stale baseline
+  is re-verified by content hash against the manifest, repaired, and only then recaptured. Corrupt
+  cache JSON stays `STORE_CORRUPT`.
 - `sync.plan` adds every desired file blob missing from the store to `needed`, even for unchanged
   paths. The controller uploads `needed` even when `changes` is empty. That is how an adopted or
   old-agent workspace completes the store, and why a no-op `sync.begin` requires every blob to be
@@ -191,8 +192,10 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
   managed.
 - A read names a replica. `fleet_download`/`fleet_fetch` and the CLI resolve an explicit id, or the
   only replica; more than one is `REPLICA_REQUIRED` with the list. Job and run results carry
-  `replicaId`. A pool read never gates on replica 0 being `READY`: read-only open plus digest
-  verification handle a stale c0 or a mid-sync target.
+  `replicaId`. A pool read never gates on replica 0 being `READY`. The agent serves the replica's
+  live tree: one file is opened once and its transferred bytes are digest-verified, so a concurrent
+  apply or command can yield an old or new file (atomic rename, never torn) with no multi-file
+  snapshot across calls.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob.
@@ -220,10 +223,11 @@ Background preparation for `fleet_run` with `background:true` uses one connectio
 `workspace.open → replica.claim(hostPolicy) → sync under the claim → store.pin(committed manifest)
 → replica.release`. The order commit → pin → release is mandatory; there is no window where the
 prepared manifest is unprotected after the claim is gone. A plan returns before a job is created and
-pins nothing; an old agent keeps the unpinned path. A `sync:"never"` background job instead reads
-the current replica list (owner affinity, then MRU) and pins that committed manifest without a
-claim or mutation; an unpublished legacy manifest fails preparation with `STORE_CORRUPT` telling
-the caller to sync once. The pin TTL is
+pins nothing; an old agent keeps the unpinned path. A `sync:"never"` background job instead does no
+source scan or upload: it reads the current replica list (owner affinity, then MRU), pins that
+committed snapshot without a claim or mutation, and the supervisor materializes it with
+`deleteManaged:true` on whichever replica it claims. An unpublished legacy manifest fails
+preparation with `STORE_CORRUPT` telling the caller to sync once. The pin TTL is
 `min(7d, max(24h, effectiveTimeout + 1h))`, so a supervisor crash is covered until expiry. A pin
 failure fails preparation instead of starting an unprotected job. If the supervisor is unavailable
 or throws, the controller unpins before the in-process fallback (which claims immediately itself).
@@ -235,8 +239,9 @@ materializes the expected manifest with `ensureReplica` when needed, and release
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
 the job outcome. A protocol-1 supervisor is structurally recognised but gets no new work: the
-plugin runs in-process and releases the pin, and a live foreign supervisor's jobs are never
-grace-interrupted. A dead protocol-1 lock is cleared and replaced by protocol 2.
+plugin requests a cooperative drain once, runs in-process and releases the pin until the old
+supervisor exits, and never grace-interrupts its jobs. A dead protocol-1 lock is cleared and replaced
+by protocol 2.
 
 Only `REPLICA_POOL_EXHAUSTED` keeps the job queued: its request, pending entry and pin stay, and it
 retries after 1 s, 2 s, 4 s … capped at 30 s. The window ends 10 minutes after `requestedAt`, when

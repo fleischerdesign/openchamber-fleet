@@ -99,7 +99,7 @@ Crash windows:
 | apply started | resume forward |
 | state/manifest written, before journal clear | resume forward (idempotent) |
 | journal cleared | committed; a later verify uses the recorded stat cache |
-| stat cache belongs to another generation | discard, compare against the manifest, repair, recapture |
+| stat cache belongs to another generation | discard, compare against the manifest and hash regular files, repair, recapture |
 | stat cache JSON corrupt | `STORE_CORRUPT` (do not guess) |
 
 ## Claim
