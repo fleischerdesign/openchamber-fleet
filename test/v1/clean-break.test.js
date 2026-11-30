@@ -101,6 +101,10 @@ describe('protocol 1.3 clean break', { skip: !available && `agent binary not bui
         { preserve: ['a'] },
         { deleteManaged: false },
         { policy: { preserve: ['a'] } },
+        { policy: { excludes: [], preserve: ['a'] } },
+        { policy: { excludes: [], contract: 'invariant' } },
+        { policy: { excludes: [], leaseId: 'x' } },
+        { policy: { excludes: [], bogus: true } },
       ]) {
         const refused = await client.request('replica.claim', {
           workspaceId: 'clean-break',
@@ -133,6 +137,8 @@ describe('protocol 1.3 clean break', { skip: !available && `agent binary not bui
         { deleteManaged: false },
         { policy: { excludes: [], preserve: ['x'] } },
         { policy: { excludes: [], deleteManaged: false } },
+        { policy: { excludes: [], contract: 'invariant' } },
+        { policy: { excludes: [], leaseId: 'x' } },
         { policy: { excludes: [], bogus: true } },
         { matcherDigest: undefined },
       ]) {
@@ -160,6 +166,9 @@ describe('protocol 1.3 clean break', { skip: !available && `agent binary not bui
         { preserve: ['a'] },
         { deleteManaged: false },
         { policy: { preserve: ['a'] } },
+        { policy: { excludes: [], contract: 'invariant' } },
+        { policy: { excludes: [], leaseId: 'x' } },
+        { policy: { excludes: [], bogus: true } },
       ]) {
         const refused = await client.request('exec.start', {
           workspaceId: 'clean-break',
@@ -175,6 +184,9 @@ describe('protocol 1.3 clean break', { skip: !available && `agent binary not bui
         { preserve: ['a'] },
         { deleteManaged: false },
         { policy: { excludes: [], preserve: ['a'] } },
+        { policy: { excludes: [], contract: 'invariant' } },
+        { policy: { excludes: [], leaseId: 'x' } },
+        { policy: { excludes: [], bogus: true } },
       ]) {
         const refused = await client.request('sync.previewBegin', {
           workspaceId: 'clean-break',

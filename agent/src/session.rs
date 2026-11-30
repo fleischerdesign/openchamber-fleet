@@ -2985,18 +2985,28 @@ fn usage_error(request: &Request, message: &str) -> Action {
     Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", message, false))
 }
 
-/// Refuse every field protocol 1.3 removed, including one nested under `policy`.
+/// Refuse every field protocol 1.3 removed, including one nested under `policy`, and every key
+/// that is not part of the typed `policy` object. One contract means one vocabulary: an unknown
+/// nested key is a caller bug, never silently ignored.
 fn reject_removed_fields(params: &Value, names: &[&str]) -> Result<(), String> {
     for name in names {
         if params.get(*name).is_some() {
             return Err(format!("{name} was removed in protocol 1.3"));
         }
     }
-    if let Some(policy) = params.get("policy").and_then(Value::as_object) {
-        for name in ["preserve", "deleteManaged"] {
-            if policy.contains_key(name) {
-                return Err(format!("policy.{name} was removed in protocol 1.3"));
+    let Some(policy) = params.get("policy") else {
+        return Ok(());
+    };
+    let Some(policy) = policy.as_object() else {
+        return Err("policy must be an object".into());
+    };
+    for name in policy.keys() {
+        match name.as_str() {
+            "excludes" => {}
+            "preserve" | "deleteManaged" | "contract" | "leaseId" => {
+                return Err(format!("policy.{name} was removed in protocol 1.3"))
             }
+            _ => return Err(format!("policy.{name} is not a known policy field")),
         }
     }
     Ok(())
@@ -4320,6 +4330,21 @@ mod tests {
                 "excludes":[],"matcherDigest":empty_matcher()}}),
         );
         assert_eq!(contract["error"]["code"], "INVALID_REQUEST", "{contract}");
+        for policy in [
+            json!({"excludes":[],"preserve":[]}),
+            json!({"excludes":[],"deleteManaged":false}),
+            json!({"excludes":[],"contract":"invariant"}),
+            json!({"excludes":[],"leaseId":"op"}),
+            json!({"excludes":[],"bogus":1}),
+        ] {
+            let refused = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"cp","method":"replica.claim","params":{
+                    "workspaceId":"one-contract","operationId":"op","policy":policy,
+                    "excludes":[],"matcherDigest":empty_matcher()}}),
+            );
+            assert_eq!(refused["error"]["code"], "INVALID_REQUEST", "{refused}");
+        }
         let mismatch = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"cm","method":"replica.claim","params":{
@@ -4337,12 +4362,40 @@ mod tests {
         for policy in [
             json!({"excludes":[],"preserve":["x"]}),
             json!({"excludes":[],"deleteManaged":false}),
+            json!({"excludes":[],"contract":"invariant"}),
+            json!({"excludes":[],"leaseId":"op"}),
+            json!({"excludes":[],"bogus":1}),
         ] {
             let refused = call(
                 &mut session,
                 json!({"jsonrpc":"2.0","id":"p","method":"sync.begin","params":{
                     "claimId":claim_id,"baseGeneration":0,"policy":policy,
                     "matcherDigest":empty_matcher()}}),
+            );
+            assert_eq!(refused["error"]["code"], "INVALID_REQUEST", "{refused}");
+        }
+        for policy in [
+            json!({"excludes":[],"preserve":["x"]}),
+            json!({"excludes":[],"contract":"invariant"}),
+            json!({"excludes":[],"bogus":1}),
+        ] {
+            let refused = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"e","method":"exec.start","params":{
+                    "workspaceId":"one-contract","claimId":claim_id,"argv":["true"],
+                    "policy":policy}}),
+            );
+            assert_eq!(refused["error"]["code"], "INVALID_REQUEST", "{refused}");
+        }
+        for policy in [
+            json!({"excludes":[],"preserve":["x"]}),
+            json!({"excludes":[],"bogus":1}),
+        ] {
+            let refused = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"v","method":"sync.previewBegin","params":{
+                    "workspaceId":"one-contract","root":root.to_string_lossy(),
+                    "policy":policy,"matcherDigest":empty_matcher()}}),
             );
             assert_eq!(refused["error"]["code"], "INVALID_REQUEST", "{refused}");
         }
