@@ -8,6 +8,7 @@ import { acquireClaim } from '../../dist/v1/claim.js';
 import {
   connectProcess,
   downloadFile,
+  execCommand,
   openWorkspace,
   poolStatus,
   syncWorkspace,
@@ -497,6 +498,76 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
       assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
     } finally {
       client.close();
+    }
+  });
+
+  test('a plain exec restores a managed path that a new exclude would omit', { timeout: 60_000 }, async () => {
+    const workspaceId = 'plain-exec-restore';
+    const root = rootFor(workspaceId);
+    const source = sourceTree(workspaceId, { 'keep.txt': 'still managed\n' });
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [],
+      });
+      fs.rmSync(path.join(root, 'keep.txt'));
+      // The current project policy excludes the path, but a plain exec takes no source or policy.
+      const config = { ...workspaceConfig(workspaceId, source), excludes: ['keep.txt'] };
+      assert.deepEqual(config.excludes, ['keep.txt']);
+      const result = await execCommand(client, {
+        workspaceId, root, argv: ['cat', 'keep.txt'], owner: 'session:plain-exec',
+      });
+      assert.equal(result.state, 'succeeded');
+      assert.equal(result.stdout.toString('utf8'), 'still managed\n');
+      assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'still managed\n');
+    } finally {
+      client.close();
+    }
+  });
+
+  test('foreground never verifies drift against the store', { timeout: 120_000 }, async (t) => {
+    for (const variant of ['missing-blob', 'missing-blob-no-cache', 'blob-present']) {
+      await t.test(variant, async () => {
+        const workspaceId = `verify-drift-${variant}`;
+        const root = rootFor(workspaceId);
+        const source = sourceTree(workspaceId, { 'keep.txt': 'good\n' });
+        const client = await connectProcess(binary);
+        try {
+          const synced = await syncWorkspace(client, matcher, {
+            mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+          });
+          const stateDir = stateOf(workspaceId);
+          if (variant !== 'blob-present') {
+            fs.rmSync(path.join(stateDir, 'blobs'), { recursive: true, force: true });
+          }
+          if (variant === 'missing-blob-no-cache') {
+            fs.rmSync(path.join(stateDir, 'stat.json'), { force: true });
+          }
+          fs.writeFileSync(path.join(root, 'keep.txt'), 'evil\n');
+          const config = { ...workspaceConfig(workspaceId, source), excludes: [] };
+          const options = {
+            argv: ['cat', 'keep.txt'], sync: 'never', owner: `session:${variant}`,
+          };
+          if (variant === 'blob-present') {
+            const result = await runWorkspace(client, config, hostFor(root), options);
+            assert.equal(result.state, 'succeeded');
+            assert.equal(result.exec.stdout.toString('utf8'), 'good\n');
+            assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'good\n');
+            assert.equal(generationOf(workspaceId), synced.generation);
+          } else {
+            await assert.rejects(
+              runWorkspace(client, config, hostFor(root), options),
+              (error) => {
+                assert.equal(error.code, 'STORE_CORRUPT');
+                assert.match(error.message, /full sync once/);
+                return true;
+              },
+            );
+          }
+        } finally {
+          client.close();
+        }
+      });
     }
   });
 

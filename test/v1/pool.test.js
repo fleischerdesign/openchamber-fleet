@@ -1165,20 +1165,19 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
               pinnedDigest,
               'a claim that raced the sweep must not return a recreated empty replica',
             );
-          } else {
-            assert.equal(victim.error.code, 'REPLICA_POOL_EXHAUSTED');
+            assert.fail('the race window was missed; the test is invalid');
           }
-          if (swept.claim !== null) assert.equal(swept.claim.manifestDigest, pinnedDigest);
+          assert.equal(victim.error.code, 'REPLICA_POOL_EXHAUSTED');
+          assert.equal(swept.claim, null, 'the sweeper must not claim the replica it evicts');
         } finally {
           if (victim.claim !== null) await victim.claim.release();
           if (swept.claim !== null) await swept.claim.release();
         }
         const after = await poolStatus(setup, workspaceId, root);
-        const victimWon = victim.claim !== null;
         assert.equal(
           after.replicas.some((replica) => replica.replicaId === 1),
-          victimWon,
-          'without a winning victim the swept candidate must be gone, not recreated empty',
+          false,
+          'the swept candidate must be gone, not recreated empty',
         );
       } finally {
         await holder.release();
