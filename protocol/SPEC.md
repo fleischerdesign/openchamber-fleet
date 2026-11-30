@@ -229,7 +229,9 @@ and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `cont
 no `callback`/fallback claim. The removed fields `leaseId`, `preserve`, `deleteManaged`,
 `policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST` on `replica.claim`,
 `sync.begin`, `exec.start` and `sync.previewBegin`; only `sync.recover`/`sync.abort` still accept
-`leaseId` as the recovery-lock handle.
+`leaseId` as the recovery-lock handle. The typed `policy` object has exactly one key, `excludes`;
+any other key, including an unknown name, is `INVALID_REQUEST` on those four methods, never
+silently ignored.
 
 Every claim classifies and sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only
 while no invariant has yet been established under that claim. Once a commit, no-op or exec-start
@@ -269,10 +271,13 @@ never created as an empty fallback. When every existing replica is held the erro
   after creation and eviction return the same error rather than `REPLICA_POOL_EXHAUSTED`. A held
   replica-0 journal is a live sync. `workspace.lease` is unchanged: it always claims replica 0 and
   returns `RECOVERY_REQUIRED` while replica 0 is stale. Manual `fleet_recover` remains the
-  resolution for replica 0. Derived replicas heal on claim: a journal before `applying` is
-  discarded, an `applying` journal resumes forward, and a materialization that never committed is
-  wiped and starts empty. Any journal or unloadable authoritative state retains the replica
-  (§7.7); a claim that cannot heal it moves to the next candidate.
+  resolution for replica 0. Derived replicas heal on claim: a current-schema journal before
+  `applying` is discarded (nothing was applied), an `applying` journal resumes forward, and a
+  materialization that never committed is wiped and starts empty. A journal from another schema or
+  one this agent cannot read, `state.json`/`manifest.json` that does not load, a state that records
+  another root path, and a root that is missing, unreadable or no longer carries the recorded
+  `(dev, ino)` are retained (§7.7); they are never wiped, claimed or evicted, and a claim that
+  cannot heal the replica moves to the next candidate.
 - `verify:true` runs the drift verification of §7.7 during the claim and returns `verified:true` on
   success. `exec.start` and the no-op `sync.begin` path verify at the point of use, so a sync that
   follows a claim does not pay twice.
@@ -289,9 +294,13 @@ lowered below its id.
 Eviction is opportunistic at claim time, not a background timer. It removes only free derived
 replicas (`id >= 1`) that Fleet created and that are idle longer than the policy; idle is measured
 from `lastUsedAt`, refreshed at release while the claim lock is still held. Held replicas are
-skipped; replica 0 is never an eviction candidate. A slot stays a claim candidate while it exists,
-even if it fails to load: a damaged derived replica is wiped and claimed. When selection reaches a
-corrupt replica 0, the claim returns `STORE_CORRUPT` and does not continue to the next candidate.
+skipped; replica 0 is never an eviction candidate. Before either an idle eviction or a healing
+wipe deletes anything, the agent compares the object at the replica root with the recorded
+`rootIdentity`; a missing, unreadable or different root, unloadable state or any journal retains
+the replica and nothing is deleted. A slot stays a claim candidate while it exists, but a load
+failure alone never authorizes a wipe: only a never-committed materialization (no journal, no
+state) is wiped and claimed. When selection reaches an unloadable replica 0, the claim returns
+`STORE_CORRUPT` and does not continue to the next candidate.
 The root is renamed to
 `<root>.fleet/trash/<id>-<timestamp>` before deletion. A claim that races the sweep rechecks the
 enumerated identity under the registry lock and skips the vanished replica; it never claims a
@@ -738,7 +747,9 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 
 - `sync.inspect {workspaceId}` → `{state:"RECOVERY"|"SYNCING"|"READY", txnId?, phase?, planDigest?,
   startedAt?}`. A journal whose claim is free is `RECOVERY`; a held journal is `SYNCING`; no
-  journal is `READY`.
+  journal is `READY`. It describes replica 0. The controller combines it with `replica.list` for
+  `fleet recover`, reports every retained replica as `blocked:[{replicaId,root,code,message}]`, and
+  does not report `READY` while one exists.
 - `sync.abort {txnId, claimId|leaseId}` clears a transaction that has not started applying. A
   recovery lock acquired with `recovery:true` is accepted for an orphan journal and bound to its
   `txnId`.
@@ -749,11 +760,13 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   journal with a schema newer than 2 is `STATE_TOO_NEW`. Neither is resumed, wiped or evicted;
   finish or abort a pre-0.13 journal with 0.12, upgrade the agent for a newer one, or remove the
   workspace state and re-adopt deliberately.
-- A derived replica is retained when any `journal.json` exists (any schema, readable or not) or
-  when `state.json`/`manifest.json` exists but does not load. Healing and the idle sweep never
-  delete retained state; a current-schema journal that never reached `applying` may still be
-  discarded. Selection skips a retained replica without wiping it, keeps its slot against
-  `maxReplicas`, and reports `RECOVERY_REQUIRED` with
+- A derived replica is retained when its journal comes from another schema or cannot be read, when
+  `state.json`/`manifest.json` exists but does not load, when the stored root differs from the
+  replica root, or when the root is missing, unreadable or no longer carries the recorded
+  `(dev, ino)`. Healing and the idle sweep never delete retained state; a current-schema journal
+  that never reached `applying` may still be discarded because nothing was applied. Selection
+  skips a retained replica without wiping it, keeps its slot against `maxReplicas`, and reports
+  `RECOVERY_REQUIRED` with
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}` when nothing usable or creatable
   remains, or when `prefer` names it. `replica.list` reports `recovery:{code}` for it.
 - Replica 0 with a stale journal is skipped by pool claims; derived replicas remain usable.
@@ -763,10 +776,13 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   claim: discard a current-schema journal before `applying`, resume an `applying` journal forward,
   wipe a never-committed materialization. A missing, stale or corrupt
   stat cache is derived data and is kept for verification to rebuild. A never-committed
-  materialization (no journal, no state) is wiped and starts empty. Any journal (any schema,
-  readable or not) or `state.json`/`manifest.json` that exists but does not load retains the
-  replica: it is never wiped by healing or evicted, and its slot counts against `maxReplicas`. If
-  nothing usable or creatable remains the claim returns `RECOVERY_REQUIRED` with
+  materialization (no journal, no state) is wiped and starts empty. A journal from another schema
+  or one this agent cannot read, `state.json`/`manifest.json` that exists but does not load, a
+  stored root that differs from the replica root, and a root whose identity is missing, unreadable
+  or different from the recorded `rootIdentity` retain the replica with `STORE_CORRUPT`,
+  `ROOT_MISMATCH`, `STATE_TOO_OLD`, `STATE_TOO_NEW` or `RECOVERY_REQUIRED`: it is never wiped by
+  healing or evicted, and its slot counts against `maxReplicas`. If nothing usable or creatable
+  remains the claim returns `RECOVERY_REQUIRED` with
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}`. A root identity mismatch, a
   pre-0.13 or newer journal and a blocked mandatory removal are not damage and never wipe the state
   or the journal.
@@ -824,7 +840,9 @@ cwd?, env?, timeoutMs?, output?}`
 - `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim applies
   the claim's excludes to the committed manifest before verify/repair and capture, so an excluded
   host edit is never repaired. Every start checks the replica root identity, including under a
-  claim whose sync already established the invariant; a replaced root is `ROOT_MISMATCH`.
+  claim whose sync already established the invariant; a replaced root, a missing root and a file
+  at the root path are `ROOT_MISMATCH` and leave the path untouched. A `verify:true` claim checks
+  the same identity before repairing and reports `ROOT_MISMATCH`, never `INTERNAL`.
 - An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
   claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
   manifest. This is the only exception; a managed workspace always requires one.

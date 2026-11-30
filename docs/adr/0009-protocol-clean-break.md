@@ -48,8 +48,14 @@ Protocol 1.3 is a clean break.
   deletes. It never deletes on an unrecorded identity.
 - Derived replicas follow the same rule: a pre-0.13 or newer journal, a root mismatch, a blocked
   mandatory removal and unloadable authoritative state are errors, not damage, and are never
-  wiped. A replica with any journal or unloadable state is retained and evicted only by a human
-  decision; it keeps its pool slot.
+  wiped. A replica with such state keeps its pool slot. Protocol 1.3 has no `replica.evict` RPC
+  (that belongs to a later slice), so the actual removal path is the opportunistic idle sweep at
+  claim time: a free derived replica older than `replicaIdleHours`/`idleMs` is renamed to
+  `<root>.fleet/trash/<id>-<timestamp>` and deleted. The sweep first checks the recorded
+  `rootIdentity` against the object at the root and the retention rules above; a journal,
+  unloadable state, a different or unreadable root is skipped and nothing is deleted. A
+  human's only 1.3 removal path is to resolve the cause or remove the replica state and root
+  deliberately.
 
 ## One-way upgrade
 

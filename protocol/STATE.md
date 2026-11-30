@@ -187,12 +187,14 @@ Derived healing under a fresh claim:
 
 | Found | Action |
 |---|---|
-| any journal (any schema, readable or not) | retained: `STATE_TOO_OLD`, `STATE_TOO_NEW`, `STORE_CORRUPT` or `RECOVERY_REQUIRED`; never wiped |
+| journal from another schema, unreadable, not JSON or without `matcherDigest` | retained: `STATE_TOO_OLD`, `STATE_TOO_NEW` or `STORE_CORRUPT`; never wiped |
 | no committed `state.json`/`manifest.json`, and no journal | wipe the tree and start empty |
-| journal before `applying` (current schema) | discard the journal, keep the committed generation |
+| current-schema journal before `applying` | discard the journal, keep the committed generation; nothing was applied |
 | journal `applying` | resume forward; a blocked removal, root mismatch, missing blob or unloadable journal retains it |
 | committed state, no journal | use the replica as-is |
-| `state.json`/`manifest.json` exists but does not load | retained; never wiped |
+| `state.json`/`manifest.json` exists but does not load | retained: `STORE_CORRUPT`; never wiped |
+| `state.json` loads but records another root path | retained: `ROOT_MISMATCH`; never wiped |
+| root missing, unreadable or at a different `(dev,ino)` than the recorded `rootIdentity` | retained: `ROOT_MISMATCH`; state, journal and the object at the path are untouched |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
 Crash windows:
@@ -226,7 +228,8 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   exec or abort. There is no `contract` parameter and no fallback claim. `leaseId`, `preserve`,
   `deleteManaged`, `policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST`
   on `replica.claim`, `sync.begin`, `exec.start` and `sync.previewBegin`; `sync.recover` and
-  `sync.abort` keep `leaseId` as the recovery-lock handle only.
+  `sync.abort` keep `leaseId` as the recovery-lock handle only. The `policy` object has exactly one
+  key, `excludes`; every other key, known or unknown, is `INVALID_REQUEST` on those four methods.
 - `workspace.lease` is not a sync credential. It is the admin/recovery lock used by `sync.recover`
   and `sync.abort` on an orphan journal, requires `recovery:true` and its `txnId`, and claims
   replica 0 on `lease.lock`.
@@ -239,10 +242,13 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   changed on the same state inode is `Changed`. After taking the claim lock it rechecks only state
   and root `(dev, ino)`.
 - A swept or recreated replica is therefore skipped, never claimed empty. A slot that still exists
-  remains a candidate even when it fails to load: a damaged derived replica is wiped and claimed (a
-  load failure wipes directly, never resuming its journal), and when selection reaches a corrupt
-  replica 0, the claim returns `STORE_CORRUPT` and does not continue to the next candidate. `Changed` makes the
-  claim re-enumerate the candidates once and retry.
+  remains a candidate when it fails to load, but a load failure does not by itself make it damage:
+  a derived replica with a journal, unloadable authoritative state, a stored root that differs from
+  the replica root or a missing/replaced root is retained (see the healing table) and selection
+  moves past it. Only a never-committed materialization (no journal, no state) is wiped and claimed.
+  When selection reaches an unloadable replica 0, the claim returns `STORE_CORRUPT` and does not
+  continue to the next candidate. `Changed` makes the claim re-enumerate the candidates once and
+  retry.
 - A contended replica is skipped, never waited for.
 - Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (only
   when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`. Before selection one
