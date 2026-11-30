@@ -197,6 +197,10 @@ Derived healing under a fresh claim:
 | root missing, unreadable or at a different `(dev,ino)` than the recorded `rootIdentity` | retained: `ROOT_MISMATCH`; state, journal and the object at the path are untouched |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
+The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
+root-identity mismatch, and never discards a pre-`applying` journal. Only a fresh claim's healing
+step discards that journal.
+
 Crash windows:
 
 | Crash after | On next claim |
