@@ -149,6 +149,11 @@
       "code": "POLICY_MISMATCH",
       "retryable": false,
       "meaning": "the supplied matcherDigest does not name the matcher compiled from the raw excludes"
+    },
+    {
+      "code": "NAME_COLLISION",
+      "retryable": false,
+      "meaning": "two desired names fold to one entry on the destination filesystem"
     }
   ]
 }

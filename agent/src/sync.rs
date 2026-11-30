@@ -10,12 +10,96 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::model::{digest_of, Entry, Manifest, Policy};
+use crate::probe::{self, FsProbe};
 use crate::stat;
 use crate::store;
 use crate::workspace::{self, Replica};
+
+/// A transaction failure that may carry structured protocol data.
+///
+/// Most sync failures still originate as a `String` whose first token is the stable error code.
+/// Converting at the transaction boundary keeps every existing message while letting the new
+/// ownership and name-collision failures carry typed details.
+#[derive(Debug, Clone)]
+pub struct SyncError {
+    pub code: String,
+    pub message: String,
+    pub data: Option<Value>,
+    pub retryable: bool,
+}
+
+impl SyncError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            data: None,
+            retryable: false,
+        }
+    }
+
+    pub fn with_data(code: &str, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            data: Some(data),
+            retryable: false,
+        }
+    }
+}
+
+impl From<String> for SyncError {
+    fn from(value: String) -> Self {
+        const CODES: &[&str] = &[
+            "WORKSPACE_UNKNOWN",
+            "WORKSPACE_BUSY",
+            "WORKSPACE_ROOT_CONFLICT",
+            "WORKSPACE_UNMANAGED",
+            "PLAN_STALE",
+            "RECOVERY_REQUIRED",
+            "GENERATION_MISMATCH",
+            "LEASE_UNKNOWN",
+            "LEASE_MISMATCH",
+            "LEASE_EXPIRED",
+            "PATH_UNSAFE",
+            "UNSUPPORTED_METADATA",
+            "PLAN_MISMATCH",
+            "BLOB_MISSING",
+            "BLOB_CORRUPT",
+            "DISK_FULL",
+            "PERMISSION_DENIED",
+            "RESOURCE_EXHAUSTED",
+            "OPERATION_UNKNOWN",
+            "INVALID_REQUEST",
+            "REPLICA_POOL_EXHAUSTED",
+            "REPLICA_UNKNOWN",
+            "MANIFEST_MISMATCH",
+            "STORE_CORRUPT",
+            "WORKSPACE_MANAGED",
+            "POLICY_MISMATCH",
+            "OWNERSHIP_REQUIRED",
+            "NAME_COLLISION",
+            "ROOT_MISMATCH",
+        ];
+        let mut parts = value.splitn(2, ' ');
+        let candidate = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        if CODES.contains(&candidate) {
+            Self {
+                code: candidate.to_string(),
+                message: rest.to_string(),
+                data: None,
+                retryable: matches!(candidate, "WORKSPACE_BUSY" | "RECOVERY_REQUIRED"),
+            }
+        } else {
+            Self::new("INTERNAL", value)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Change {
@@ -180,47 +264,66 @@ pub fn add_entries(
     Ok(())
 }
 
-fn validate_actual_target(root: &Path, entry: &Entry) -> Result<(), String> {
-    // The manifest is not the filesystem. A local directory that Fleet never
-    // recorded must not be replaced recursively by a file/symlink.
-    let actual = root.join(&entry.path);
-    match fs::symlink_metadata(&actual) {
-        Ok(metadata) => {
-            let actual_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
-            if !entry.is_dir() && actual_dir {
-                return Err(format!(
-                    "UNSUPPORTED_METADATA {} would replace a real directory that is not in the managed manifest",
-                    entry.path
-                ));
+/// Reject an unsafe parent before a journal is written. The leaf itself may be any existing type:
+/// a file, directory or symlink transition is resolved by the delete pass, not by a recursive
+/// replacement. A parent that the desired manifest turns into a directory is allowed even while it
+/// is still a file, because the delete pass removes it before directory creation.
+fn validate_actual_target(
+    root: &Path,
+    entry: &Entry,
+    desired_dirs: &HashSet<&str>,
+) -> Result<(), String> {
+    let segments: Vec<&str> = entry.path.split('/').collect();
+    let mut current = root.to_path_buf();
+    for segment in &segments[..segments.len().saturating_sub(1)] {
+        current.push(segment);
+        let relative = current
+            .strip_prefix(root)
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!("PATH_UNSAFE {} traverses a symlink", entry.path));
             }
-            if entry.is_dir() && (!metadata.is_dir() || metadata.file_type().is_symlink()) {
-                return Err(format!(
-                    "UNSUPPORTED_METADATA {} changes to a directory over an existing non-directory",
-                    entry.path
-                ));
+            Ok(metadata) if !metadata.is_dir() => {
+                if !desired_dirs.contains(relative.as_str()) {
+                    return Err(format!(
+                        "PATH_UNSAFE {} has a non-directory parent",
+                        entry.path
+                    ));
+                }
             }
-            Ok(())
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_message(error)),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_message(error)),
-    }
-}
-
-fn validate_actual_targets(record: &TxnRecord, replica: &Replica) -> Result<(), String> {
-    for entry in &record.entries {
-        validate_actual_target(&replica.root, entry)?;
     }
     Ok(())
 }
 
+fn validate_actual_targets(record: &TxnRecord, replica: &Replica) -> Result<(), String> {
+    let desired_dirs: HashSet<&str> = record
+        .entries
+        .iter()
+        .filter(|entry| entry.is_dir())
+        .map(|entry| entry.path.as_str())
+        .collect();
+    for entry in &record.entries {
+        validate_actual_target(&replica.root, entry, &desired_dirs)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 pub struct PlanResult {
     pub plan_digest: String,
     pub changes: Vec<Change>,
     pub needed: Vec<String>,
 }
 
-pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, String> {
-    let result = compute(record, replica)?;
+pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, SyncError> {
+    let probe = probe::probe_root(&replica.root);
+    let result = compute(record, replica, &probe)?;
     {
         let _lock = workspace::registry_lock()?;
         persist(replica, record)?;
@@ -228,10 +331,57 @@ pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, Str
     Ok(result)
 }
 
+/// Find two desired entries in one directory whose names the destination filesystem folds together.
+///
+/// The comparison runs before a journal is written, so a collision is refused while the tree is
+/// untouched. A collision is only possible when the probe reports a folding filesystem; an exact
+/// filesystem keeps `Foo` and `foo` as two ordinary entries.
+fn name_collision(desired: &Manifest, probe: &FsProbe) -> Option<(String, String, &'static str)> {
+    if !probe.folds() {
+        return None;
+    }
+    let mut directories: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for entry in &desired.entries {
+        let (parent, name) = match entry.path.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", entry.path.as_str()),
+        };
+        directories.entry(parent).or_default().push(name);
+    }
+    let mut collisions: Vec<(String, String, &'static str)> = Vec::new();
+    for names in directories.values() {
+        let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for name in names {
+            groups
+                .entry(probe::fold_name(name, probe))
+                .or_default()
+                .push(name);
+        }
+        for folded in groups.values() {
+            if folded.len() < 2 {
+                continue;
+            }
+            let left = folded[0];
+            let right = folded[1];
+            if let Some(kind) = probe::fold_kind(left, right, probe) {
+                let mut pair = [left.to_string(), right.to_string()];
+                pair.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                collisions.push((pair[0].clone(), pair[1].clone(), kind));
+            }
+        }
+    }
+    collisions.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    collisions.into_iter().next()
+}
+
 /// Compute a plan without writing a journal. Used by the read-only preview.
-pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, String> {
+pub fn compute(
+    record: &mut TxnRecord,
+    replica: &Replica,
+    probe: &FsProbe,
+) -> Result<PlanResult, SyncError> {
     if record.phase != "entries" {
-        return Err("INVALID_REQUEST plan already computed".into());
+        return Err(SyncError::new("INVALID_REQUEST", "plan already computed"));
     }
     let policy = record.policy.compile()?;
     // Excluded entries are unmanaged: remove them before the plan, store completion, residual
@@ -252,6 +402,22 @@ pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, 
     };
     let desired = Manifest::from_entries(desired_entries)?;
 
+    // A folding destination filesystem cannot hold two names that fold to one entry. Refuse the
+    // pair before anything is written; an exact filesystem keeps both.
+    if let Some((left, right, fold)) = name_collision(&desired, probe) {
+        return Err(SyncError::with_data(
+            "NAME_COLLISION",
+            format!("{left} and {right} fold to one name on the destination filesystem ({fold})"),
+            json!({"paths": [left, right], "fold": fold}),
+        ));
+    }
+
+    let desired_dirs: HashSet<&str> = desired
+        .entries
+        .iter()
+        .filter(|entry| entry.is_dir())
+        .map(|entry| entry.path.as_str())
+        .collect();
     let old: BTreeMap<&str, &Entry> = replica
         .manifest
         .entries
@@ -263,7 +429,7 @@ pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, 
     let mut seen = HashSet::new();
 
     for entry in &desired.entries {
-        validate_actual_target(&replica.root, entry)?;
+        validate_actual_target(&replica.root, entry, &desired_dirs)?;
         seen.insert(entry.path.as_str());
         // The store must be complete for the whole desired manifest, not only for changed paths.
         // This is what repairs a legacy/adopted workspace whose tree already matches but whose
@@ -281,12 +447,9 @@ pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, 
                 });
             }
             Some(previous) => {
-                if previous.kind != entry.kind && (previous.is_dir() || entry.is_dir()) {
-                    return Err(format!(
-                        "UNSUPPORTED_METADATA {} changes between directory and non-directory; refuse until a safe recursive transition exists",
-                        entry.path
-                    ));
-                }
+                // A file/directory/symlink transition is an ordinary update: the delete pass
+                // removes the old type before the directory pass or the write pass creates the new
+                // one.
                 if !same_entry(previous, entry) {
                     changes.push(Change {
                         action: "update".into(),
@@ -738,6 +901,55 @@ fn write_symlink(replica: &Replica, entry: &Entry) -> Result<(), String> {
     std::os::unix::fs::symlink(&link, &target).map_err(io_message)
 }
 
+fn disk_type(metadata: &fs::Metadata) -> &'static str {
+    if metadata.file_type().is_symlink() {
+        "symlink"
+    } else if metadata.is_dir() {
+        "dir"
+    } else if metadata.is_file() {
+        "file"
+    } else {
+        "other"
+    }
+}
+
+/// One delete pass before directories and writes.
+///
+/// Managed deletes, sweep deletes and type-changing updates share the pass so they can never race
+/// each other: a file that becomes a directory is unlinked before the directory is created, a
+/// directory that becomes a file loses its managed children first, and a file/symlink swap unlinks
+/// the old inode before the new one is written. Deepest paths run first, so a parent directory is
+/// empty when its own turn comes.
+fn lenient_join(
+    root: &Path,
+    relative: &str,
+    desired_dirs: &HashSet<&str>,
+) -> Result<PathBuf, String> {
+    crate::model::validate_path(relative)?;
+    let mut path = root.to_path_buf();
+    let segments: Vec<&str> = relative.split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        path.push(segment);
+        if index + 1 == segments.len() {
+            break;
+        }
+        let parent = path
+            .strip_prefix(root)
+            .map(|value| value.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!("PATH_UNSAFE {relative}"));
+            }
+            Ok(metadata) if !metadata.is_dir() && !desired_dirs.contains(parent.as_str()) => {
+                return Err(format!("PATH_UNSAFE {relative}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(path)
+}
+
 fn apply(
     replica: &Replica,
     desired: &Manifest,
@@ -750,8 +962,54 @@ fn apply(
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
+    let desired_dirs: HashSet<&str> = desired
+        .entries
+        .iter()
+        .filter(|entry| entry.is_dir())
+        .map(|entry| entry.path.as_str())
+        .collect();
 
-    // Directories first, parents before children.
+    let mut deletes: BTreeMap<&str, bool> = BTreeMap::new();
+    for change in changes.iter().filter(|change| change.action == "delete") {
+        deletes.insert(change.path.as_str(), false);
+    }
+    // A type-changing update unlinks the old type in the same pass. Comparing against the live
+    // filesystem (not only the previous manifest) also repairs a tree a command changed.
+    for change in changes.iter().filter(|change| change.action != "delete") {
+        let Some(entry) = desired_map.get(change.path.as_str()) else {
+            continue;
+        };
+        let target = lenient_join(&replica.root, &entry.path, &desired_dirs)?;
+        if let Ok(metadata) = fs::symlink_metadata(&target) {
+            if disk_type(&metadata) != entry.kind {
+                deletes.insert(entry.path.as_str(), true);
+            }
+        }
+    }
+    let mut ordered: Vec<(&str, bool)> = deletes.into_iter().collect();
+    ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
+    for (path, type_transition) in ordered {
+        let target = safe_join(&replica.root, path)?;
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                if let Err(error) = fs::remove_dir(&target) {
+                    if type_transition {
+                        return Err(format!(
+                            "UNSUPPORTED_METADATA {path} refuses to replace a non-empty real directory: {error}"
+                        ));
+                    }
+                    // A preserved or excluded child keeps a plain managed directory alive. The
+                    // path is not a content change; a later sync retries after the child leaves.
+                }
+            }
+            Ok(_) => {
+                fs::remove_file(&target).map_err(io_message)?;
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Directories next, parents before children.
     let mut directories: Vec<&Entry> = desired
         .entries
         .iter()
@@ -791,25 +1049,6 @@ fn apply(
                 )?;
             }
             _ => {}
-        }
-    }
-    // Delete children before parents so a managed empty directory can be removed. A directory
-    // whose child is also a delete action would otherwise fail `remove_dir` while non-empty.
-    let mut deletes: Vec<&Change> = changes
-        .iter()
-        .filter(|change| change.action == "delete")
-        .collect();
-    deletes.sort_by_key(|change| std::cmp::Reverse(change.path.matches('/').count()));
-    for change in deletes {
-        let target = safe_join(&replica.root, &change.path)?;
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                let _ = fs::remove_dir(&target);
-            }
-            Ok(_) => {
-                fs::remove_file(&target).map_err(io_message)?;
-            }
-            Err(_) => {}
         }
     }
     Ok(())
@@ -1111,8 +1350,168 @@ mod tests {
     }
 
     #[test]
-    fn directory_to_symlink_is_refused_before_apply() {
+    fn type_transitions_use_the_delete_pass_without_unsupported_metadata() {
+        let (root, state) = temp_workspace("type-transitions");
+        let mut replica = replica(&root, &state);
+        let mut first_entries = vec![
+            file_entry("file-to-dir", "one").0,
+            dir_entry("dir-to-file", "0755"),
+            file_entry("dir-to-file/child", "gone next").0,
+            Entry {
+                path: "link-to-file".into(),
+                kind: "symlink".into(),
+                mode: "0777".into(),
+                size: 0,
+                mtime_ms: 0,
+                digest: None,
+                link: Some("target".into()),
+            },
+            file_entry("file-to-link", "one").0,
+        ];
+        for (entry, digest) in [
+            file_entry("file-to-dir", "one"),
+            file_entry("dir-to-file/child", "gone next"),
+            file_entry("file-to-link", "one"),
+        ] {
+            put_blob(&replica, &digest, entry_content(&entry.path)).unwrap();
+        }
+        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut txn, first_entries.split_off(0), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+
+        let mut second = vec![
+            dir_entry("file-to-dir", "0755"),
+            file_entry("file-to-dir/child", "created after").0,
+            file_entry("dir-to-file", "now a file").0,
+            file_entry("link-to-file", "now a file").0,
+            Entry {
+                path: "file-to-link".into(),
+                kind: "symlink".into(),
+                mode: "0777".into(),
+                size: 0,
+                mtime_ms: 0,
+                digest: None,
+                link: Some("elsewhere".into()),
+            },
+        ];
+        for (entry, digest) in [
+            file_entry("file-to-dir/child", "created after"),
+            file_entry("dir-to-file", "now a file"),
+            file_entry("link-to-file", "now a file"),
+        ] {
+            put_blob(&replica, &digest, entry_content(&entry.path)).unwrap();
+        }
+        let mut txn2 = begin(
+            &replica,
+            Policy {
+                delete_managed: true,
+                ..Policy::default()
+            },
+            1,
+            "t2",
+            "lease",
+        )
+        .unwrap();
+        add_entries(&mut txn2, second.split_off(0), &replica).unwrap();
+        let planned2 = plan(&mut txn2, &replica).unwrap();
+        let (generation, _) = commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        assert_eq!(generation, 2);
+        assert!(root.join("file-to-dir").is_dir());
+        assert_eq!(
+            fs::read(root.join("file-to-dir/child")).unwrap(),
+            b"created after"
+        );
+        assert!(root.join("dir-to-file").is_file());
+        assert!(root.join("link-to-file").is_file());
+        assert!(fs::symlink_metadata(root.join("file-to-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(
+            inspect(&replica.state).unwrap().is_none(),
+            "a completed type transition must clear the journal"
+        );
+    }
+
+    #[test]
+    fn a_case_collision_is_refused_before_a_journal_exists() {
+        let (root, state) = temp_workspace("name-collision-case");
+        let replica = replica(&root, &state);
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: true,
+            normalization_insensitive: false,
+            preserving: true,
+        });
+        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let (upper, _) = file_entry("Foo.txt", "same");
+        let (lower, _) = file_entry("foo.txt", "same");
+        add_entries(&mut txn, vec![upper, lower], &replica).unwrap();
+        let error = plan(&mut txn, &replica).unwrap_err();
+        assert_eq!(error.code, "NAME_COLLISION");
+        let data = error.data.unwrap();
+        assert_eq!(data["fold"], "case");
+        assert_eq!(data["paths"][0], "Foo.txt");
+        assert_eq!(data["paths"][1], "foo.txt");
+        assert_eq!(
+            inspect(&replica.state).unwrap().unwrap().phase,
+            "entries",
+            "a collision must not advance the journal to planned"
+        );
+    }
+
+    #[test]
+    fn a_normalization_collision_is_refused_before_a_journal_exists() {
+        let (root, state) = temp_workspace("name-collision-normalization");
+        let replica = replica(&root, &state);
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
+            case_insensitive: false,
+            normalization_insensitive: true,
+            preserving: true,
+        });
+        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let (nfc, _) = file_entry("caf\u{e9}.txt", "same");
+        let (nfd, _) = file_entry("cafe\u{301}.txt", "same");
+        add_entries(&mut txn, vec![nfc, nfd], &replica).unwrap();
+        let error = plan(&mut txn, &replica).unwrap_err();
+        assert_eq!(error.code, "NAME_COLLISION");
+        assert_eq!(error.data.unwrap()["fold"], "normalization");
+    }
+
+    #[test]
+    fn an_exact_filesystem_keeps_case_distinct_names_before_apply() {
+        let (root, state) = temp_workspace("name-distinct");
+        let mut replica = replica(&root, &state);
+        let _guard = crate::probe::set_test_probe(crate::probe::FsProbe::exact());
+        let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
+        let (upper, upper_digest) = file_entry("Foo.txt", "upper");
+        let (lower, lower_digest) = file_entry("foo.txt", "lower");
+        put_blob(&replica, &upper_digest, b"upper").unwrap();
+        put_blob(&replica, &lower_digest, b"lower").unwrap();
+        add_entries(&mut txn, vec![upper, lower], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert_eq!(planned.changes.len(), 2);
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        assert_eq!(fs::read_to_string(root.join("Foo.txt")).unwrap(), "upper");
+        assert_eq!(fs::read_to_string(root.join("foo.txt")).unwrap(), "lower");
+    }
+
+    fn entry_content(path: &str) -> &'static [u8] {
+        match path {
+            "file-to-dir" => b"one",
+            "dir-to-file/child" => b"gone next",
+            "file-to-link" => b"one",
+            "file-to-dir/child" => b"created after",
+            "dir-to-file" => b"now a file",
+            "link-to-file" => b"now a file",
+            _ => b"",
+        }
+    }
+
+    #[test]
+    fn a_managed_directory_to_symlink_is_a_type_transition() {
         let (root, state) = temp_workspace("dir-symlink");
+        fs::create_dir(root.join("link")).unwrap();
         let mut replica = replica(&root, &state);
         replica.manifest = Manifest::from_entries(vec![Entry {
             path: "link".into(),
@@ -1139,18 +1538,20 @@ mod tests {
             &replica,
         )
         .unwrap();
-        match plan(&mut txn, &replica) {
-            Ok(_) => panic!("directory-to-symlink must be refused"),
-            Err(error) => assert!(error.contains("UNSUPPORTED_METADATA"), "{error}"),
-        }
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        assert!(fs::symlink_metadata(root.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]
-    fn an_unmanaged_real_directory_is_never_replaced() {
+    fn an_unmanaged_real_directory_is_never_replaced_recursively() {
         let (root, state) = temp_workspace("real-dir");
         fs::create_dir_all(root.join("real")).unwrap();
         fs::write(root.join("real/keep.txt"), "keep").unwrap();
-        let replica = replica(&root, &state);
+        let mut replica = replica(&root, &state);
         let mut txn = begin(&replica, Policy::default(), 0, "t", "lease").unwrap();
         add_entries(
             &mut txn,
@@ -1166,10 +1567,9 @@ mod tests {
             &replica,
         )
         .unwrap();
-        match plan(&mut txn, &replica) {
-            Ok(_) => panic!("an unmanaged directory must not be replaced"),
-            Err(error) => assert!(error.contains("real directory"), "{error}"),
-        }
+        let planned = plan(&mut txn, &replica).unwrap();
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest).unwrap_err();
+        assert!(error.contains("real directory"), "{error}");
         assert!(root.join("real/keep.txt").exists());
     }
 

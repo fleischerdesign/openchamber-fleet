@@ -22,6 +22,7 @@ use crate::frame;
 use crate::identity;
 use crate::model::Policy;
 use crate::pool::{self, ClaimHandle, PoolError};
+use crate::probe;
 use crate::rpc::{self, Request};
 use crate::store;
 use crate::sync::{self, TxnRecord};
@@ -1388,7 +1389,8 @@ impl Session {
         let Some(preview) = self.previews.get_mut(txn_id) else {
             return Action::Reply(rpc::error(&request.id, "OPERATION_UNKNOWN", txn_id, false));
         };
-        match sync::compute(&mut preview.record, &preview.replica) {
+        let probe = probe::cached_or_folding(&preview.replica.root);
+        match sync::compute(&mut preview.record, &preview.replica, &probe) {
             Ok(result) => Action::Reply(rpc::response(
                 &request.id,
                 json!({
@@ -1397,7 +1399,7 @@ impl Session {
                     "needed": result.needed.len(),
                 }),
             )),
-            Err(error) => Action::Reply(error_response(&request.id, &error)),
+            Err(error) => Action::Reply(sync_error_response(&request.id, error)),
         }
     }
 
@@ -1500,7 +1502,7 @@ impl Session {
                 });
                 Action::Reply(rpc::response(&request.id, response))
             }
-            Err(error) => Action::Reply(error_response(&request.id, &error)),
+            Err(error) => Action::Reply(sync_error_response(&request.id, error)),
         }
     }
 
@@ -2835,6 +2837,9 @@ fn error_response(id: &Value, message: &str) -> String {
         "STORE_CORRUPT",
         "WORKSPACE_MANAGED",
         "POLICY_MISMATCH",
+        "OWNERSHIP_REQUIRED",
+        "NAME_COLLISION",
+        "ROOT_MISMATCH",
     ];
     if known.contains(&candidate) {
         rpc::error(
@@ -2848,6 +2853,13 @@ fn error_response(id: &Value, message: &str) -> String {
         )
     } else {
         rpc::error(id, "INTERNAL", message, false)
+    }
+}
+
+fn sync_error_response(id: &Value, error: sync::SyncError) -> String {
+    match error.data {
+        Some(data) => rpc::error_data(id, &error.code, &error.message, error.retryable, data),
+        None => rpc::error(id, &error.code, &error.message, error.retryable),
     }
 }
 

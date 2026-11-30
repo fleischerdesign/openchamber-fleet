@@ -8,6 +8,7 @@ mod frame;
 mod identity;
 mod model;
 mod pool;
+mod probe;
 mod rpc;
 mod session;
 mod stat;
