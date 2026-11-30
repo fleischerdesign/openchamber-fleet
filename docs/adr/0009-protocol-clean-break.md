@@ -23,9 +23,10 @@ contract.
 
 Protocol 1.3 is a clean break.
 
-- Controller and agent are upgraded together. A controller minor below 3 is `UNSUPPORTED_PROTOCOL`
-  after exactly one connection; a pre-1.3 agent is refused at handshake. There is no probe, no
-  reconnect, no controller-side matcher and no contract switch.
+- Controller and agent are upgraded together. Controller minor 3 is pinned exactly on both sides:
+  any other minor is `UNSUPPORTED_PROTOCOL` after exactly one connection; a pre-1.3 agent is
+  refused at handshake. There is no probe, no reconnect, no controller-side matcher and no contract
+  switch.
 - `replica.claim` always requires the compiled matcher and the raw excludes; every transaction
   classifies ownership, enforces the grant and sweeps. `sync.begin` and `exec.start` require a
   claim id; `leaseId` is refused.

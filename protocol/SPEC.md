@@ -129,10 +129,11 @@ The result:
 
 Rules:
 
-- Protocol 1.3 is a clean break. A major mismatch, or a controller minor below 3, is
+- Protocol 1.3 is a clean break. A major mismatch, or any controller minor other than 3, is
   `UNSUPPORTED_PROTOCOL`; the agent closes after the error response, before any workspace
   operation. A 1.2 or older controller is refused: there is no fallback, no reconnect, no legacy
-  matcher and no `claim`/`invariant`/`lease` contract switch.
+  matcher and no `claim`/`invariant`/`lease` contract switch. A 1.4 or newer controller is refused
+  the same way; minor 3 is pinned exactly on both sides so neither side guesses.
 - The controller requires `workspace.replicas@1`, `workspace.policy@1` and
   `workspace.invariant@1` at handshake. A 1.3 agent provides all three; a pre-1.3 agent refuses the
   required list, and the controller reports `UNSUPPORTED_PROTOCOL` after exactly one connection.
@@ -225,7 +226,10 @@ the agent compiles them, refuses a different digest as `POLICY_MISMATCH`, and st
 the claim. The stored policy is what an `exec.start` sweep uses, because a digest alone cannot
 reconstruct the excluded subtrees. `sync.begin` must repeat the same `matcherDigest` and excludes
 and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `contract` parameter and
-no `callback`/fallback claim.
+no `callback`/fallback claim. The removed fields `leaseId`, `preserve`, `deleteManaged`,
+`policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST` on `replica.claim`,
+`sync.begin`, `exec.start` and `sync.previewBegin`; only `sync.recover`/`sync.abort` still accept
+`leaseId` as the recovery-lock handle.
 
 Every claim classifies and sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only
 while no invariant has yet been established under that claim. Once a commit, no-op or exec-start
@@ -409,8 +413,9 @@ Policy per transaction (protocol 1.3, excludes only):
   repair and publication. An excluded desired entry is never written; a local file at that path is
   left untouched and is never repaired or captured at a point of use. The sweep never enters an
   excluded directory.
-- `preserve` and `deleteManaged` were removed with the clean break. A request that carries them is
-  `INVALID_REQUEST`; a pre-0.13 state file that still contains them is ignored when it loads.
+- `preserve` and `deleteManaged` were removed with the clean break. A request that carries them, or
+  the removed `leaseId`/`contract` on a method that used to take it, is `INVALID_REQUEST`; a
+  pre-0.13 state file that still contains them is ignored when it loads.
 - Paths under `.git` are ordinary entries; no special casing.
 
 #### 7.3.1 Replica origin and ownership state
@@ -587,7 +592,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    is absent from the store, including unchanged entries: this is how an adopted or legacy tree
    completes its store. A controller MUST upload `needed` even when `changes` is zero. The
    `planDigest` covers `changes` and the ownership set. The scan also derives `transitions`: a
-   desired path whose disk type differs. They are reported as `transitions:<count>`; they are
+   desired path whose disk type differs. They are reported as `transitions` (count); they are
    planned work applied by the same delete pass, not a refusal, and are not part of `changes` or
    the foreign digest. A managed path that became a user file or directory is such a transition
    and needs no grant because it is in M_prev. Transitions never bump the generation. Lists are paged (a 200k-file plan would not
@@ -818,7 +823,8 @@ cwd?, env?, timeoutMs?, output?}`
   sync committed under that claim already). A missing claim on a managed workspace is refused.
 - `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim applies
   the claim's excludes to the committed manifest before verify/repair and capture, so an excluded
-  host edit is never repaired.
+  host edit is never repaired. Every start checks the replica root identity, including under a
+  claim whose sync already established the invariant; a replaced root is `ROOT_MISMATCH`.
 - An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
   claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
   manifest. This is the only exception; a managed workspace always requires one.

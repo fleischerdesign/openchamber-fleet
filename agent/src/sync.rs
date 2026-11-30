@@ -712,8 +712,9 @@ fn root_mismatch(replica: &Replica, expected: RootIdentity, actual: RootIdentity
 }
 
 /// A recorded root identity is fatal before apply. A legacy state without one adopts the current
-/// identity at its next commit.
-fn check_root_identity(replica: &Replica) -> Result<Option<RootIdentity>, SyncError> {
+/// identity at its next commit. `exec.start` calls this on every start, including a claim whose
+/// sync already established the invariant.
+pub(crate) fn check_root_identity(replica: &Replica) -> Result<Option<RootIdentity>, SyncError> {
     let current = workspace::current_root_identity(&replica.root);
     if let (Some(expected), Some(actual)) = (replica.root_identity, current) {
         if expected != actual {

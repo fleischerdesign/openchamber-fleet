@@ -298,7 +298,8 @@ async function pinCurrentSnapshot(
     required: false,
     pin,
     // The pinned manifest is a committed tree snapshot, not a single replica. Whichever replica
-    // the supervisor claims must end with exactly this managed set; untracked files remain.
+    // the supervisor claims must end with exactly this managed set; under the one contract its
+    // invariant sweep may remove untracked non-excluded files.
     syncPolicy: {
       excludes: excludesOf(config, options.excludes),
     },

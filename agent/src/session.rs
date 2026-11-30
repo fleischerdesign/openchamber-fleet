@@ -29,10 +29,10 @@ use crate::sync::{self, TxnRecord};
 use crate::workspace::{self, Registry, Replica};
 
 pub const PROTOCOL_MAJOR: u64 = 1;
-/// Protocol 1.3 is a clean break: agent and controller are upgraded together, and a 1.2 (or
-/// earlier) controller is refused instead of served through a fallback contract.
+/// Protocol 1.3 is a clean break: agent and controller are upgraded together. Exactly minor 3 is
+/// accepted; a 1.2 or earlier controller and a 1.4 or newer controller are both refused instead of
+/// being served through a guessed contract.
 pub const PROTOCOL_MINOR: u64 = 3;
-pub const PROTOCOL_MINOR_MIN: u64 = 3;
 /// Every protocol 1.3 agent provides these; a controller requires them at handshake.
 pub const REQUIRED_CAPABILITIES: [&str; 3] = [
     "workspace.replicas@1",
@@ -321,12 +321,12 @@ impl Session {
             .and_then(|protocol| protocol.get("minor"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if major != PROTOCOL_MAJOR || minor < PROTOCOL_MINOR_MIN {
+        if major != PROTOCOL_MAJOR || minor != PROTOCOL_MINOR {
             let response = rpc::error(
                 &request.id,
                 "UNSUPPORTED_PROTOCOL",
                 &format!(
-                    "protocol {major}.{minor} is below the required {PROTOCOL_MAJOR}.{PROTOCOL_MINOR_MIN}"
+                    "protocol {major}.{minor} is not the supported {PROTOCOL_MAJOR}.{PROTOCOL_MINOR}"
                 ),
                 false,
             );
@@ -743,8 +743,11 @@ impl Session {
             .unwrap_or(true);
         // Protocol 1.3 has one claim contract: it carries the compiled matcher and the raw
         // excludes behind it. Both are required; a mismatch is `POLICY_MISMATCH`.
-        if request.params.get("contract").is_some() {
-            return usage_error(request, "contract was removed in protocol 1.3");
+        if let Err(error) = reject_removed_fields(
+            &request.params,
+            &["leaseId", "preserve", "deleteManaged", "contract"],
+        ) {
+            return usage_error(request, &error);
         }
         let Some(provided) = request.params.get("matcherDigest").and_then(Value::as_str) else {
             return usage_error(request, "replica.claim requires matcherDigest");
@@ -1081,14 +1084,11 @@ impl Session {
     }
 
     fn sync_begin(&mut self, request: &Request) -> Action {
-        if request.params.get("leaseId").is_some() {
-            return usage_error(
-                request,
-                "leaseId was removed in protocol 1.3; sync.begin requires claimId",
-            );
-        }
-        if request.params.get("contract").is_some() {
-            return usage_error(request, "contract was removed in protocol 1.3");
+        if let Err(error) = reject_removed_fields(
+            &request.params,
+            &["leaseId", "preserve", "deleteManaged", "contract"],
+        ) {
+            return usage_error(request, &error);
         }
         let Some(claim) = request.params.get("claimId").and_then(Value::as_str) else {
             return usage_error(request, "claimId is required");
@@ -1378,6 +1378,12 @@ impl Session {
     /// Read-only planning against a snapshot, including an absent replica.
     /// No root, state directory or journal is created.
     fn sync_preview_begin(&mut self, request: &Request) -> Action {
+        if let Err(error) = reject_removed_fields(
+            &request.params,
+            &["leaseId", "preserve", "deleteManaged", "contract"],
+        ) {
+            return usage_error(request, &error);
+        }
         let Some(workspace_id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
         };
@@ -2567,8 +2573,11 @@ impl Session {
         let Some(workspace_id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
         };
-        if request.params.get("leaseId").is_some() {
-            return usage_error(request, "leaseId was removed in protocol 1.3; use claimId");
+        if let Err(error) = reject_removed_fields(
+            &request.params,
+            &["leaseId", "preserve", "deleteManaged", "contract"],
+        ) {
+            return usage_error(request, &error);
         }
         let explicit_claim = request.params.get("claimId").and_then(Value::as_str);
         let Some(workspace) = self.registry.get(workspace_id).cloned() else {
@@ -2624,6 +2633,11 @@ impl Session {
                 },
             )
         };
+        // A root replaced after a sync is still replaced. Check on every start, not only when the
+        // claim verify path runs.
+        if let Err(error) = sync::check_root_identity(&replica) {
+            return Action::Reply(sync_error_response(&request.id, error));
+        }
         let Some(argv) = request.params.get("argv").and_then(Value::as_array) else {
             return usage_error(request, "argv is required");
         };
@@ -2969,6 +2983,23 @@ fn identity_fragment() -> String {
 
 fn usage_error(request: &Request, message: &str) -> Action {
     Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", message, false))
+}
+
+/// Refuse every field protocol 1.3 removed, including one nested under `policy`.
+fn reject_removed_fields(params: &Value, names: &[&str]) -> Result<(), String> {
+    for name in names {
+        if params.get(*name).is_some() {
+            return Err(format!("{name} was removed in protocol 1.3"));
+        }
+    }
+    if let Some(policy) = params.get("policy").and_then(Value::as_object) {
+        for name in ["preserve", "deleteManaged"] {
+            if policy.contains_key(name) {
+                return Err(format!("policy.{name} was removed in protocol 1.3"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read `excludes` as an array of strings. Empty is valid; a missing or malformed value is not.

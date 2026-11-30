@@ -186,6 +186,57 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     }
   });
 
+  test('exec.start checks the root identity even when the claim is synced', { timeout: 60_000 }, async () => {
+    const name = 'exec-root-check';
+    const root = rootFor(name);
+    const source = sourceTree(name, { app: 'payload\n' });
+    let client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+    } finally {
+      client.close();
+    }
+    client = await connectProcess(binary);
+    try {
+      await openWorkspace(client, name, root);
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const claim = await acquireClaim(client, {
+        workspaceId: name,
+        root,
+        excludes: [],
+        matcherDigest,
+        prefer: 0,
+        createDerived: false,
+      });
+      try {
+        const applied = await syncWorkspace(client, {
+          workspaceId: name,
+          source,
+          root,
+          excludes: [],
+          mode: 'apply',
+          claim,
+        });
+        assert.ok(applied.generation >= 1);
+        fs.renameSync(root, `${root}.old`);
+        fs.mkdirSync(root);
+        await assert.rejects(
+          client.request('exec.start', {
+            workspaceId: name,
+            claimId: claim.id,
+            argv: ['true'],
+          }),
+          (error) => error.code === 'ROOT_MISMATCH',
+        );
+        assert.deepEqual(fs.readdirSync(root), [], 'the replacement root is not written');
+      } finally {
+        await claim.release().catch(() => {});
+      }
+    } finally {
+      client.close();
+    }
+  });
+
   test('r1: a third party that changes a planned path after a crash is never overwritten', { timeout: 240_000 }, async () => {
     const cases = [
       {

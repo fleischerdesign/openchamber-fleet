@@ -63,8 +63,8 @@ function fakeTransport(maxData, minor = 3, capabilities = {
 }
 
 describe('protocol minor', () => {
-  test('refuses a 1.0 or 1.2 agent before any operation', async () => {
-    for (const minor of [0, 1, 2]) {
+  test('refuses an agent whose minor is not exactly 3', async () => {
+    for (const minor of [0, 1, 2, 4]) {
       const transport = fakeTransport(4096, minor);
       await assert.rejects(
         AgentClient.connect(transport),

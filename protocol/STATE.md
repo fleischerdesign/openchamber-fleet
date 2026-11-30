@@ -223,7 +223,10 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   plan/commit, at a no-op `sync.begin`, and at `exec.start` when no invariant was established under
   the claim yet (`ever_synced` is false). If an invariant was established and a command then clears
   `synced`, a later exec verifies/repairs without sweeping; `ever_synced` is never cleared by an
-  exec or abort. There is no `contract` parameter and no fallback claim.
+  exec or abort. There is no `contract` parameter and no fallback claim. `leaseId`, `preserve`,
+  `deleteManaged`, `policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST`
+  on `replica.claim`, `sync.begin`, `exec.start` and `sync.previewBegin`; `sync.recover` and
+  `sync.abort` keep `leaseId` as the recovery-lock handle only.
 - `workspace.lease` is not a sync credential. It is the admin/recovery lock used by `sync.recover`
   and `sync.abort` on an orphan journal, requires `recovery:true` and its `txnId`, and claims
   replica 0 on `lease.lock`.

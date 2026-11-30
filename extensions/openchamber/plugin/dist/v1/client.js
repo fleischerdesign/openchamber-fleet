@@ -86,9 +86,9 @@ export class AgentClient {
             }
             throw error;
         }
-        if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor < 3) {
+        if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor !== 3) {
             provisional.close();
-            throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide protocol 1.3; upgrade controller and agent together');
+            throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide exactly protocol 1.3; upgrade controller and agent together');
         }
         // One managed-sync contract. Every 1.3 agent provides all three; a missing one is a broken
         // or mismatched install, never a reason to fall back.
