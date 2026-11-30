@@ -20,11 +20,18 @@ export interface ScannedWorkspace {
   entries: Entry[];
   blobs: Map<string, string>;
   digest: string;
+  /**
+   * Entries whose scanned `st_mode` carried setuid, setgid or sticky bits. Those bits are outside
+   * the identity mode (`mode & 0o777`), so they are dropped from the manifest; the count keeps the
+   * fact visible for reporting.
+   */
+  specialModeCount: number;
 }
 
 export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Promise<ScannedWorkspace> {
   const entries: Entry[] = [];
   const blobs = new Map<string, string>();
+  let specialModeCount = 0;
 
   const visit = async (relative: string): Promise<void> => {
     const directory = relative === '' ? root : path.join(root, relative);
@@ -36,6 +43,8 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
       const stats = await fsp.lstat(absolute);
       const isDir = stats.isDirectory();
       if (excludes.matches(childRelative, isDir)) continue;
+      // 0o7000 bits are outside the identity mode; a 4755 file is replicated as 0755.
+      if ((stats.mode & 0o7000) !== 0) specialModeCount += 1;
       if (stats.isSymbolicLink()) {
         entries.push({
           path: childRelative,
@@ -70,11 +79,12 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
   };
 
   await visit('');
-  return { entries, blobs, digest: manifestDigest(entries) };
+  return { entries, blobs, digest: manifestDigest(entries), specialModeCount };
 }
 
+/** Identity mode: permission bits only. Setuid, setgid and sticky are not part of a file's identity. */
 function modeOf(mode: number): string {
-  return (mode & 0o7777).toString(8).padStart(4, '0');
+  return (mode & 0o777).toString(8).padStart(4, '0');
 }
 
 export function sha256File(file: string): Promise<string> {

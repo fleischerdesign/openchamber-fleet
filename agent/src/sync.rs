@@ -299,18 +299,16 @@ fn same_entry(left: &Entry, right: &Entry) -> bool {
     if left.kind != right.kind {
         return false;
     }
+    let same_mode = desired_mode(&left.mode, 0) == desired_mode(&right.mode, 0);
     match left.kind.as_str() {
         // Directory and symlink mtimes are metadata noise, not a managed-content change.
-        "dir" => left.mode == right.mode,
-        "symlink" => left.mode == right.mode && left.link == right.link,
+        "dir" => same_mode,
+        "symlink" => same_mode && left.link == right.link,
         _ => match (left.digest.as_deref(), right.digest.as_deref()) {
-            (Some(a), Some(b)) => a == b && left.mode == right.mode,
-            // Legacy entries without a digest are the only ones where mtime is identity.
-            _ => {
-                left.size == right.size
-                    && left.mtime_ms == right.mtime_ms
-                    && left.mode == right.mode
-            }
+            (Some(a), Some(b)) => a == b && same_mode,
+            // Legacy entries without a digest have no content identity. Size is the remaining
+            // signal; mtime is metadata noise and the 0o7000 bits are not part of the mode.
+            _ => left.size == right.size && same_mode,
         },
     }
 }
@@ -590,7 +588,7 @@ fn repair_drift(
                 replica,
                 &entry.path,
                 digest,
-                parse_mode(&entry.mode, 0o644),
+                desired_mode(&entry.mode, 0o644),
                 mtime_watermark,
             )?;
         }
@@ -662,7 +660,14 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
 fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), String> {
     ensure_dir_no_follow(&replica.root, &entry.path)?;
     let target = safe_join(&replica.root, &entry.path)?;
-    set_mode(&target, parse_mode(&entry.mode, 0o755))
+    let desired = desired_mode(&entry.mode, 0o755);
+    // Every apply visits every desired directory. `chmod` bumps ctime and invalidates watchers, so
+    // correct only a real deviation instead of touching the whole tree on every change.
+    let current = fs::symlink_metadata(&target).map_err(io_message)?;
+    if current.permissions().mode() & 0o777 != desired {
+        set_mode(&target, desired)?;
+    }
+    Ok(())
 }
 
 fn write_symlink(replica: &Replica, entry: &Entry) -> Result<(), String> {
@@ -728,7 +733,7 @@ fn apply(
                     replica,
                     &entry.path,
                     &digest,
-                    parse_mode(&entry.mode, 0o644),
+                    desired_mode(&entry.mode, 0o644),
                     mtime_watermark,
                 )?;
             }
@@ -814,7 +819,16 @@ fn write_file_from_blob(
         }
     })?;
     file.sync_all().map_err(io_message)?;
-    set_mode(&temporary, mode)?;
+    // The freshly created temp file usually already has the desired mode (0666 & ~umask). Only
+    // chmod on a real deviation: the mode is part of the rename target, so it must be right before
+    // the rename and never costs a second metadata write.
+    let desired = identity_mode(mode);
+    let temporary_mode = fs::symlink_metadata(&temporary)
+        .map(|metadata| metadata.permissions().mode() & 0o777)
+        .unwrap_or(0);
+    if temporary_mode != desired {
+        set_mode(&temporary, desired)?;
+    }
     // S8: never copy the controller's mtime. A replacement must move forward, even if the system
     // clock stepped backwards, so make-style freshness cannot go stale.
     let floor = previous_mtime.unwrap_or(0).max(*mtime_watermark);
@@ -914,6 +928,16 @@ fn parse_mode(mode: &str, default: u32) -> u32 {
     u32::from_str_radix(mode, 8).unwrap_or(default) & 0o7777
 }
 
+/// Identity mode: permission bits only. Setuid, setgid and sticky (`0o7000`) are outside a file's
+/// identity, so a `4755` entry is written as `0755` and compares equal to `0755`.
+fn identity_mode(mode: u32) -> u32 {
+    mode & 0o777
+}
+
+fn desired_mode(mode: &str, default: u32) -> u32 {
+    identity_mode(parse_mode(mode, default))
+}
+
 fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(io_message)
 }
@@ -992,6 +1016,18 @@ mod tests {
             },
             digest,
         )
+    }
+
+    fn dir_entry(path: &str, mode: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: "dir".into(),
+            mode: mode.into(),
+            size: 0,
+            mtime_ms: 0,
+            digest: None,
+            link: None,
+        }
     }
 
     #[test]
@@ -1422,7 +1458,183 @@ mod tests {
     }
 
     #[test]
-    fn legacy_entries_without_digests_still_use_size_and_mtime() {
+    fn identity_mode_keeps_permission_bits_and_drops_0o7000() {
+        assert_eq!(identity_mode(0o600), 0o600);
+        assert_eq!(identity_mode(0o4755), 0o755);
+        assert_eq!(identity_mode(0o644), 0o644);
+        assert_eq!(identity_mode(0o700), 0o700);
+        assert_eq!(desired_mode("2750", 0o755), 0o750);
+        assert_eq!(desired_mode("not-octal", 0o640), 0o640);
+    }
+
+    #[test]
+    fn apply_writes_identity_modes_and_preserves_private_modes() {
+        let (root, state) = temp_workspace("mode-write");
+        let mut replica = replica(&root, &state);
+        let mut entries = vec![dir_entry("private-dir", "0700")];
+        for (path, mode, content) in [
+            ("private.txt", "0600", "private"),
+            ("setuid.txt", "4755", "setuid"),
+            ("plain.txt", "0644", "plain"),
+        ] {
+            let (mut entry, digest) = file_entry(path, content);
+            entry.mode = mode.into();
+            put_blob(&replica, &digest, content.as_bytes()).unwrap();
+            entries.push(entry);
+        }
+        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut txn, entries, &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+
+        for (path, expected) in [
+            ("private.txt", 0o600),
+            ("setuid.txt", 0o755),
+            ("plain.txt", 0o644),
+            ("private-dir", 0o700),
+        ] {
+            let mode = fs::symlink_metadata(root.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn same_entry_ignores_mtime_and_compares_the_masked_mode() {
+        let (mut plain, _) = file_entry("a.txt", "x");
+        plain.mode = "0755".into();
+        let mut later = plain.clone();
+        later.mtime_ms = 9_999;
+        assert!(same_entry(&plain, &later));
+
+        let mut private = plain.clone();
+        private.mode = "0600".into();
+        assert!(
+            !same_entry(&plain, &private),
+            "a masked mode deviation is an update"
+        );
+
+        let mut setuid = plain.clone();
+        setuid.mode = "4755".into();
+        assert!(
+            same_entry(&plain, &setuid),
+            "0o7000 bits are outside the identity"
+        );
+
+        let dir = dir_entry("d", "0700");
+        let mut dir_later = dir.clone();
+        dir_later.mtime_ms = 4_242;
+        assert!(same_entry(&dir, &dir_later));
+        let mut dir_wrong_mode = dir.clone();
+        dir_wrong_mode.mode = "0755".into();
+        assert!(!same_entry(&dir, &dir_wrong_mode));
+
+        let link = Entry {
+            path: "l".into(),
+            kind: "symlink".into(),
+            mode: "0777".into(),
+            size: 0,
+            mtime_ms: 0,
+            digest: None,
+            link: Some("one".into()),
+        };
+        let mut link_later = link.clone();
+        link_later.mtime_ms = 7;
+        assert!(same_entry(&link, &link_later));
+        let mut link_retargeted = link.clone();
+        link_retargeted.link = Some("two".into());
+        assert!(!same_entry(&link, &link_retargeted));
+    }
+
+    #[test]
+    fn a_changed_file_does_not_chmod_unchanged_directories() {
+        let (root, state) = temp_workspace("dir-ctime");
+        let mut replica = replica(&root, &state);
+        let mut directories = Vec::new();
+        for index in 0..16 {
+            directories.push(dir_entry(&format!("d{index}"), "0755"));
+            directories.push(dir_entry(&format!("d{index}/nested"), "0755"));
+        }
+        let names: Vec<String> = directories.iter().map(|entry| entry.path.clone()).collect();
+        let paths: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+
+        // The changed file lives at the root so no recorded directory is its parent. A rename into
+        // a directory necessarily bumps that parent's ctime; this test measures the chmod cost.
+        let (first, first_digest) = file_entry("changed.txt", "one\n");
+        put_blob(&replica, &first_digest, b"one\n").unwrap();
+        let mut entries = directories.clone();
+        entries.push(first);
+        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut txn, entries, &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+
+        let before: Vec<i64> = paths
+            .iter()
+            .map(|path| stat::ctime_ns(&fs::symlink_metadata(path).unwrap()))
+            .collect();
+
+        let (second, second_digest) = file_entry("changed.txt", "two\n");
+        put_blob(&replica, &second_digest, b"two\n").unwrap();
+        let mut entries = directories;
+        entries.push(second);
+        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        add_entries(&mut txn2, entries, &replica).unwrap();
+        let planned2 = plan(&mut txn2, &replica).unwrap();
+        assert_eq!(planned2.changes.len(), 1);
+        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+
+        let after: Vec<i64> = paths
+            .iter()
+            .map(|path| stat::ctime_ns(&fs::symlink_metadata(path).unwrap()))
+            .collect();
+        let touched: Vec<&str> = names
+            .iter()
+            .zip(before.iter().zip(after.iter()))
+            .filter(|(_, (before, after))| before != after)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(
+            touched.is_empty(),
+            "a one-file change chmoded directories: {touched:?}"
+        );
+    }
+
+    #[test]
+    fn a_directory_with_the_wrong_mode_is_corrected() {
+        let (root, state) = temp_workspace("dir-mode");
+        let mut replica = replica(&root, &state);
+        let dir = dir_entry("d", "0750");
+        let (first, first_digest) = file_entry("d/a.txt", "one");
+        put_blob(&replica, &first_digest, b"one").unwrap();
+        let mut txn = begin(&replica, Policy::default(), 0, "t1", "lease").unwrap();
+        add_entries(&mut txn, vec![dir.clone(), first], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest).unwrap();
+        let target = root.join("d");
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let (second, second_digest) = file_entry("d/a.txt", "two");
+        put_blob(&replica, &second_digest, b"two").unwrap();
+        let mut txn2 = begin(&replica, Policy::default(), 1, "t2", "lease").unwrap();
+        add_entries(&mut txn2, vec![dir, second], &replica).unwrap();
+        let planned2 = plan(&mut txn2, &replica).unwrap();
+        commit(&mut txn2, &mut replica, &planned2.plan_digest).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn legacy_entries_without_digests_compare_size_not_mtime_or_special_bits() {
         let base = Entry {
             path: "legacy".into(),
             kind: "file".into(),
@@ -1432,12 +1644,15 @@ mod tests {
             digest: None,
             link: None,
         };
-        let mut same = base.clone();
-        same.mtime_ms = 1;
-        let mut newer = base.clone();
-        newer.mtime_ms = 2;
-        assert!(same_entry(&base, &same));
-        assert!(!same_entry(&base, &newer));
+        let mut later = base.clone();
+        later.mtime_ms = 2;
+        assert!(same_entry(&base, &later), "mtime is not identity");
+        let mut resized = base.clone();
+        resized.size = 5;
+        assert!(!same_entry(&base, &resized));
+        let mut setuid = base.clone();
+        setuid.mode = "4644".into();
+        assert!(same_entry(&base, &setuid));
     }
 
     #[test]

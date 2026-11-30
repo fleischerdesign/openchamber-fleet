@@ -209,8 +209,10 @@ pub fn mismatches(
     Ok(drift)
 }
 
+/// Identity mode: permission bits only. Setuid, setgid and sticky are outside the identity, so a
+/// replica file that gained one of those bits is not drift and never costs a rewrite.
 fn expected_mode(mode: &str) -> u32 {
-    u32::from_str_radix(mode, 8).unwrap_or(0) & 0o7777
+    u32::from_str_radix(mode, 8).unwrap_or(0) & 0o777
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -272,7 +274,7 @@ pub fn manifest_mismatches(
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
             || metadata.len() != entry.size
-            || metadata.permissions().mode() & 0o7777 != expected_mode(&entry.mode)
+            || metadata.permissions().mode() & 0o777 != expected_mode(&entry.mode)
         {
             drift.push(entry.path.clone());
             continue;
@@ -349,6 +351,31 @@ mod tests {
         // Rewriting the same bytes changes ctime; the stat cache is intentionally strict.
         fs::write(root.join("a.txt"), b"same").unwrap();
         assert!(!mismatches(&root, &manifest, &cache).unwrap().is_empty());
+    }
+
+    #[test]
+    fn setuid_bits_are_outside_the_mode_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp("special-mode");
+        fs::write(root.join("a.txt"), b"x").unwrap();
+        let mut expected = file_entry("a.txt", "x");
+        expected.mode = "0755".into();
+        let manifest = Manifest::from_entries(vec![expected]).unwrap();
+
+        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o4755)).unwrap();
+        assert!(
+            manifest_mismatches(&root, &manifest, false)
+                .unwrap()
+                .is_empty(),
+            "0o7000 bits are not drift"
+        );
+
+        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o0700)).unwrap();
+        assert_eq!(
+            manifest_mismatches(&root, &manifest, false).unwrap(),
+            vec!["a.txt".to_string()]
+        );
     }
 }
 

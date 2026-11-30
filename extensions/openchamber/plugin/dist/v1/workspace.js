@@ -6,6 +6,7 @@ import path from 'node:path';
 export async function scanWorkspace(root, excludes) {
     const entries = [];
     const blobs = new Map();
+    let specialModeCount = 0;
     const visit = async (relative) => {
         const directory = relative === '' ? root : path.join(root, relative);
         const children = await fsp.readdir(directory, { withFileTypes: true });
@@ -17,6 +18,9 @@ export async function scanWorkspace(root, excludes) {
             const isDir = stats.isDirectory();
             if (excludes.matches(childRelative, isDir))
                 continue;
+            // 0o7000 bits are outside the identity mode; a 4755 file is replicated as 0755.
+            if ((stats.mode & 0o7000) !== 0)
+                specialModeCount += 1;
             if (stats.isSymbolicLink()) {
                 entries.push({
                     path: childRelative,
@@ -52,10 +56,11 @@ export async function scanWorkspace(root, excludes) {
         }
     };
     await visit('');
-    return { entries, blobs, digest: manifestDigest(entries) };
+    return { entries, blobs, digest: manifestDigest(entries), specialModeCount };
 }
+/** Identity mode: permission bits only. Setuid, setgid and sticky are not part of a file's identity. */
 function modeOf(mode) {
-    return (mode & 0o7777).toString(8).padStart(4, '0');
+    return (mode & 0o777).toString(8).padStart(4, '0');
 }
 export function sha256File(file) {
     return new Promise((resolve, reject) => {

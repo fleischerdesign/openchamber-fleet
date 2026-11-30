@@ -39,3 +39,25 @@ describe('manifest digest order', () => {
     assert.deepEqual(scanned.entries.map((value) => value.path), ['a', 'a/x', 'a.txt']);
   });
 });
+
+describe('identity mode', () => {
+  test('drops setuid, setgid and sticky bits and counts the entries that carried them', async () => {
+    const source = path.join(base, 'modes');
+    fs.mkdirSync(path.join(source, 'private'), { recursive: true });
+    fs.writeFileSync(path.join(source, 'private', 'key'), 'k');
+    fs.writeFileSync(path.join(source, 'exec'), '#!/bin/sh\n');
+    fs.writeFileSync(path.join(source, 'plain'), 'p');
+    fs.chmodSync(path.join(source, 'private'), 0o700);
+    fs.chmodSync(path.join(source, 'private', 'key'), 0o600);
+    fs.chmodSync(path.join(source, 'plain'), 0o644);
+    fs.chmodSync(path.join(source, 'exec'), 0o4755);
+
+    const scanned = await scanWorkspace(source, { matches: () => false });
+    const modes = Object.fromEntries(scanned.entries.map((value) => [value.path, value.mode]));
+    assert.equal(modes.private, '0700');
+    assert.equal(modes['private/key'], '0600');
+    assert.equal(modes.plain, '0644');
+    assert.equal(modes.exec, '0755');
+    assert.equal(scanned.specialModeCount, 1);
+  });
+});
