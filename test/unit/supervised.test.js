@@ -354,6 +354,27 @@ describe('supervisor protocol coexistence', () => {
     supervised.cleanup();
   });
 
+  test('a failed drain request is retried on the next observation', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    const { ctx } = harness(store);
+    const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
+    let attempts = 0;
+    const originalDrain = store.requestDrain.bind(store);
+    store.requestDrain = (instance) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('drain file is unwritable');
+      return originalDrain(instance);
+    };
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(store.readDrain(), null);
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(attempts, 2);
+    assert.equal(store.readDrain()?.instance, 'sup');
+    supervised.cleanup();
+  });
+
   test('a live protocol-1 supervisor does not have its jobs marked interrupted', async () => {
     const store = new JobStore(root());
     store.ensure();

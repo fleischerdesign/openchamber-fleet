@@ -717,6 +717,11 @@ export interface SyncPolicy {
   readonly deleteManaged: boolean;
 }
 
+export interface MaterializedClaim {
+  readonly generation: number;
+  readonly manifestDigest: string;
+}
+
 /**
  * Materialize a claim's desired manifest from the agent's store without a source tree.
  * This is the same plan/commit engine used by sync, not a second apply path.
@@ -726,7 +731,7 @@ export async function ensureReplica(
   claim: ReplicaClaim,
   desiredManifestDigest: string,
   policy: SyncPolicy = { excludes: [], preserve: [], deleteManaged: true },
-): Promise<void> {
+): Promise<MaterializedClaim> {
   if (claim.legacy) {
     throw new AgentError('INVALID_REQUEST', 'ensureReplica requires a replica-pool claim');
   }
@@ -745,8 +750,10 @@ export async function ensureReplica(
     };
     const mode = begin.mode ?? 'entries';
     if (mode === 'noop') {
-      claim.markSynced(begin.generation ?? claim.generation, begin.manifestDigest ?? claim.manifestDigest);
-      return;
+      const generation = begin.generation ?? claim.generation;
+      const manifestDigest = begin.manifestDigest ?? claim.manifestDigest;
+      claim.markSynced(generation, manifestDigest);
+      return { generation, manifestDigest };
     }
     if (begin.txnId === undefined) {
       throw new AgentError('INTERNAL', 'sync.begin returned no transaction id');
@@ -771,6 +778,7 @@ export async function ensureReplica(
     }, 1_800_000)) as { generation: number; manifestDigest: string };
     txnId = undefined;
     claim.markSynced(committed.generation, committed.manifestDigest);
+    return { generation: committed.generation, manifestDigest: committed.manifestDigest };
   } finally {
     if (txnId !== undefined) {
       try { await client.request('sync.abort', { txnId, claimId: claim.id }); } catch { /* applying or committed */ }
@@ -995,6 +1003,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
   let claim = options.claim;
   let ownClaim = false;
   let unmanaged = false;
+  let materialized: MaterializedClaim | undefined;
   try {
     if (claim === undefined) {
       if (options.unmanaged === true && poolAgent) {
@@ -1027,7 +1036,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       && options.expectedManifestDigest !== undefined
       && options.expectedManifestDigest !== activeClaim.manifestDigest
     ) {
-      await ensureReplica(
+      materialized = await ensureReplica(
         client,
         activeClaim,
         options.expectedManifestDigest,
@@ -1051,12 +1060,13 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
         startParams.expectedGeneration = options.expectedGeneration ?? activeClaim.generation;
       } else {
         startParams.claimId = activeClaim.id;
-        startParams.expectedManifestDigest = options.expectedManifestDigest ?? activeClaim.manifestDigest;
+        startParams.expectedManifestDigest =
+          materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
         // A self-owned claim may have materialized a different replica; the claim's
         // generation is the one exec.start must compare against.
         startParams.expectedGeneration = suppliedClaim
-          ? options.expectedGeneration ?? activeClaim.generation
-          : activeClaim.generation;
+          ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
+          : materialized?.generation ?? activeClaim.generation;
       }
     } else if (!unmanaged && options.expectedGeneration !== undefined) {
       startParams.expectedGeneration = options.expectedGeneration;

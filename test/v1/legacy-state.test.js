@@ -159,6 +159,106 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
     }
   });
 
+  test('a changed sync without a stat baseline hashes and repairs an unchanged rewrite', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-changed-hash';
+    const root = rootFor('legacy-changed-hash');
+    const source = sourceTree('legacy-changed-hash', { 'good.txt': 'good', 'change.txt': 'one' });
+    const old = await connectProcess(oldBinary);
+    try {
+      await syncWorkspace(old, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+    } finally {
+      old.close();
+    }
+    const oldGeneration = generationOf(workspaceId);
+    fs.writeFileSync(path.join(root, 'good.txt'), 'BAD!');
+    fs.writeFileSync(path.join(source, 'change.txt'), 'two');
+
+    const fresh = await connectProcess(binary);
+    try {
+      const repaired = await syncWorkspace(fresh, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      assert.equal(repaired.generation, oldGeneration + 1);
+      assert.equal(fs.readFileSync(path.join(root, 'good.txt'), 'utf8'), 'good');
+      assert.equal(fs.readFileSync(path.join(root, 'change.txt'), 'utf8'), 'two');
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'journal.json')), false);
+
+      const noop = await syncWorkspace(fresh, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      assert.equal(noop.changes.length, 0);
+      assert.equal(noop.generation, repaired.generation);
+      const executed = await runWorkspace(fresh, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['cat', 'good.txt'], sync: 'never', owner: 'session:never',
+      });
+      assert.equal(executed.state, 'succeeded');
+      assert.equal(executed.exec.stdout.toString('utf8'), 'good');
+    } finally {
+      fresh.close();
+    }
+  });
+
+  test('a stale cache after an old-agent generation bump is re-hashed on the next changed sync', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN', timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-stale-generation';
+    const root = rootFor('legacy-stale-generation');
+    const source = sourceTree('legacy-stale-generation', { 'good.txt': 'good', 'change.txt': 'one' });
+    const fresh = await connectProcess(binary);
+    try {
+      await syncWorkspace(fresh, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+    } finally {
+      fresh.close();
+    }
+    fs.writeFileSync(path.join(source, 'change.txt'), 'old-two');
+    const old = await connectProcess(oldBinary);
+    try {
+      await syncWorkspace(old, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+    } finally {
+      old.close();
+    }
+    const bumped = generationOf(workspaceId);
+    fs.writeFileSync(path.join(root, 'good.txt'), 'BAD!');
+    fs.writeFileSync(path.join(source, 'change.txt'), 'new-two');
+
+    const newer = await connectProcess(binary);
+    try {
+      const repaired = await syncWorkspace(newer, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      assert.equal(repaired.generation, bumped + 1);
+      assert.equal(fs.readFileSync(path.join(root, 'good.txt'), 'utf8'), 'good');
+      assert.equal(fs.readFileSync(path.join(root, 'change.txt'), 'utf8'), 'new-two');
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'journal.json')), false);
+    } finally {
+      newer.close();
+    }
+  });
+
+  test('a managed empty directory is removed with its last child', { timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-empty-dir';
+    const root = rootFor('legacy-empty-dir');
+    const withChild = sourceTree('legacy-empty-dir-full', { 'da/child.txt': 'child\n' });
+    const withoutChild = sourceTree('legacy-empty-dir-empty', {});
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source: withChild, root, excludes: [], adopt: true,
+      });
+      assert.equal(fs.statSync(path.join(root, 'da')).isDirectory(), true);
+      await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source: withoutChild, root, excludes: [], adopt: true,
+      });
+      assert.equal(fs.existsSync(path.join(root, 'da')), false);
+    } finally {
+      client.close();
+    }
+  });
+
   test('a stale stat baseline hashes and repairs a same-size rewrite', { timeout: 60_000 }, async () => {
     const workspaceId = 'legacy-same-size';
     const root = rootFor('legacy-same-size');

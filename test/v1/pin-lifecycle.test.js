@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
+import { scanWorkspace } from '../../dist/v1/workspace.js';
 import { AgentError } from '../../dist/v1/errors.js';
 import { acquireClaim } from '../../dist/v1/claim.js';
 import { prepareBackgroundRun } from '../../dist/run.js';
@@ -422,6 +423,167 @@ describe('background never snapshot materialization', { skip: !available && `age
         assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
       } finally {
         await holdFirst.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+});
+
+describe('metadata-only adoption and excluded materialization', { skip: !available && `agent binary not built at ${binary}` }, () => {
+  test('equal content with different source mtimes adopts the pinned manifest without a generation bump', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pin-metadata-only';
+    const root = rootFor('metadata-only');
+    const sourceA = sourceTree('metadata-only-a', { 'a.txt': 'same content\n' });
+    const sourceB = sourceTree('metadata-only-b', { 'a.txt': 'same content\n' });
+    fs.utimesSync(path.join(sourceA, 'a.txt'), new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
+    fs.utimesSync(path.join(sourceB, 'a.txt'), new Date('2021-01-01T00:00:00Z'), new Date('2021-01-01T00:00:00Z'));
+    const client = await connectProcess(binary);
+    try {
+      const first = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source: sourceA, root, excludes: [], owner: 'session:meta-a', maxReplicas: 2,
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:meta-holder', prefer: first.replicaId, maxReplicas: 2,
+      });
+      let second;
+      try {
+        second = await syncWorkspace(client, matcher, {
+          mode: 'apply', workspaceId, source: sourceB, root, excludes: [], owner: 'session:meta-b', maxReplicas: 2,
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.notEqual(first.manifestDigest, second.manifestDigest);
+      const secondGeneration = second.generation;
+
+      const holdFirst = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:meta-pin', prefer: first.replicaId, maxReplicas: 2,
+      });
+      try {
+        const prepared = await prepareBackgroundRun(client, workspaceConfig(workspaceId, sourceA), hostFor(root), {
+          argv: ['true'], sync: 'never', owner: 'session:meta-a', maxReplicas: 2,
+        });
+        assert.equal(prepared.sync.manifestDigest, first.manifestDigest);
+        const store = new JobStore(jobRoot());
+        store.ensure();
+        const core = new SupervisorCore({
+          store, instance: 'inst', startedAt: 1, version: 'test',
+          executor: { connect: async () => connectProcess(binary), start: startExecCommand },
+        });
+        const jobId = 'job-111111111111111111111111';
+        store.createRequest(request(jobId, workspaceId, root, {
+          argv: ['true'],
+          expectedManifestDigest: prepared.sync.manifestDigest,
+          preferReplica: prepared.sync.replicaId,
+          syncPolicy: prepared.syncPolicy,
+          pinId: prepared.pin.pinId,
+          pinExpiresAt: prepared.pin.expiresAt,
+          maxReplicas: 2,
+        }));
+        await core.tick();
+        await settle();
+        let record = store.readJob(jobId);
+        for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          record = store.readJob(jobId);
+        }
+        assert.equal(record.state, 'succeeded', record.error ?? 'job did not run');
+        assert.equal(record.manifestDigest, first.manifestDigest);
+        assert.equal(record.generation, secondGeneration);
+        const listed = await poolStatus(client, workspaceId, root);
+        assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).manifestDigest, first.manifestDigest);
+        assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).generation, secondGeneration);
+
+        const full = await syncWorkspace(client, matcher, {
+          mode: 'apply', workspaceId, source: sourceA, root, excludes: [], owner: 'session:meta-full', maxReplicas: 2,
+        });
+        assert.equal(full.replicaId, second.replicaId);
+        assert.equal(full.changes.length, 0);
+        assert.equal(full.generation, secondGeneration);
+      } finally {
+        await holdFirst.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('excluded local files stay local and are removed from the materialized manifest', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pin-excluded';
+    const root = rootFor('excluded');
+    const sourceTarget = sourceTree('excluded-target', { 'common.txt': 'common\n', '.env': 'OLD' });
+    const sourcePin = sourceTree('excluded-pin', { 'common.txt': 'common\n', '.env': 'PINNED' });
+    const client = await connectProcess(binary);
+    try {
+      const target = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source: sourceTarget, root, excludes: [], owner: 'session:excluded-target', maxReplicas: 2,
+      });
+      fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
+      const holder = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:excluded-holder', prefer: target.replicaId, maxReplicas: 2,
+      });
+      let pinned;
+      try {
+        pinned = await syncWorkspace(client, matcher, {
+          mode: 'apply', workspaceId, source: sourcePin, root, excludes: [], owner: 'session:excluded-pin', maxReplicas: 2,
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.ok(pinned.replicaId >= 1);
+      const holdPin = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:excluded-pin', prefer: pinned.replicaId, maxReplicas: 2,
+      });
+      try {
+        const prepared = await prepareBackgroundRun(client, workspaceConfig(workspaceId, sourcePin), hostFor(root), {
+          argv: ['cat', '.env'], sync: 'never', owner: 'session:excluded-pin', maxReplicas: 2, excludes: ['.env'],
+        });
+        assert.equal(prepared.sync.manifestDigest, pinned.manifestDigest);
+        assert.deepEqual(prepared.syncPolicy.excludes, ['.env']);
+        const filtered = await scanWorkspace(sourcePin, compileExcludes(['.env']));
+        assert.notEqual(filtered.digest, pinned.manifestDigest);
+
+        const store = new JobStore(jobRoot());
+        store.ensure();
+        const core = new SupervisorCore({
+          store, instance: 'inst', startedAt: 1, version: 'test',
+          executor: { connect: async () => connectProcess(binary), start: startExecCommand },
+        });
+        const jobId = 'job-222222222222222222222222';
+        store.createRequest(request(jobId, workspaceId, root, {
+          argv: ['cat', '.env'],
+          expectedManifestDigest: prepared.sync.manifestDigest,
+          preferReplica: prepared.sync.replicaId,
+          syncPolicy: prepared.syncPolicy,
+          pinId: prepared.pin.pinId,
+          pinExpiresAt: prepared.pin.expiresAt,
+          maxReplicas: 2,
+        }));
+        await core.tick();
+        await settle();
+        let record = store.readJob(jobId);
+        for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          record = store.readJob(jobId);
+        }
+        assert.equal(record.state, 'succeeded', record.error ?? 'job did not run');
+        assert.equal(record.stdoutTail, 'LOCAL');
+        assert.equal(record.manifestDigest, filtered.digest);
+        assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
+        const listed = await poolStatus(client, workspaceId, root);
+        const targetReplica = listed.replicas.find((replica) => replica.replicaId === target.replicaId);
+        assert.equal(targetReplica.manifestDigest, filtered.digest);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8')).entries.some((entry) => entry.path === '.env'), false);
+
+        const full = await syncWorkspace(client, matcher, {
+          mode: 'apply', workspaceId, source: sourcePin, root, excludes: ['.env'], owner: 'session:excluded-full', maxReplicas: 2,
+        });
+        assert.equal(full.replicaId, target.replicaId);
+        assert.equal(full.changes.length, 0);
+        assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
+      } finally {
+        await holdPin.release();
       }
     } finally {
       client.close();

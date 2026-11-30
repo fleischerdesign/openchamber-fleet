@@ -373,8 +373,10 @@ describe('ensureReplica', () => {
         throw new Error(`unexpected ${method}`);
       },
     };
-    await ensureReplica(client, active, 'sha256:desired');
+    const materialized = await ensureReplica(client, active, 'sha256:desired');
     assert.deepEqual(calls, ['sync.begin']);
+    assert.equal(materialized.generation, 4);
+    assert.equal(materialized.manifestDigest, 'sha256:desired');
     assert.equal(active.generation, 4);
     assert.equal(active.manifestDigest, 'sha256:desired');
     assert.equal(active.synced, true);
@@ -407,9 +409,11 @@ describe('ensureReplica', () => {
         throw new Error(`unexpected ${method}`);
       },
     };
-    await ensureReplica(client, active, 'sha256:desired');
+    const materialized = await ensureReplica(client, active, 'sha256:desired');
     const methods = calls.map(([method]) => method);
     assert.deepEqual(methods, ['sync.begin', 'sync.plan', 'sync.commit']);
+    assert.equal(materialized.generation, 5);
+    assert.equal(materialized.manifestDigest, 'sha256:desired');
     assert.equal(calls[1][1].claimId, 'claim-ensure');
     assert.equal(calls[2][1].claimId, 'claim-ensure');
     assert.equal(active.generation, 5);

@@ -497,7 +497,12 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       } finally {
         stale.close();
       }
-      const listed = await poolStatus(client, workspaceId, root);
+      let listed;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        listed = await poolStatus(client, workspaceId, root);
+        if (listed?.replicas.find((replica) => replica.replicaId === 0)?.state === 'STALE') break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
       assert.ok(listed);
       assert.equal(listed.replicas.find((replica) => replica.replicaId === 0).state, 'STALE');
 

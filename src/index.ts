@@ -68,6 +68,7 @@ export type {
   FetchProgress,
   FetchResult,
   Host,
+  MaterializedClaim,
   PinInfo,
   RecoveryInfo,
   ReplicaInfo,
