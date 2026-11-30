@@ -298,8 +298,8 @@ under a new claim, and manual `fleet_recover` keeps working on replica 0. A corr
 cache never wipes a derived replica or its untracked files; verification rebuilds it. A damaged but
 existing replica stays selectable: a failed derived load or an unresumable journal triggers a wipe
 and the claim continues empty, a missing, non-directory or symlinked derived root is recreated the
-same way, and when selection reaches replica 0, a corrupt replica 0 manifest returns `STORE_CORRUPT`
-and does not continue to the next candidate.
+same way, and when selection reaches a corrupt replica 0, its manifest returns `STORE_CORRUPT` and
+the claim does not continue to the next candidate.
 
 ## 9. Non-goals for v1
 
