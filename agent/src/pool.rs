@@ -1142,7 +1142,9 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
 
 pub fn list(workspace: &Workspace, max: u64, idle_ms: u64) -> Result<ReplicaList, String> {
     let mut replicas = Vec::new();
-    for id in 0..max {
+    // maxReplicas is a creation/eviction policy, not a visibility filter. A host cap lowered
+    // after replicas exist must still list them so reads can address them and ambiguity is visible.
+    for id in 0..HARD_MAX_REPLICAS {
         if let Some(info) = replica_info(workspace, id) {
             replicas.push(info);
         }
@@ -1474,5 +1476,30 @@ mod tests {
     fn write_file(path: &Path, bytes: &[u8]) {
         let mut file = fs::File::create(path).unwrap();
         file.write_all(bytes).unwrap();
+    }
+    #[test]
+    fn listing_keeps_replicas_above_a_lowered_cap_visible() {
+        let base = temp("list-cap");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let mut policy = load_policy(&ws);
+        policy.max_replicas = 3;
+        let first = claim(&ws, &request("one"), policy.clone()).unwrap();
+        let second = claim(&ws, &request("two"), policy.clone()).unwrap();
+        let third = claim(&ws, &request("three"), policy.clone()).unwrap();
+        assert_eq!(first.replica_id, 0);
+        assert_eq!(second.replica_id, 1);
+        assert_eq!(third.replica_id, 2);
+        drop(first);
+        drop(second);
+        drop(third);
+        let listed = list(&ws, 1, DEFAULT_IDLE_MS).unwrap();
+        assert_eq!(listed.max_replicas, 1);
+        let ids: Vec<u64> = listed
+            .replicas
+            .iter()
+            .map(|replica| replica.replica_id)
+            .collect();
+        assert_eq!(ids, vec![0, 1, 2]);
     }
 }

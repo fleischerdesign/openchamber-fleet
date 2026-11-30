@@ -7,10 +7,12 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::Manifest;
 
@@ -211,10 +213,33 @@ fn expected_mode(mode: &str) -> u32 {
     u32::from_str_radix(mode, 8).unwrap_or(0) & 0o7777
 }
 
+fn file_digest(path: &Path) -> Result<String, String> {
+    let mut file =
+        fs::File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
 /// Compare a managed tree against the committed manifest without a trusted stat baseline. This is
 /// used when a cache is missing or belongs to another generation: missing paths, wrong types,
-/// symlink targets, sizes and modes are drift; same-size content changes are invisible by design.
-pub fn manifest_mismatches(root: &Path, manifest: &Manifest) -> Result<Vec<String>, String> {
+/// symlink targets, sizes and modes are drift. When `hash_contents` is true, regular files are also
+/// hashed against the manifest digest, which is the only way to detect a same-size rewrite without
+/// a stat history. The normal trusted-cache path never hashes.
+pub fn manifest_mismatches(
+    root: &Path,
+    manifest: &Manifest,
+    hash_contents: bool,
+) -> Result<Vec<String>, String> {
     let mut drift = Vec::new();
     for entry in &manifest.entries {
         let target = root.join(&entry.path);
@@ -250,6 +275,16 @@ pub fn manifest_mismatches(root: &Path, manifest: &Manifest) -> Result<Vec<Strin
             || metadata.permissions().mode() & 0o7777 != expected_mode(&entry.mode)
         {
             drift.push(entry.path.clone());
+            continue;
+        }
+        if hash_contents {
+            // A legacy manifest may predate content digests. Size/type/mode still apply, but there
+            // is no content identity to hash against; the next sync supplies one.
+            if let Some(expected) = entry.digest.as_deref() {
+                if file_digest(&target)? != expected {
+                    drift.push(entry.path.clone());
+                }
+            }
         }
     }
     Ok(drift)
@@ -359,6 +394,24 @@ mod missing_tests {
     }
 
     #[test]
+    fn a_hashed_stale_baseline_detects_a_same_size_rewrite() {
+        let root = temp("hash-stale");
+        fs::write(root.join("a.txt"), b"GOOD").unwrap();
+        let manifest = Manifest::from_entries(vec![file_entry("a.txt", "GOOD")]).unwrap();
+        assert!(manifest_mismatches(&root, &manifest, true)
+            .unwrap()
+            .is_empty());
+        fs::write(root.join("a.txt"), b"BAD!").unwrap();
+        assert!(manifest_mismatches(&root, &manifest, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            manifest_mismatches(&root, &manifest, true).unwrap(),
+            vec!["a.txt".to_string()]
+        );
+    }
+
+    #[test]
     fn a_stale_baseline_is_checked_against_the_manifest_not_blessed() {
         let root = temp("stale");
         let manifest = Manifest::from_entries(vec![file_entry("a.txt", "one")]).unwrap();
@@ -366,7 +419,7 @@ mod missing_tests {
         stale.generation = 0;
         stale.manifest_digest = "sha256:other".into();
         assert_eq!(
-            manifest_mismatches(&root, &manifest).unwrap(),
+            manifest_mismatches(&root, &manifest, false).unwrap(),
             vec!["a.txt".to_string()]
         );
     }

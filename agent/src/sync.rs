@@ -486,7 +486,7 @@ fn finish(
     // Apply should have produced every managed path. Repair any residual difference (for example a
     // missing file) from the store before capturing the new baseline, so a baseline never records
     // an absence as normal.
-    let residual = stat::manifest_mismatches(&replica.root, &desired)?;
+    let residual = stat::manifest_mismatches(&replica.root, &desired, false)?;
     if !residual.is_empty() {
         repair_drift(replica, &desired, &residual, &mut mtime_watermark)?;
     }
@@ -602,7 +602,7 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
             cache.as_ref().expect("trusted cache is present"),
         )?
     } else {
-        stat::manifest_mismatches(&replica.root, &manifest)?
+        stat::manifest_mismatches(&replica.root, &manifest, true)?
     };
     if drift.is_empty() {
         if trusted {
