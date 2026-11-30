@@ -181,7 +181,7 @@ describe('fleet init', () => {
   });
 });
 
-const agentBinary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const agentBinary = path.resolve(process.env.FLEET_AGENT_BIN ?? 'agent/target/debug/fleet-agent');
 
 describe('CLI scratch transfer through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
   test('fetch --scratch reads a freshly uploaded file', () => {
