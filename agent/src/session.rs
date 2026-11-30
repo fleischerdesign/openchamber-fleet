@@ -952,6 +952,11 @@ impl Session {
             .get("desiredManifestDigest")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let verify_only = request
+            .params
+            .get("verifyOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if let Some(digest) = desired.as_deref() {
             if !crate::model::is_digest(digest) {
                 return usage_error(request, "desiredManifestDigest must be sha256:<hex>");
@@ -1016,14 +1021,26 @@ impl Session {
             .all(|entry| !compiled.is_excluded(&entry.path, entry.is_dir()));
         if let Some(digest) = desired.as_deref() {
             if digest == replica.manifest.digest
-                && replica.policy_digest.as_deref() == Some(policy_digest.as_str())
-                && store_complete
+                // A verify-only caller has no source. Its current, policy-filtered manifest is
+                // the desired one even when a legacy state has no policy digest yet.
+                && (verify_only || replica.policy_digest.as_deref() == Some(policy_digest.as_str()))
+                && (store_complete || verify_only)
                 && manifest_clean
             {
                 // A no-op is a point of use: verify even after a commit under this claim, because
-                // a command may have changed the tree since then. A missing store blob skips the
-                // shortcut so the transaction can upload it and repair the store.
+                // a command may have changed the tree since then. A missing store blob normally
+                // skips the shortcut so the transaction can upload it and repair the store. A
+                // verify-only caller has no source; it may verify the claimed tree without a
+                // complete store.
                 if let Err(error) = sync::verify_and_repair(&mut replica) {
+                    if verify_only && error.starts_with("BLOB_MISSING") {
+                        return Action::Reply(rpc::error(
+                            &request.id,
+                            "STORE_CORRUPT",
+                            "the claimed tree drifted and its store blob is missing; run a full sync once",
+                            false,
+                        ));
+                    }
                     return Action::Reply(error_response(&request.id, &error));
                 }
                 if let Some(binding) = self.claims.get_mut(claim) {
