@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { acquireClaim } from '../../dist/v1/claim.js';
+import { compileMatcherDigest } from '../../dist/v1/operations.js';
 import {
   compileMatcherAst,
   matcherDigestOf,
@@ -167,6 +168,8 @@ describe('agent matcher is the controller oracle', { skip: !available && `agent 
       root,
       operationId: 'matcher-begin',
       createDerived: false,
+      excludes: [],
+      matcherDigest: await compileMatcherDigest(client, []),
     });
     try {
       const compiled = await client.request('policy.compile', { excludes: ['build/**'] });
@@ -175,7 +178,7 @@ describe('agent matcher is the controller oracle', { skip: !available && `agent 
           workspaceId,
           claimId: claim.id,
           baseGeneration: claim.generation,
-          policy: { excludes: ['build/**'], preserve: [], deleteManaged: true },
+          policy: { excludes: ['build/**'] },
           matcherDigest: `sha256:${'1'.repeat(64)}`,
         }),
         (error) => error.code === 'POLICY_MISMATCH',
@@ -194,7 +197,7 @@ describe('agent matcher is the controller oracle', { skip: !available && `agent 
     const begin = await client.request('sync.previewBegin', {
       workspaceId,
       root,
-      policy: { excludes: ['build/**'], preserve: [], deleteManaged: true },
+      policy: { excludes: ['build/**'] },
       matcherDigest: compiled.matcherDigest,
     });
     try {

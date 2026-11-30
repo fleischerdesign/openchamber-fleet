@@ -87,7 +87,6 @@ function config(name = 'supervised') {
     excludes: [],
     env: {},
     shell: 'bash',
-    excludeMatcher: { matches: () => false },
   };
 }
 

@@ -6,13 +6,15 @@ import { describe, test } from 'node:test';
 import { AgentError } from '../../dist/v1/errors.js';
 import { backgroundPinTtlMs, prepareBackgroundRun } from '../../dist/run.js';
 import { scanWorkspace } from '../../dist/v1/workspace.js';
+import { compileMatcherAst } from '../../dist/v1/matcher.js';
 import { BackgroundJobs } from '../../dist/plugin/background.js';
 
 function poolClient(calls, { pinError } = {}) {
   const client = {
-    info: { capabilities: { 'workspace.replicas': 1 } },
+    info: { capabilities: { 'workspace.replicas': 1, 'workspace.policy': 1, 'workspace.invariant': 1 } },
     request: async (method, params) => {
       calls.push([method, params]);
+      if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
       if (method === 'workspace.open') {
         return { generation: 1, manifestDigest: 'sha256:old', recovery: false, root: '/replica', state: 'READY' };
       }
@@ -25,6 +27,7 @@ function poolClient(calls, { pinError } = {}) {
           manifestDigest: 'sha256:old',
           created: false,
           verified: false,
+          matcherDigest: `sha256:${'0'.repeat(64)}`,
         };
       }
       if (method === 'store.pin') {
@@ -48,7 +51,6 @@ const config = {
   excludes: [],
   env: {},
   shell: 'bash',
-  excludeMatcher: { matches: () => false },
 };
 const host = { alias: 'node', ssh: 'u@h', port: 22, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
 
@@ -70,7 +72,7 @@ describe('background preparation', () => {
     const calls = [];
     const client = poolClient(calls);
     const operations = {
-      sync: async (_client, _matcher, options) => {
+      sync: async (_client, options) => {
         calls.push(['sync', options]);
         return summary();
       },
@@ -84,6 +86,7 @@ describe('background preparation', () => {
       timeoutMs: 2 * 3_600_000,
     }, operations);
     assert.deepEqual(calls.map(([method]) => method), [
+      'policy.compile',
       'workspace.open',
       'replica.claim',
       'sync',
@@ -93,7 +96,7 @@ describe('background preparation', () => {
     const claim = calls.find(([method]) => method === 'replica.claim')[1];
     assert.equal(claim.maxReplicas, 6);
     assert.equal(claim.idleMs, 3_600_000);
-    const desired = await scanWorkspace(source, config.excludeMatcher);
+    const desired = await scanWorkspace(source, compileMatcherAst({ version: 1, patterns: [] }));
     assert.equal(claim.desiredManifestDigest, desired.digest);
     const pin = calls.find(([method]) => method === 'store.pin')[1];
     assert.equal(pin.manifestDigest, 'sha256:desired');
@@ -110,7 +113,7 @@ describe('background preparation', () => {
       sync: 'apply',
       owner: 'session:test',
     }, {
-      sync: async (_client, _matcher, options) => {
+      sync: async (_client, options) => {
         calls.push(['sync', options]);
         return summary();
       },

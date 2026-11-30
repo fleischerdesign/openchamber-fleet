@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { AgentError } from '../../dist/v1/errors.js';
-import { connectProcess, openWorkspace, recoverWorkspace } from '../../dist/v1/operations.js';
+import { compileMatcherDigest, connectProcess, openWorkspace, recoverWorkspace } from '../../dist/v1/operations.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const available = fs.existsSync(binary);
@@ -16,24 +16,31 @@ process.env.FLEET_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
-function lease(client, operationId) {
-  return client.request('workspace.lease', { workspaceId: 'fail-demo', operationId, ttlMs: 60_000 });
+async function claim(client, operationId, workspaceId = 'fail-demo', extra = {}) {
+  const matcherDigest = await compileMatcherDigest(client, []);
+  return client.request('replica.claim', {
+    workspaceId,
+    operationId,
+    excludes: [],
+    matcherDigest,
+    ...extra,
+  });
 }
 
 describe('two controllers (WS-03)', { skip: !available && `agent binary not built at ${binary}` }, () => {
-  test('the second lease is refused and released when the first connection dies', async () => {
+  test('the second claim is refused and released when the first connection dies', async () => {
     const first = await connectProcess(binary);
     const second = await connectProcess(binary);
     try {
       await openWorkspace(first, 'fail-demo', root, true);
       await openWorkspace(second, 'fail-demo', root, true);
-      await lease(first, 'op-first');
-      await assert.rejects(lease(second, 'op-second'), (error) => error instanceof AgentError && error.code === 'WORKSPACE_BUSY');
+      await claim(first, 'op-first', 'fail-demo', { maxReplicas: 1 });
+      await assert.rejects(claim(second, 'op-second', 'fail-demo', { maxReplicas: 1 }), (error) => error instanceof AgentError && error.code === 'REPLICA_POOL_EXHAUSTED');
 
       first.close();
       await new Promise((resolve) => setTimeout(resolve, 150));
-      const granted = await lease(second, 'op-second');
-      assert.ok(granted.leaseId);
+      const granted = await claim(second, 'op-second', 'fail-demo', { maxReplicas: 1 });
+      assert.ok(granted.claimId);
     } finally {
       second.close();
       first.close();
@@ -45,12 +52,14 @@ describe('recovery after a dead controller (FAIL-01)', { skip: !available && `ag
   test('an unfinished transaction is reported and can be aborted after a restart', async () => {
     const first = await connectProcess(binary);
     const workspace = await openWorkspace(first, 'fail-demo', root, true);
-    const crashLease = await lease(first, 'op-crash');
+    const crashLease = await claim(first, 'op-crash');
+    const matcherDigest = await compileMatcherDigest(first, []);
     const begin = await first.request('sync.begin', {
       workspaceId: 'fail-demo',
-      leaseId: crashLease.leaseId,
+      claimId: crashLease.claimId,
       baseGeneration: workspace.generation,
-      policy: {},
+      policy: { excludes: [] },
+      matcherDigest,
     });
     await first.request('sync.entries', {
       txnId: begin.txnId,
@@ -64,7 +73,7 @@ describe('recovery after a dead controller (FAIL-01)', { skip: !available && `ag
     try {
       const reopened = await openWorkspace(second, 'fail-demo', root, true);
       assert.equal(reopened.recovery, true);
-      await assert.rejects(lease(second, 'op-after'), (error) => error instanceof AgentError && error.code === 'RECOVERY_REQUIRED');
+      await assert.rejects(claim(second, 'op-after', 'fail-demo', { prefer: 0, maxReplicas: 1, createDerived: false }), (error) => error instanceof AgentError && error.code === 'RECOVERY_REQUIRED');
 
       const inspected = await second.request('sync.inspect', { workspaceId: 'fail-demo' });
       assert.equal(inspected.state, 'RECOVERY');
@@ -76,8 +85,8 @@ describe('recovery after a dead controller (FAIL-01)', { skip: !available && `ag
       const status = await second.request('workspace.status', { workspaceId: 'fail-demo' });
       assert.equal(status.recovery, false);
       assert.equal(status.generation, workspace.generation);
-      const after = await lease(second, 'op-after');
-      assert.ok(after.leaseId);
+      const after = await claim(second, 'op-after', 'fail-demo', { prefer: 0, maxReplicas: 1, createDerived: false });
+      assert.ok(after.claimId);
     } finally {
       second.close();
     }
@@ -89,15 +98,16 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
     const client = await connectProcess(binary);
     try {
       const workspace = await openWorkspace(client, 'fail-demo', root, true);
-      const planLease = await lease(client, 'op-plan');
-      const begin = await client.request('sync.begin', { workspaceId: 'fail-demo', leaseId: planLease.leaseId, baseGeneration: workspace.generation, policy: {} });
+      const planLease = await claim(client, 'op-plan');
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const begin = await client.request('sync.begin', { workspaceId: 'fail-demo', claimId: planLease.claimId, baseGeneration: workspace.generation, policy: { excludes: [] }, matcherDigest });
       await client.request('sync.entries', { txnId: begin.txnId, entries: [] });
       await client.request('sync.plan', { txnId: begin.txnId });
       await assert.rejects(
-        client.request('sync.commit', { txnId: begin.txnId, leaseId: planLease.leaseId, planDigest: 'sha256:' + '0'.repeat(64) }),
+        client.request('sync.commit', { txnId: begin.txnId, claimId: planLease.claimId, planDigest: 'sha256:' + '0'.repeat(64) }),
         (error) => error instanceof AgentError && error.code === 'PLAN_MISMATCH',
       );
-      await client.request('sync.abort', { txnId: begin.txnId, leaseId: planLease.leaseId });
+      await client.request('sync.abort', { txnId: begin.txnId, claimId: planLease.claimId });
     } finally {
       client.close();
     }
@@ -107,9 +117,10 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
     const client = await connectProcess(binary);
     try {
       const workspace = await openWorkspace(client, 'fail-demo', root, true);
-      const blobLease = await lease(client, 'op-blob');
+      const blobLease = await claim(client, 'op-blob');
+      const matcherDigest = await compileMatcherDigest(client, []);
       const digest = 'sha256:' + '1'.repeat(64);
-      const begin = await client.request('sync.begin', { workspaceId: 'fail-demo', leaseId: blobLease.leaseId, baseGeneration: workspace.generation, policy: {} });
+      const begin = await client.request('sync.begin', { workspaceId: 'fail-demo', claimId: blobLease.claimId, baseGeneration: workspace.generation, policy: { excludes: [] }, matcherDigest });
       await client.request('sync.entries', {
         txnId: begin.txnId,
         entries: [{ path: 'blob.txt', type: 'file', mode: '0644', size: 3, mtimeMs: 0, digest }],
@@ -117,7 +128,7 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
       await client.request('sync.plan', { txnId: begin.txnId });
       const put = await client.request('blob.put', { txnId: begin.txnId, digest, size: 3 });
       await assert.rejects(client.upload(put.streamId, Buffer.from('abc')), (error) => error instanceof AgentError && error.code === 'BLOB_CORRUPT');
-      await client.request('sync.abort', { txnId: begin.txnId, leaseId: blobLease.leaseId });
+      await client.request('sync.abort', { txnId: begin.txnId, claimId: blobLease.claimId });
     } finally {
       client.close();
     }
@@ -127,11 +138,11 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
     const client = await connectProcess(binary);
     try {
       await openWorkspace(client, 'fail-demo', root, true);
-      const genLease = await lease(client, 'op-gen');
+      const genLease = await claim(client, 'op-gen');
       await assert.rejects(
         client.request('exec.start', {
           workspaceId: 'fail-demo',
-          leaseId: genLease.leaseId,
+          claimId: genLease.claimId,
           expectedGeneration: 999,
           argv: ['true'],
         }),
@@ -145,17 +156,15 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
 
 async function stageTransaction(client, workspaceId, rootDir, content) {
   const workspace = await openWorkspace(client, workspaceId, rootDir, true);
-  const granted = await client.request('workspace.lease', {
-    workspaceId,
-    operationId: `op-${workspaceId}`,
-    ttlMs: 60_000,
-  });
-  const lease = granted.leaseId;
+  const granted = await claim(client, `op-${workspaceId}`, workspaceId);
+  const lease = granted.claimId;
+  const matcherDigest = await compileMatcherDigest(client, []);
   const begin = await client.request('sync.begin', {
     workspaceId,
-    leaseId: lease,
+    claimId: lease,
     baseGeneration: workspace.generation,
-    policy: {},
+    policy: { excludes: [] },
+    matcherDigest,
   });
   const digest = `sha256:${crypto.createHash('sha256').update(content).digest('hex')}`;
   await client.request('sync.entries', {
@@ -180,7 +189,7 @@ describe('crash during apply (SYNC-08)', { skip: !available && `agent binary not
       first = await connectProcess(binary);
       ({ txnId, lease } = await stageTransaction(first, 'fail-crash', crashRoot, content));
       const plan = await first.request('sync.inspect', { workspaceId: 'fail-crash' });
-      await assert.rejects(first.request('sync.commit', { txnId, leaseId: lease, planDigest: plan.planDigest }));
+      await assert.rejects(first.request('sync.commit', { txnId, claimId: lease, planDigest: plan.planDigest }));
     } finally {
       first?.close();
       delete process.env.FLEET_AGENT_FAULT;
@@ -195,7 +204,7 @@ describe('crash during apply (SYNC-08)', { skip: !available && `agent binary not
       assert.equal(inspected.state, 'RECOVERY');
       assert.equal(inspected.phase, 'applying');
       await assert.rejects(
-        second.request('workspace.lease', { workspaceId: 'fail-crash', operationId: 'op-after', ttlMs: 60_000 }),
+        claim(second, 'op-after', 'fail-crash', { prefer: 0, maxReplicas: 1, createDerived: false }),
         (error) => error instanceof AgentError && error.code === 'RECOVERY_REQUIRED',
       );
       const recoveryLease = await second.request('workspace.lease', { workspaceId: 'fail-crash', operationId: 'op-crash-recover', ttlMs: 60_000, recovery: true, txnId });
@@ -208,8 +217,8 @@ describe('crash during apply (SYNC-08)', { skip: !available && `agent binary not
       assert.equal(resumed.generation, 1);
       assert.equal(resumed.recovered, true);
       assert.equal(fs.readFileSync(path.join(crashRoot, 'file.txt'), 'utf8'), 'crash payload');
-      const lease = await second.request('workspace.lease', { workspaceId: 'fail-crash', operationId: 'op-after', ttlMs: 60_000 });
-      assert.ok(lease.leaseId);
+      const after = await claim(second, 'op-after', 'fail-crash', { prefer: 0, maxReplicas: 1, createDerived: false });
+      assert.ok(after.claimId);
     } finally {
       second.close();
     }
@@ -229,7 +238,7 @@ describe('disk full during apply', { skip: !available && `agent binary not built
       ({ txnId, lease } = await stageTransaction(first, 'fail-full', fullRoot, content));
       const plan = await first.request('sync.inspect', { workspaceId: 'fail-full' });
       await assert.rejects(
-        first.request('sync.commit', { txnId, leaseId: lease, planDigest: plan.planDigest }),
+        first.request('sync.commit', { txnId, claimId: lease, planDigest: plan.planDigest }),
         (error) => error instanceof AgentError && error.code === 'DISK_FULL',
       );
     } finally {

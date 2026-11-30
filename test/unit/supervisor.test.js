@@ -108,7 +108,7 @@ describe('detached supervisor core', () => {
       idleMs: 3_600_000,
       pinId: 'pin-1',
       pinExpiresAt: 5_000_000,
-      syncPolicy: { excludes: ['secret/'], preserve: [], deleteManaged: true },
+      syncPolicy: { excludes: ['secret/'] },
     }));
     await core.tick();
     await settle();
@@ -118,7 +118,7 @@ describe('detached supervisor core', () => {
     assert.equal(calls.options.preferReplica, 1);
     assert.equal(calls.options.maxReplicas, 6);
     assert.equal(calls.options.idleMs, 3_600_000);
-    assert.deepEqual(calls.options.syncPolicy, { excludes: ['secret/'], preserve: [], deleteManaged: true });
+    assert.deepEqual(calls.options.syncPolicy, { excludes: ['secret/'] });
     assert.equal(calls.options.unmanaged, true);
     assert.deepEqual(
       calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),

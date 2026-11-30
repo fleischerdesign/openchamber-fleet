@@ -4,7 +4,11 @@ import { describe, test } from 'node:test';
 import { AgentClient } from '../../dist/v1/client.js';
 import { CONTROL, DATA, FrameDecoder, decodeData, encodeControl } from '../../dist/v1/frame.js';
 
-function fakeTransport(maxData, minor = 1) {
+function fakeTransport(maxData, minor = 3, capabilities = {
+  'workspace.replicas@1': 1,
+  'workspace.policy@1': 1,
+  'workspace.invariant@1': 1,
+}) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -25,7 +29,7 @@ function fakeTransport(maxData, minor = 1) {
           result: {
             protocol: { major: 1, minor },
             agent: { version: 'test', installationId: 'test', os: 'linux', arch: 'x64' },
-            capabilities: {},
+            capabilities,
             limits: { maxControl: 1024 * 1024, maxData, maxStreams: 4 },
           },
         }));
@@ -59,13 +63,31 @@ function fakeTransport(maxData, minor = 1) {
 }
 
 describe('protocol minor', () => {
-  test('refuses a 1.0 agent before any operation', async () => {
-    const transport = fakeTransport(4096, 0);
+  test('refuses a 1.0 or 1.2 agent before any operation', async () => {
+    for (const minor of [0, 1, 2]) {
+      const transport = fakeTransport(4096, minor);
+      await assert.rejects(
+        AgentClient.connect(transport),
+        (error) => error.code === 'UNSUPPORTED_PROTOCOL',
+      );
+      transport.kill();
+    }
+  });
+
+  test('refuses a 1.3 agent without the one-contract capabilities, with no reconnect', async () => {
+    let spawns = 0;
+    const transport = fakeTransport(4096, 3, {
+      'workspace.replicas@1': 1,
+      'workspace.policy@1': 1,
+    });
     await assert.rejects(
-      AgentClient.connect(transport),
-      (error) => error.code === 'UNSUPPORTED_PROTOCOL',
+      AgentClient.connect({
+        ...transport,
+        kill() { spawns += 1; transport.kill(); },
+      }),
+      (error) => error.code === 'UNSUPPORTED_CAPABILITY',
     );
-    transport.kill();
+    assert.equal(spawns, 1, 'one connection, no fallback');
   });
 });
 

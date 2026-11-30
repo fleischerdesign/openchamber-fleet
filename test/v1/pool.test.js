@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
-import { acquireClaim, processOwner, supportsReplicaPool } from '../../dist/v1/claim.js';
+import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 import {
+  compileMatcherDigest,
   connectProcess,
   downloadFile,
   openWorkspace,
@@ -23,8 +24,6 @@ import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 import { FleetJobRegistry } from '../../dist/plugin/jobs.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
-const oldBinary = process.env.FLEET_AGENT_OLD_BIN;
-const oldAvailable = typeof oldBinary === 'string' && fs.existsSync(oldBinary);
 const available = fs.existsSync(binary);
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-pool-'));
 const state = path.join(base, 'state');
@@ -42,7 +41,6 @@ function workspaceConfig(name, dir) {
     excludes: [],
     env: {},
     shell: 'bash',
-    excludeMatcher: matcher,
     source: 'file',
   };
 }
@@ -150,6 +148,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       assert.equal(never.state, 'succeeded');
 
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:holder',
@@ -183,6 +183,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:preview-a',
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:preview-holder',
@@ -198,7 +200,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await holder.release();
       }
       assert.notEqual(second.replicaId, first.replicaId);
-      const plan = await syncWorkspace(client, compileExcludes([]), {
+      const plan = await syncWorkspace(client, {
         mode: 'plan',
         workspaceId,
         source: sourceB,
@@ -279,6 +281,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       await openWorkspace(first, workspaceId, root);
       await openWorkspace(second, workspaceId, root);
       const held = await acquireClaim(first, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(first, []),
         workspaceId,
         root,
         owner: 'session:holder',
@@ -286,6 +290,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       });
       try {
         await assert.rejects(acquireClaim(second, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(second, []),
           workspaceId,
           root,
           owner: 'session:blocked',
@@ -315,7 +321,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     try {
       const scanned = await scanWorkspace(source, matcher);
       const config = workspaceConfig(workspaceId, source);
-      const plan = await syncWorkspace(client, matcher, {
+      const plan = await syncWorkspace(client, {
         mode: 'plan',
         workspaceId,
         source,
@@ -324,7 +330,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:token',
       });
       assert.ok(plan.planToken);
-      const applied = await syncWorkspace(client, matcher, {
+      const applied = await syncWorkspace(client, {
         mode: 'apply',
         workspaceId,
         source,
@@ -334,7 +340,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         planToken: plan.planToken,
       });
       assert.equal(applied.manifestDigest, scanned.digest);
-      const noop = await syncWorkspace(client, matcher, {
+      const noop = await syncWorkspace(client, {
         mode: 'apply',
         workspaceId,
         source,
@@ -347,7 +353,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       assert.equal(noop.generation, applied.generation);
 
       fs.writeFileSync(path.join(source, 'a', 'x'), 'changed\n');
-      await assert.rejects(syncWorkspace(client, matcher, {
+      await assert.rejects(syncWorkspace(client, {
         mode: 'apply',
         workspaceId,
         source,
@@ -380,7 +386,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     const root = rootFor('scratch');
     const client = await connectProcess(binary);
     try {
-      assert.equal(supportsReplicaPool(client), true);
+      assert.equal(client.info.capabilities['workspace.replicas@1'] ?? client.info.capabilities['workspace.replicas'], 1);
       const result = await runWorkspace(client, workspaceConfig(workspaceId, base), hostFor(root), {
         argv: ['sh', '-c', 'printf scratch-ok'],
         sync: 'auto',
@@ -461,6 +467,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       assert.equal(first.replicaId, 0);
 
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:read-holder',
@@ -483,6 +491,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       try {
         await openWorkspace(stale, workspaceId, root, true);
         const zero = await acquireClaim(stale, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(stale, []),
           workspaceId,
           root,
           owner: 'session:stale',
@@ -491,7 +501,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await stale.request('sync.begin', {
           claimId: zero.id,
           baseGeneration: zero.generation,
-          policy: { excludes: [], preserve: [], deleteManaged: true },
+          policy: { excludes: [] },
+          matcherDigest: await compileMatcherDigest(stale, []),
           desiredManifestDigest: `sha256:${'0'.repeat(64)}`,
         });
       } finally {
@@ -572,6 +583,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:never-a',
       });
       const holderZero = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:never-zero',
@@ -588,12 +601,16 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await holderZero.release();
       }
       const holderZeroAgain = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:never-zero-2',
         prefer: 0,
       });
       const holderOne = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:never-one',
@@ -632,6 +649,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:job-a',
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:job-holder',
@@ -682,7 +701,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
           env: { MARK: started, RELEASE: release },
           expectedManifestDigest: second.sync.manifestDigest,
           preferReplica: second.replicaId,
-          syncPolicy: { excludes: [], preserve: [], deleteManaged: true },
+          syncPolicy: { excludes: [] },
           owner: 'session:job-replica',
           agentPath: binary,
         });
@@ -733,6 +752,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       for (let attempt = 0; attempt < 25; attempt += 1) {
         const [claim] = await Promise.all([
           acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
             workspaceId,
             root,
             owner: `session:probe-${attempt}`,
@@ -772,6 +793,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       assert.equal(second.replicaId, first.replicaId);
 
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:held-cli-replica',
@@ -804,6 +827,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:never-bg-a',
       });
       const holdZero = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:never-bg-zero',
@@ -815,6 +840,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:never-bg-b',
       });
       const holdOne = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:never-bg-one',
@@ -871,6 +898,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         owner: 'session:digest-a',
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:digest-holder',
@@ -909,6 +938,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         argv: ['true'], sync: 'apply', owner: 'session:cap-a', maxReplicas: 2,
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:cap-holder', prefer: 0, maxReplicas: 2,
       });
       try {
@@ -919,6 +950,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await holder.release();
       }
       const lowered = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:cap-lowered', maxReplicas: 1,
       });
       await lowered.release();
@@ -956,6 +989,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         argv: ['true'], sync: 'apply', owner: 'session:heal-a', maxReplicas: 2,
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:heal-holder', prefer: first.replicaId, maxReplicas: 2,
       });
       let derived;
@@ -973,6 +1008,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       fs.writeFileSync(statFile, 'not json');
 
       const claimed = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:heal-verify',
@@ -1002,6 +1039,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         argv: ['true'], sync: 'apply', owner: 'session:evict-a', maxReplicas: 3,
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:evict-holder', prefer: 0, maxReplicas: 3,
       });
       let derived;
@@ -1017,6 +1056,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       assert.equal(fs.existsSync(derivedRoot), true);
       await new Promise((resolve) => setTimeout(resolve, 1200));
       const evicted = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:evict-c', maxReplicas: 3, idleMs: 1000,
       });
       try {
@@ -1027,11 +1068,15 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       }
 
       const holdZero = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:held-zero', prefer: 0, maxReplicas: 3,
       });
       let freshDerived;
       try {
         freshDerived = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
           workspaceId, root, owner: 'session:held-derived', maxReplicas: 3,
         });
       } finally {
@@ -1042,6 +1087,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       fs.writeFileSync(path.join(freshRoot, 'keep.tmp'), 'keep\n');
       await new Promise((resolve) => setTimeout(resolve, 1200));
       const other = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:held-other', maxReplicas: 3, idleMs: 1000,
       });
       try {
@@ -1053,11 +1100,15 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       }
 
       const holdLong = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:long-hold', prefer: freshDerived.replicaId, maxReplicas: 3,
       });
       await new Promise((resolve) => setTimeout(resolve, 1200));
       await holdLong.release();
       const afterRelease = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:after-release', maxReplicas: 3, idleMs: 1000,
       });
       try {
@@ -1119,6 +1170,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         lastUsedAt: Date.now(),
       }));
       const holder = await acquireClaim(setup, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(setup, []),
         workspaceId, root, owner: 'session:race-holder', prefer: 0, maxReplicas: 2,
       });
       try {
@@ -1129,6 +1182,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         );
         let victimSettled = false;
         const victimRun = acquireClaim(victimClient, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(victimClient, []),
           workspaceId,
           root,
           owner: 'session:race-victim',
@@ -1150,6 +1205,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         assert.equal(victimSettled, false, 'the victim settled before the race window; the test is invalid');
 
         const sweepRun = acquireClaim(sweeper, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(sweeper, []),
           workspaceId,
           root,
           owner: 'session:race-sweeper',
@@ -1195,7 +1252,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     const source = sourceTree('pin-gc', { 'file.txt': 'first\n' });
     const client = await connectProcess(binary);
     try {
-      const first = await syncWorkspace(client, matcher, {
+      const first = await syncWorkspace(client, {
         mode: 'apply',
         workspaceId,
         source,
@@ -1210,7 +1267,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         ttlMs: 60_000,
       });
       fs.writeFileSync(path.join(source, 'file.txt'), 'second\n');
-      await syncWorkspace(client, matcher, {
+      await syncWorkspace(client, {
         mode: 'apply',
         workspaceId,
         source,
@@ -1249,41 +1306,4 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     }
   });
 
-  test('old agent keeps the legacy lease path', { skip: !oldAvailable && 'set FLEET_AGENT_OLD_BIN to run', timeout: 60_000 }, async () => {
-    const workspaceId = 'pool-old';
-    const root = rootFor('old');
-    const source = sourceTree('old', { 'file.txt': 'old\n' });
-    const client = await connectProcess(oldBinary);
-    try {
-      assert.equal(supportsReplicaPool(client), false);
-      const result = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
-        argv: ['sh', '-c', 'printf old-ok > old.txt'],
-        sync: 'apply',
-        owner: 'session:old',
-      });
-      assert.equal(result.state, 'succeeded');
-      assert.ok(result.sync);
-      assert.ok(result.replicaId === undefined || result.replicaId === 0);
-      const destination = path.join(base, 'old-download.txt');
-      const downloaded = await downloadFile(client, {
-        workspaceId,
-        root,
-        path: 'old.txt',
-        dest: destination,
-        overwrite: true,
-      });
-      assert.equal(downloaded.replicaId, 0);
-      assert.equal(fs.readFileSync(destination, 'utf8'), 'old-ok');
-      await assert.rejects(downloadFile(client, {
-        workspaceId,
-        root,
-        path: 'old.txt',
-        dest: path.join(base, 'old-download-explicit.txt'),
-        overwrite: true,
-        replicaId: 1,
-      }), (error) => error.code === 'REPLICA_UNKNOWN');
-    } finally {
-      client.close();
-    }
-  });
 });

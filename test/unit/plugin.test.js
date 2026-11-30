@@ -340,7 +340,6 @@ test('background exec and job outputs match their declared schemas', async () =>
       excludes: [],
       env: {},
       shell: 'bash',
-      excludeMatcher: { matches: () => false },
     };
     const host = { alias: 'node', ssh: 'test@127.0.0.1', port: 1, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
     const sync = {
