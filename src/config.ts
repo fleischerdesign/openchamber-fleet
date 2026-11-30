@@ -64,7 +64,6 @@ export interface WorkspaceConfig {
   readonly excludes: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly shell: Shell;
-  readonly excludeMatcher: ExcludeMatcher;
   readonly projectId?: string;
   /** Where this effective workspace came from; shown to the model and the panel. */
   readonly source?: 'legacy' | 'project' | 'derived' | 'default' | 'scratch';
@@ -290,7 +289,6 @@ export function loadHostsOnlyConfig(directory: string = process.cwd(), options: 
     excludes: [],
     env: {},
     shell: 'bash',
-    excludeMatcher: compileExcludes([]),
     projectId: paths.projectId,
   };
 }
@@ -702,7 +700,6 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
     excludes: project.excludes,
     env: project.env,
     shell: project.shell,
-    excludeMatcher: compileExcludes(project.excludes),
     projectId: paths.projectId,
     source: explicit ? 'project' : 'derived',
   };
@@ -779,7 +776,6 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
     excludes: readExcludes(top),
     env: readEnv(top),
     shell: readShell(top),
-    excludeMatcher: compileExcludes(readExcludes(top)),
     source: 'legacy',
   };
 }

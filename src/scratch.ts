@@ -47,7 +47,6 @@ export function scratchConfig(options: ScratchOptions): WorkspaceConfig {
     excludes: [],
     env: {},
     shell: 'bash',
-    excludeMatcher: compileExcludes([]),
     source: 'scratch',
   };
 }

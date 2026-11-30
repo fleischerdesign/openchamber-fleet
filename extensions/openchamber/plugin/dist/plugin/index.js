@@ -11,7 +11,6 @@ import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../v1/errors.js';
-import { supportsReplicaPool } from '../v1/claim.js';
 import { transferSourceIdentity, transferTargetIdentity, connectSsh, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../v1/operations.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
@@ -452,9 +451,8 @@ export default {
                     const host = hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
                     const { info, summary } = await withClient(host, context, async (client) => {
                         const info = await status(client, config.name, host.root, context?.signal);
-                        const supported = supportsReplicaPool(client);
                         let pool = null;
-                        if (supported) {
+                        {
                             try {
                                 await openWorkspaceReadOnly(client, config.name, host.root, context?.signal);
                             }
@@ -469,7 +467,7 @@ export default {
                                 // A replica.list failure must never turn status into an error.
                             }
                         }
-                        return { info, summary: poolSummary({ supported, pool }) };
+                        return { info, summary: poolSummary({ supported: true, pool }) };
                     });
                     const state = selected === 'scratch'
                         && info.generation === 0
@@ -566,7 +564,7 @@ export default {
                         }, [descriptor]);
                     }
                     const progress = progressReporter(context);
-                    const result = await withClient(host, context, (client) => syncWorkspace(client, compileExcludes(excludes), {
+                    const result = await withClient(host, context, (client) => syncWorkspace(client, {
                         workspaceId: config.name,
                         source: config.dir,
                         root: host.root,

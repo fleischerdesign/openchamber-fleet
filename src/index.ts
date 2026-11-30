@@ -34,8 +34,8 @@ export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
 export { AgentClient } from './v1/client.js';
 export type { AgentInfo, CollectOptions } from './v1/client.js';
-export { acquireClaim, processOwner, supportsInvariant, supportsReplicaPool } from './v1/claim.js';
-export type { ClaimContract, ClaimOptions, ReplicaClaim } from './v1/claim.js';
+export { acquireClaim, processOwner } from './v1/claim.js';
+export type { ClaimOptions, ReplicaClaim } from './v1/claim.js';
 export { AgentError, exitCodeFor } from './v1/errors.js';
 export {
   artifactTarget,

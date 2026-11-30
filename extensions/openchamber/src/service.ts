@@ -24,7 +24,6 @@ import {
 import { poolSummary, replicaState } from '../../../src/status.js';
 import { AgentError } from '../../../src/v1/errors.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
-import { supportsReplicaPool } from '../../../src/v1/claim.js';
 import {
   connectSsh,
   inspectRecovery,
@@ -200,9 +199,8 @@ async function refresh(directory: string): Promise<GuestStatusView> {
     const client = await connectSsh(host, { agentPath: agentPath() });
     try {
       const info = await status(client, config.name, host.root);
-      const supported = supportsReplicaPool(client);
       let pool = null;
-      if (supported) {
+      {
         try {
           await openWorkspaceReadOnly(client, config.name, host.root);
         } catch {
@@ -214,7 +212,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
           // A replica.list failure must not turn the host row into an error.
         }
       }
-      return { alias, info, summary: poolSummary({ supported, pool }) };
+      return { alias, info, summary: poolSummary({ supported: true, pool }) };
     } finally {
       client.close();
     }
@@ -352,7 +350,7 @@ const server = http.createServer(async (request, response) => {
       const excludes = [...new Set([...config.excludes, ...(Array.isArray(body.excludes) ? body.excludes.map(String) : [])])];
       const client = await connectSsh(host, { agentPath: agentPath() });
       try {
-        const result = await syncWorkspace(client, compileExcludes(excludes), {
+        const result = await syncWorkspace(client, {
           workspaceId: config.name,
           source: config.dir,
           root: host.root,

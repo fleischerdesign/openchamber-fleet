@@ -25,7 +25,6 @@ export function scratchConfig(options) {
         excludes: [],
         env: {},
         shell: 'bash',
-        excludeMatcher: compileExcludes([]),
         source: 'scratch',
     };
 }

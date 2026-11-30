@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AgentClient } from './client.js';
-import { acquireClaim, supportsInvariant, supportsReplicaPool } from './claim.js';
+import { acquireClaim } from './claim.js';
 import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
@@ -13,56 +13,39 @@ const CHANGE_PAGE = 50;
 const MAX_ENTRY_BYTES = 700 * 1024;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DEFAULT_EXEC_WAIT_MS = 24 * 60 * 60 * 1000;
-const LEGACY_CAPABILITIES = ['workspace.sync@1', 'exec@1', 'artifact@1'];
-const MATCHER_CAPABILITY = 'workspace.policy@1';
-/**
- * A 0.12 agent closes the session when it is asked to require an unknown capability. Probe with
- * `workspace.policy@1`; on `UNSUPPORTED_CAPABILITY` reconnect with the legacy required set and use
- * the deprecated TS matcher. A new agent advertises `workspace.policy` and keeps the first client.
- */
-async function connectWithPolicyProbe(transport) {
-    try {
-        return await AgentClient.connect(transport(), {
-            capabilities: [...LEGACY_CAPABILITIES, MATCHER_CAPABILITY],
-        });
-    }
-    catch (error) {
-        if (!(error instanceof AgentError)
-            || error.code !== 'UNSUPPORTED_CAPABILITY'
-            || !error.message.includes('workspace.policy')) {
-            throw error;
-        }
-        return AgentClient.connect(transport(), {
-            capabilities: [...LEGACY_CAPABILITIES],
-        });
-    }
-}
+/** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
+const REQUIRED_CAPABILITIES = [
+    'workspace.sync@1',
+    'workspace.replicas@1',
+    'workspace.policy@1',
+    'workspace.invariant@1',
+    'exec@1',
+    'artifact@1',
+    'transfer@1',
+];
 export async function connectSsh(host, options = {}) {
-    return connectWithPolicyProbe(() => sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath));
+    return AgentClient.connect(sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
 /** Test/in-process transport: run the agent binary directly. */
 export function connectProcess(command, args = ['stdio']) {
-    return connectWithPolicyProbe(() => spawnTransport(command, args));
-}
-/** The agent compiles exclusions; older agents only speak the deprecated raw-pattern path. */
-export function supportsMatcherPolicy(client) {
-    const capabilities = client?.info?.capabilities ?? {};
-    return capabilities['workspace.policy'] === 1 || capabilities['workspace.policy@1'] === 1;
+    return AgentClient.connect(spawnTransport(command, args), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
 function requireCapability(client, name) {
     if (client.info.capabilities[name] !== 1) {
         throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update fleet-agent`);
     }
 }
-/** Compile excludes through the agent and return the digest it will verify on every transaction. */
+/** Compile excludes through the agent and return the digest it verifies on every transaction. */
 export async function compileMatcherDigest(client, excludes) {
-    if (!supportsMatcherPolicy(client))
-        return undefined;
+    return (await compileAgentMatcher(client, excludes)).matcherDigest;
+}
+/** The agent is the only exclude compiler; the controller scans with the AST it returned. */
+export async function compileAgentMatcher(client, excludes) {
     const compiled = (await client.request('policy.compile', { excludes }));
     if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
         throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
     }
-    return compiled.matcherDigest;
+    return { ast: parseMatcherAst(compiled.ast), matcherDigest: compiled.matcherDigest };
 }
 function operationId() {
     return crypto.randomBytes(6).toString('hex');
@@ -240,22 +223,16 @@ function entryBatches(entries) {
         batches.push({ entries: current, bytes });
     return batches;
 }
-function beginClaimParams(claim) {
-    return claim.legacy ? { leaseId: claim.id } : { claimId: claim.id };
-}
 function claimTransactionParams(claim) {
-    // Old agents never saw a claim id on these calls; keep their wire shape.
-    return claim.legacy ? {} : { claimId: claim.id };
+    return { claimId: claim.id };
 }
 function claimTokenParams(claim) {
-    return claim.legacy ? { leaseId: claim.id } : { claimId: claim.id };
+    return { claimId: claim.id };
 }
 function byLastUsed(left, right) {
     return right.lastUsedAt - left.lastUsedAt;
 }
 async function previewReplicaId(client, options, desiredManifestDigest) {
-    if (!supportsReplicaPool(client))
-        return undefined;
     try {
         // `replica.list` is scoped to an opened workspace. A read-only open loads the
         // snapshot without provisioning, so a plan can see affinity replicas.
@@ -292,11 +269,10 @@ async function previewReplicaId(client, options, desiredManifestDigest) {
 /**
  * Synchronize a source tree to a replica.
  *
- * `matcher` is the deprecated 0.12 fallback: only an agent without `workspace.policy` uses it. A
- * new agent compiles the excludes through `policy.compile`, the scan evaluates the returned AST
- * (`src/v1/matcher.ts`), and the ignored argument stays for source compatibility.
+ * The agent is the only exclude compiler: `policy.compile` returns the AST the controller scans
+ * with (`src/v1/matcher.ts`) and the digest the agent verifies on every transaction.
  */
-export async function syncWorkspace(client, matcher, options) {
+export async function syncWorkspace(client, options) {
     if (options.mode === 'plan' && options.grantOwnership === true) {
         throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
     }
@@ -304,23 +280,9 @@ export async function syncWorkspace(client, matcher, options) {
         throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
     }
     throwIfAborted(options.signal);
-    // On a `workspace.policy` agent the agent is the only compiler: ask it for the AST, then scan
-    // with the portable port of its evaluator. The passed matcher is the deprecated 0.12 fallback.
-    let activeMatcher = matcher;
-    let matcherDigest;
-    if (supportsMatcherPolicy(client)) {
-        const compiled = (await client.request('policy.compile', {
-            excludes: options.excludes,
-        }));
-        const ast = parseMatcherAst(compiled.ast);
-        if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
-            throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
-        }
-        const agentMatcher = { ast, matcherDigest: compiled.matcherDigest };
-        activeMatcher = compileMatcherAst(agentMatcher.ast);
-        matcherDigest = agentMatcher.matcherDigest;
-    }
-    const invariant = supportsInvariant(client) && matcherDigest !== undefined;
+    const agentMatcher = await compileAgentMatcher(client, options.excludes);
+    const activeMatcher = compileMatcherAst(agentMatcher.ast);
+    const matcherDigest = agentMatcher.matcherDigest;
     await report(options.onProgress, { phase: 'scanning' });
     const scanned = await scanWorkspace(options.source, activeMatcher);
     throwIfAborted(options.signal);
@@ -331,14 +293,14 @@ export async function syncWorkspace(client, matcher, options) {
             blobs.set(entry.digest, { file: path.join(options.source, entry.path), size: entry.size });
         }
     }
-    const policy = { excludes: options.excludes, preserve: [], deleteManaged: true };
+    const policy = { excludes: options.excludes };
     const desiredManifestDigest = scanned.digest;
     const tokenInput = (foreignDigest) => ({
         workspaceId: options.workspaceId,
         ...(options.hostIdentity === undefined ? {} : { hostIdentity: options.hostIdentity }),
         root: options.root,
         excludes: options.excludes,
-        ...(matcherDigest === undefined ? {} : { matcherDigest }),
+        matcherDigest,
         ...(foreignDigest === undefined ? {} : { foreignDigest }),
         desiredManifestDigest,
     });
@@ -356,7 +318,7 @@ export async function syncWorkspace(client, matcher, options) {
                 workspaceId: options.workspaceId,
                 root: options.root,
                 policy,
-                ...(matcherDigest === undefined ? {} : { matcherDigest }),
+                matcherDigest,
                 ...(replicaId === undefined ? {} : { replicaId }),
                 ...(options.adopt === true ? { adopt: true } : {}),
             }));
@@ -373,9 +335,7 @@ export async function syncWorkspace(client, matcher, options) {
             const plan = (await client.request('sync.previewPlan', { txnId }));
             const changes = (await fetchPreviewPages(client, txnId, 'changes', options.signal));
             const needed = (await fetchPreviewPages(client, txnId, 'needed', options.signal));
-            const foreign = invariant
-                ? (await fetchPreviewPages(client, txnId, 'foreign', options.signal))
-                : [];
+            const foreign = (await fetchPreviewPages(client, txnId, 'foreign', options.signal));
             return {
                 planDigest: plan.planDigest,
                 changes,
@@ -420,26 +380,18 @@ export async function syncWorkspace(client, matcher, options) {
     let approvedToken = basePlanToken;
     let approvedForeignDigest;
     if (options.planToken !== undefined) {
-        if (invariant) {
-            const previewed = await preview();
-            approvedForeignDigest = previewed.foreignDigest;
-            approvedToken = syncPlanToken(tokenInput(approvedForeignDigest));
-        }
+        const previewed = await preview();
+        approvedForeignDigest = previewed.foreignDigest;
+        approvedToken = syncPlanToken(tokenInput(approvedForeignDigest));
         if (options.planToken !== approvedToken) {
             throw new AgentError('PLAN_STALE', 'the local source or policy changed since it was approved; plan again');
         }
     }
-    const poolAgent = supportsReplicaPool(client);
     let claim = options.claim;
     let ownClaim = false;
     if (claim === undefined) {
         await report(options.onProgress, { phase: 'opening' });
-        const workspace = await openWorkspace(client, options.workspaceId, options.root, options.adopt === true, options.signal);
-        // The legacy agent keeps the old recovery gate. Replica-pool agents skip a
-        // stale c0 during claim selection, so derived replicas remain usable.
-        if (!poolAgent && workspace.recovery) {
-            throw new AgentError('RECOVERY_REQUIRED', 'workspace has an unfinished transaction; inspect it with fleet recover', true);
-        }
+        await openWorkspace(client, options.workspaceId, options.root, options.adopt === true, options.signal);
         throwIfAborted(options.signal);
         claim = await acquireClaim(client, {
             workspaceId: options.workspaceId,
@@ -450,11 +402,8 @@ export async function syncWorkspace(client, matcher, options) {
             desiredManifestDigest,
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
-            ...(invariant ? {
-                contract: 'invariant',
-                matcherDigest: matcherDigest,
-                excludes: options.excludes,
-            } : {}),
+            matcherDigest,
+            excludes: options.excludes,
             signal: options.signal,
         });
         ownClaim = true;
@@ -496,11 +445,11 @@ export async function syncWorkspace(client, matcher, options) {
         throwIfAborted(options.signal);
         beginPromise = client.request('sync.begin', {
             workspaceId: options.workspaceId,
-            ...beginClaimParams(activeClaim),
+            claimId: activeClaim.id,
             baseGeneration: activeClaim.generation,
-            policy: { excludes: options.excludes, preserve: [], deleteManaged: true },
-            ...(matcherDigest === undefined ? {} : { matcherDigest }),
-            ...(activeClaim.legacy ? {} : { desiredManifestDigest }),
+            policy: { excludes: options.excludes },
+            matcherDigest,
+            desiredManifestDigest,
         });
         const begin = await beginPromise;
         beginPromise = undefined;
@@ -549,13 +498,9 @@ export async function syncWorkspace(client, matcher, options) {
         const transactionClaim = claimTransactionParams(activeClaim);
         const changes = (await fetchPlanPages(client, txnId, 'changes', options.signal, transactionClaim));
         const needed = (await fetchPlanPages(client, txnId, 'needed', options.signal, transactionClaim));
-        const foreign = invariant
-            ? (await fetchPlanPages(client, txnId, 'foreign', options.signal, transactionClaim))
-            : [];
-        const planToken = invariant
-            ? syncPlanToken(tokenInput(plan.foreignDigest))
-            : basePlanToken;
-        if (options.planToken !== undefined && invariant) {
+        const foreign = (await fetchPlanPages(client, txnId, 'foreign', options.signal, transactionClaim));
+        const planToken = syncPlanToken(tokenInput(plan.foreignDigest));
+        if (options.planToken !== undefined) {
             // The preview and the claimed replica may differ. A changed foreign set invalidates the
             // approval before any blob is uploaded.
             if (plan.foreignDigest !== approvedForeignDigest || planToken !== options.planToken) {
@@ -594,7 +539,7 @@ export async function syncWorkspace(client, matcher, options) {
             });
         }
         await report(options.onProgress, { phase: 'committing', digest: plan.planDigest });
-        const grant = options.grantOwnership === true && invariant && matcherDigest !== undefined && plan.foreignDigest !== undefined
+        const grant = options.grantOwnership === true && plan.foreignDigest !== undefined
             ? { matcherDigest, foreignDigest: plan.foreignDigest }
             : undefined;
         const committed = (await client.request('sync.commit', {
@@ -645,10 +590,7 @@ export async function syncWorkspace(client, matcher, options) {
  * Materialize a claim's desired manifest from the agent's store without a source tree.
  * This is the same plan/commit engine used by sync, not a second apply path.
  */
-export async function ensureReplica(client, claim, desiredManifestDigest, policy = { excludes: [], preserve: [], deleteManaged: true }) {
-    if (claim.legacy) {
-        throw new AgentError('INVALID_REQUEST', 'ensureReplica requires a replica-pool claim');
-    }
+export async function ensureReplica(client, claim, desiredManifestDigest, policy = { excludes: [] }) {
     let txnId;
     try {
         const begin = (await client.request('sync.begin', {
@@ -657,9 +599,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
             desiredManifestDigest,
             policy,
             verifyOnly: true,
-            ...(claim.contract === 'invariant' && claim.matcherDigest !== undefined
-                ? { matcherDigest: claim.matcherDigest }
-                : {}),
+            matcherDigest: claim.matcherDigest,
         }));
         const mode = begin.mode ?? 'entries';
         if (mode === 'noop') {
@@ -697,10 +637,8 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
         }
     }
 }
-/** Read the replica pool, or null when the agent predates `workspace.replicas`. */
+/** Read the replica pool. */
 export async function poolStatus(client, workspaceId, root, signal) {
-    if (!supportsReplicaPool(client))
-        return null;
     throwIfAborted(signal);
     const result = (await client.request('replica.list', {
         workspaceId,
@@ -787,7 +725,6 @@ export async function startExecCommand(client, options) {
     await report(options.onProgress, {
         phase: 'starting', stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
     });
-    const poolAgent = supportsReplicaPool(client);
     const suppliedClaim = options.claim !== undefined;
     let claim = options.claim;
     let ownClaim = false;
@@ -795,18 +732,15 @@ export async function startExecCommand(client, options) {
     let materialized;
     try {
         if (claim === undefined) {
-            if (options.unmanaged === true && poolAgent) {
+            if (options.unmanaged === true) {
                 await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
                 unmanaged = true;
             }
             else {
                 await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
-                // A plain exec keeps today's claim contract. A materializing exec (`sync:"never"` and
-                // background preparation) carries its policy and establishes the invariant.
+                // Every claim carries one compiled matcher and excludes only.
                 const excludes = options.syncPolicy?.excludes ?? [];
-                const matcherDigest = poolAgent && options.syncPolicy !== undefined
-                    ? await compileMatcherDigest(client, excludes)
-                    : undefined;
+                const matcherDigest = await compileMatcherDigest(client, excludes);
                 claim = await acquireClaim(client, {
                     workspaceId: options.workspaceId,
                     root: options.root,
@@ -815,11 +749,8 @@ export async function startExecCommand(client, options) {
                     ...(options.expectedManifestDigest === undefined ? {} : { desiredManifestDigest: options.expectedManifestDigest }),
                     ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
                     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
-                    ...(matcherDigest === undefined ? {} : {
-                        contract: 'invariant',
-                        matcherDigest,
-                        excludes,
-                    }),
+                    matcherDigest,
+                    excludes,
                     // Without a prepared manifest a new derived replica would be an empty tree, never the
                     // caller's workspace. Only a prepared expected manifest may create one.
                     createDerived: options.createDerived ?? options.expectedManifestDigest !== undefined,
@@ -832,17 +763,16 @@ export async function startExecCommand(client, options) {
         const activeClaim = claim;
         const desiredDigest = options.expectedManifestDigest ?? activeClaim?.manifestDigest ?? '';
         const mustMaterialize = activeClaim !== undefined
-            && !activeClaim.legacy
             && (options.syncPolicy !== undefined
                 // A supplied policy applies on every materialization, even when this is the same
-                // replica and the digests already match. An empty legacy manifest cannot be sent to
+                // replica and the digests already match. An empty manifest cannot be sent to
                 // sync.begin; a never-synced workspace must still execute on its empty root.
                 ? isManifestDigest(desiredDigest)
                 : (!activeClaim.synced
                     && options.expectedManifestDigest !== undefined
                     && options.expectedManifestDigest !== activeClaim.manifestDigest));
         if (mustMaterialize) {
-            materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true });
+            materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy ?? { excludes: [] });
         }
         if (options.assertOwnership !== undefined && !options.assertOwnership()) {
             throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
@@ -856,21 +786,15 @@ export async function startExecCommand(client, options) {
             timeoutMs: options.timeoutMs,
         };
         if (activeClaim !== undefined) {
-            if (activeClaim.legacy) {
-                startParams.leaseId = activeClaim.id;
-                startParams.expectedGeneration = options.expectedGeneration ?? activeClaim.generation;
-            }
-            else {
-                startParams.claimId = activeClaim.id;
-                const expectedManifest = materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
-                if (expectedManifest !== '')
-                    startParams.expectedManifestDigest = expectedManifest;
-                // A self-owned claim may have materialized a different replica; the claim's
-                // generation is the one exec.start must compare against.
-                startParams.expectedGeneration = suppliedClaim
-                    ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
-                    : materialized?.generation ?? activeClaim.generation;
-            }
+            startParams.claimId = activeClaim.id;
+            const expectedManifest = materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
+            if (expectedManifest !== '')
+                startParams.expectedManifestDigest = expectedManifest;
+            // A self-owned claim may have materialized a different replica; the claim's
+            // generation is the one exec.start must compare against.
+            startParams.expectedGeneration = suppliedClaim
+                ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
+                : materialized?.generation ?? activeClaim.generation;
         }
         else if (!unmanaged && options.expectedGeneration !== undefined) {
             startParams.expectedGeneration = options.expectedGeneration;
@@ -1119,8 +1043,7 @@ export async function uploadFile(client, options) {
         throwIfAborted(options.signal);
         await report(options.onProgress, { phase: 'opening', bytes: 0 });
         // An upload is a write: scratch has no sync lifecycle and no managed state.
-        // Pool agents register it unmanaged; old agents keep the managed-open path.
-        if (options.unmanaged === true && supportsReplicaPool(client)) {
+        if (options.unmanaged === true) {
             await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
         }
         else {
@@ -1155,12 +1078,6 @@ export async function resolveReadReplica(client, workspaceId, root, replicaId, s
     if (replicaId !== undefined && (!Number.isInteger(replicaId) || replicaId < 0)) {
         throw new AgentError('INVALID_REQUEST', `replicaId must be a non-negative integer, got ${String(replicaId)}`);
     }
-    if (!supportsReplicaPool(client)) {
-        if (replicaId !== undefined && replicaId !== 0) {
-            throw new AgentError('REPLICA_UNKNOWN', `this agent has only replica 0, not replica ${replicaId}`);
-        }
-        return 0;
-    }
     // An explicit id still needs the workspace registered on this connection; open read-only is
     // non-provisioning and does not gate on replica 0 being READY.
     const probe = await probeWorkspace(client, workspaceId, root, signal);
@@ -1173,10 +1090,8 @@ export async function resolveReadReplica(client, workspaceId, root, replicaId, s
     if (replicaId !== undefined)
         return replicaId;
     const pool = await poolStatus(client, workspaceId, root, signal);
-    if (pool === null)
-        return 0;
-    if (pool.replicas.length === 1)
-        return pool.replicas[0].replicaId;
+    if (pool === null || pool.replicas.length === 1)
+        return pool?.replicas[0]?.replicaId ?? 0;
     const summaries = pool.replicas.map((replica) => ({
         replicaId: replica.replicaId,
         state: replica.state,
@@ -1208,23 +1123,11 @@ export async function downloadFile(client, options) {
     if (fs.existsSync(target) && options.overwrite !== true) {
         throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
     }
-    const unmanaged = options.unmanaged === true && supportsReplicaPool(client);
+    const unmanaged = options.unmanaged === true;
     let replicaId;
-    if (unmanaged) {
-        // Scratch has no managed replica and no readiness gate.
-    }
-    else if (supportsReplicaPool(client)) {
+    if (!unmanaged) {
         // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
         replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
-    }
-    else {
-        replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
-        const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
-        if (probe.state !== 'READY') {
-            throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
-                state: probe.state,
-            });
-        }
     }
     if (options.expectedParentDev !== undefined
         && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
@@ -1232,9 +1135,6 @@ export async function downloadFile(client, options) {
     }
     if (unmanaged) {
         await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
-    }
-    else if (!supportsReplicaPool(client)) {
-        await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
     }
     const parent = path.dirname(target);
     const temporary = path.join(parent, `.fleet-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);

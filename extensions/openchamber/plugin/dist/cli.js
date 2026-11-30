@@ -1,13 +1,13 @@
 /** Command line interface on top of fleet.agent.v1. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { compileExcludes, configPaths, defaultWorkspaceName, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, } from './config.js';
+import { configPaths, defaultWorkspaceName, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, } from './config.js';
 import { parseDurationMs } from './duration.js';
 import { poolSummary } from './status.js';
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { processOwner, supportsReplicaPool } from './v1/claim.js';
+import { processOwner } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
 import { connectSsh, downloadFile, execCommand, openWorkspaceReadOnly, poolStatus, recoverWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
@@ -273,9 +273,8 @@ async function cmdStatus(parsed) {
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
         const info = await status(client, config.name, host.root);
-        const supported = supportsReplicaPool(client);
         let pool = null;
-        if (supported) {
+        {
             try {
                 await openWorkspaceReadOnly(client, config.name, host.root);
             }
@@ -289,7 +288,7 @@ async function cmdStatus(parsed) {
                 // Never fail status because replica.list failed.
             }
         }
-        const summary = poolSummary({ supported, pool });
+        const summary = poolSummary({ supported: true, pool });
         if (flagSet(parsed.flags, 'json')) {
             process.stdout.write(JSON.stringify({
                 ...info,
@@ -408,10 +407,9 @@ async function cmdSync(parsed) {
     const config = configOf(parsed.flags);
     const host = hostOf(config, parsed.flags, 'workspace');
     const excludes = excludesOf(config, parsed.flags);
-    const matcher = compileExcludes(excludes);
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
-        const result = await syncWorkspace(client, matcher, {
+        const result = await syncWorkspace(client, {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,
@@ -743,11 +741,10 @@ async function cmdWorkspaces(parsed) {
     const config = configOf(parsed.flags);
     const host = hostOf(config, parsed.flags, 'workspace');
     const excludes = excludesOf(config, parsed.flags);
-    const matcher = compileExcludes(excludes);
     const replica = replicaIdOf(parsed.flags);
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
-        const plan = await syncWorkspace(client, matcher, {
+        const plan = await syncWorkspace(client, {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,
@@ -786,7 +783,7 @@ async function cmdWorkspaces(parsed) {
             }
             return;
         }
-        const applied = await syncWorkspace(client, matcher, {
+        const applied = await syncWorkspace(client, {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,

@@ -169,7 +169,6 @@ export function loadHostsOnlyConfig(directory = process.cwd(), options = {}) {
         excludes: [],
         env: {},
         shell: 'bash',
-        excludeMatcher: compileExcludes([]),
         projectId: paths.projectId,
     };
 }
@@ -565,7 +564,6 @@ function loadSplitConfig(paths) {
         excludes: project.excludes,
         env: project.env,
         shell: project.shell,
-        excludeMatcher: compileExcludes(project.excludes),
         projectId: paths.projectId,
         source: explicit ? 'project' : 'derived',
     };
@@ -638,7 +636,6 @@ function loadLegacyConfig(file, options = {}, allowConflict = false) {
         excludes: readExcludes(top),
         env: readEnv(top),
         shell: readShell(top),
-        excludeMatcher: compileExcludes(readExcludes(top)),
         source: 'legacy',
     };
 }

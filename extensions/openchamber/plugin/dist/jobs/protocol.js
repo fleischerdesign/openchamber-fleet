@@ -65,9 +65,7 @@ function isEnv(value) {
 function isSyncPolicy(value) {
     if (!isRecord(value))
         return false;
-    return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string')
-        && Array.isArray(value.preserve) && value.preserve.every((entry) => typeof entry === 'string')
-        && typeof value.deleteManaged === 'boolean';
+    return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string');
 }
 export function isJobRecord(value) {
     if (!isRecord(value))

@@ -5,7 +5,7 @@ export { hostViews, selectHost } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
 export { replicaState } from './status.js';
 export { AgentClient } from './v1/client.js';
-export { acquireClaim, processOwner, supportsInvariant, supportsReplicaPool } from './v1/claim.js';
+export { acquireClaim, processOwner } from './v1/claim.js';
 export { AgentError, exitCodeFor } from './v1/errors.js';
 export { artifactTarget, canonicalArtifactTarget, connectProcess, connectSsh, execCommand, fetchArtifact, ensureReplica, inspectRecovery, localDigest, openWorkspace, openWorkspaceUnmanaged, ownershipDigest, pinManifest, poolStatus, recoverWorkspace, resolveReadReplica, startExecCommand, status, storeGc, syncWorkspace, unpinManifest, } from './v1/operations.js';
 export { CONTROL, DATA, DATA_HEADER_BYTES, MAX_CONTROL, MAX_DATA, MAX_DATA_BYTES, FrameDecoder, decodeData, encodeControl, encodeData, encodeFrame, } from './v1/frame.js';

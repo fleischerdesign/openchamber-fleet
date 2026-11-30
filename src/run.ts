@@ -1,9 +1,9 @@
 /** Agent-facing run: synchronize when needed, then execute in one operation. */
 
-import { compileExcludes } from './config.js';
 import type { HostConfig, WorkspaceConfig } from './config.js';
 import { AgentError } from './v1/errors.js';
 import {
+  compileAgentMatcher,
   compileMatcherDigest,
   execCommand,
   openWorkspace,
@@ -22,8 +22,9 @@ import type {
   SyncProgress,
   SyncSummary,
 } from './v1/operations.js';
-import { acquireClaim, supportsInvariant, supportsReplicaPool } from './v1/claim.js';
+import { acquireClaim } from './v1/claim.js';
 import { scanWorkspace } from './v1/workspace.js';
+import { compileMatcherAst } from './v1/matcher.js';
 import type { ReplicaClaim } from './v1/claim.js';
 import type { AgentClient } from './v1/client.js';
 
@@ -152,7 +153,7 @@ export async function syncForRun(
   const attempts = 3;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      const result = await operations.sync(client, compileExcludes(excludes), {
+      const result = await operations.sync(client, {
         workspaceId: config.name,
         source: config.dir,
         root: host.root,
@@ -217,9 +218,15 @@ export interface PreparedBackgroundRun {
  * The pin closes the window between the preparing claim and the supervisor's own claim. A plan
  * never pins; it cannot start a job.
  */
-async function scanDesiredDigest(config: WorkspaceConfig, options: RunOptions): Promise<string> {
+async function scanDesiredDigest(
+  client: AgentClient,
+  config: WorkspaceConfig,
+  options: RunOptions,
+  matcher?: { ast: Parameters<typeof compileMatcherAst>[0]; matcherDigest: string },
+): Promise<string> {
   const excludes = excludesOf(config, options.excludes);
-  return (await scanWorkspace(config.dir, compileExcludes(excludes))).digest;
+  const available = matcher ?? await compileAgentMatcher(client, excludes);
+  return (await scanWorkspace(config.dir, compileMatcherAst(available.ast))).digest;
 }
 
 function summarizeSnapshot(summary: {
@@ -294,8 +301,6 @@ async function pinCurrentSnapshot(
     // the supervisor claims must end with exactly this managed set; untracked files remain.
     syncPolicy: {
       excludes: excludesOf(config, options.excludes),
-      preserve: [],
-      deleteManaged: true,
     },
   };
 }
@@ -308,21 +313,18 @@ export async function prepareBackgroundRun(
   operations: Pick<RunOperations, 'sync'> = defaultOperations,
 ): Promise<PreparedBackgroundRun> {
   const requested = options.sync ?? 'auto';
-  const poolAgent = supportsReplicaPool(client);
   if (requested === 'never') {
-    if (!poolAgent) return { sync: null, required: false, pin: null, syncPolicy: null };
     return pinCurrentSnapshot(client, config, host, options);
   }
-  if (requested === 'plan' || !poolAgent) {
+  if (requested === 'plan') {
     const { sync, required } = await syncForRun(client, config, host, options, operations);
     return { sync, required, pin: null, syncPolicy: null };
   }
 
   const excludes = excludesOf(config, options.excludes);
-  const desiredManifestDigest = await scanDesiredDigest(config, options);
-  const matcherDigest = supportsInvariant(client)
-    ? await compileMatcherDigest(client, excludes)
-    : undefined;
+  const agentMatcher = await compileAgentMatcher(client, excludes);
+  const desiredManifestDigest = await scanDesiredDigest(client, config, options, agentMatcher);
+  const matcherDigest = agentMatcher.matcherDigest;
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -333,11 +335,8 @@ export async function prepareBackgroundRun(
       desiredManifestDigest,
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
-      ...(matcherDigest === undefined ? {} : {
-        contract: 'invariant' as const,
-        matcherDigest,
-        excludes,
-      }),
+      matcherDigest,
+      excludes,
       signal: options.signal,
     });
     const { sync, required } = await syncForRun(client, config, host, options, operations, claim);
@@ -354,7 +353,7 @@ export async function prepareBackgroundRun(
       sync,
       required,
       pin,
-      syncPolicy: { excludes, preserve: [], deleteManaged: true },
+      syncPolicy: { excludes },
     };
   } finally {
     await claim?.release();
@@ -373,15 +372,12 @@ export async function runWorkspace(
   operations: RunOperations = defaultOperations,
 ): Promise<RunResult> {
   const requested = options.sync ?? 'auto';
-  const poolAgent = supportsReplicaPool(client);
 
   if (options.unmanaged === true) {
     if (requested === 'plan' || requested === 'apply') {
       throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync=plan/apply requires a managed workspace');
     }
-    if (poolAgent) {
-      await openWorkspaceUnmanaged(client, config.name, host.root, options.signal);
-    }
+    await openWorkspaceUnmanaged(client, config.name, host.root, options.signal);
     await options.beforeExec?.();
     const exec = await operations.exec(client, {
       workspaceId: config.name,
@@ -409,59 +405,14 @@ export async function runWorkspace(
     return { state: syncOnly ?? 'sync-planned', sync, exec: null, ...(sync?.replicaId === undefined ? {} : { replicaId: sync.replicaId }) };
   }
 
-  if (!poolAgent) {
-    // Old agents keep the original lease-per-operation flow.
-    const { sync, required } = await syncForRun(client, config, host, options, operations);
-    const syncOnly = syncOnlyState(requested, required);
-    if (syncOnly !== null) return { state: syncOnly, sync, exec: null };
-    await options.beforeExec?.();
-
-    const execOptions: ExecOptions = {
-      workspaceId: config.name,
-      root: host.root,
-      argv: options.argv,
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(options.env === undefined ? {} : { env: options.env }),
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-      ...(options.owner === undefined ? {} : { owner: options.owner }),
-      ...(sync?.generation === null || sync?.generation === undefined ? {} : { expectedGeneration: sync.generation }),
-      ...(sync?.manifestDigest === null || sync?.manifestDigest === undefined ? {} : { expectedManifestDigest: sync.manifestDigest }),
-      ...(requested === 'never'
-        ? { syncPolicy: { excludes: excludesOf(config, options.excludes), preserve: [], deleteManaged: true } }
-        : {}),
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),
-    };
-
-    const attempts = 3;
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        const exec = await operations.exec(client, execOptions);
-        return {
-          state: exec.state,
-          sync,
-          exec,
-          ...(exec.replicaId === undefined ? {} : { replicaId: exec.replicaId }),
-        };
-      } catch (error) {
-        if (attempt < attempts - 1 && isBusy(error)) {
-          await sleep((options.retryDelayMs ?? 500) * 2 ** attempt, options.signal);
-          continue;
-        }
-        throw error;
-      }
-    }
-  }
-
   // Pool agent: open once and hold one claim across sync and its execution. The desired digest is
   // computed before the claim so manifest matching can select an already-materialized replica.
-  const desiredManifestDigest = requested === 'never'
-    ? undefined
-    : await scanDesiredDigest(config, options);
   const excludes = excludesOf(config, options.excludes);
-  const matcherDigest = supportsInvariant(client)
-    ? await compileMatcherDigest(client, excludes)
-    : undefined;
+  const agentMatcher = requested === 'never' ? undefined : await compileAgentMatcher(client, excludes);
+  const desiredManifestDigest = agentMatcher === undefined
+    ? undefined
+    : await scanDesiredDigest(client, config, options, agentMatcher);
+  const matcherDigest = agentMatcher?.matcherDigest ?? await compileMatcherDigest(client, excludes);
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -473,11 +424,8 @@ export async function runWorkspace(
       ...(requested === 'never' ? { createDerived: false } : {}),
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
-      ...(matcherDigest === undefined ? {} : {
-        contract: 'invariant' as const,
-        matcherDigest,
-        excludes,
-      }),
+      matcherDigest,
+      excludes,
       signal: options.signal,
     });
     let sync: RunSyncSummary | null = null;
@@ -498,7 +446,7 @@ export async function runWorkspace(
       ...(sync?.generation === null || sync?.generation === undefined ? {} : { expectedGeneration: sync.generation }),
       ...(sync?.manifestDigest === null || sync?.manifestDigest === undefined ? {} : { expectedManifestDigest: sync.manifestDigest }),
       ...(requested === 'never'
-        ? { syncPolicy: { excludes: excludesOf(config, options.excludes), preserve: [], deleteManaged: true } }
+        ? { syncPolicy: { excludes: excludesOf(config, options.excludes) } }
         : {}),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),

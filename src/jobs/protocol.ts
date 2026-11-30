@@ -104,8 +104,6 @@ export interface StartRequest {
   /** Policy the preparing sync used; materialization must not delete excluded paths. */
   readonly syncPolicy?: {
     readonly excludes: readonly string[];
-    readonly preserve: readonly string[];
-    readonly deleteManaged: boolean;
   };
   /** Manifest pin from the preparing claim; released after the job starts. */
   readonly pinId?: string;
@@ -215,9 +213,7 @@ function isEnv(value: unknown): value is Record<string, string> {
 
 function isSyncPolicy(value: unknown): value is StartRequest['syncPolicy'] {
   if (!isRecord(value)) return false;
-  return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string')
-    && Array.isArray(value.preserve) && value.preserve.every((entry) => typeof entry === 'string')
-    && typeof value.deleteManaged === 'boolean';
+  return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string');
 }
 
 export function isJobRecord(value: unknown): value is JobRecord {
