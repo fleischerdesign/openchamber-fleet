@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
-import plugin from '../../dist/plugin/index.js';
+import plugin, { backgroundExecOutput, execOutput, runOutput, storedJobOutput } from '../../dist/plugin/index.js';
 import fs from 'node:fs';
 import os from 'node:os';
 
@@ -49,6 +49,26 @@ async function register(sessionDirectory) {
   return { tools, cleanup, ctx, permissions };
 }
 
+function assertSchema(schema, value, where = '$') {
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+  assert.ok(types.includes(actual), `${where}: expected ${types.join('|')}, got ${actual}`);
+  if (schema.type === 'object' || (Array.isArray(schema.type) && schema.type.includes('object'))) {
+    if (value === null || Array.isArray(value) || typeof value !== 'object') return;
+    for (const key of schema.required ?? []) {
+      assert.ok(Object.hasOwn(value, key), `${where}: missing required ${key}`);
+    }
+    for (const [key, entry] of Object.entries(value)) {
+      const property = schema.properties?.[key];
+      if (property === undefined) {
+        if (schema.additionalProperties === false) assert.fail(`${where}: unexpected ${key}`);
+        continue;
+      }
+      assertSchema(property, entry, `${where}.${key}`);
+    }
+  }
+}
+
 function tool(tools, name) {
   const found = tools.find((entry) => entry.name === name);
   assert.ok(found, `missing tool ${name}`);
@@ -58,13 +78,14 @@ function tool(tools, name) {
 const context = { sessionID: 'ses_test', agent: 'build', messageID: 'msg_test', id: 'call_test' };
 
 describe('OpenCode plugin surface', () => {
-  test('registers the twelve V2 tools with input and output schemas', async () => {
+  test('registers the thirteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
         'fleet_download',
         'fleet_exec',
         'fleet_fetch',
+        'fleet_gc',
         'fleet_hosts',
         'fleet_job_cancel',
         'fleet_job_status',
@@ -81,6 +102,18 @@ describe('OpenCode plugin surface', () => {
         assert.equal(entry.output.type, 'object');
         assert.equal(typeof entry.execute, 'function');
       }
+      const statusTool = tool(tools, 'fleet_status');
+      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
+        assert.ok(statusTool.output.properties[key], `fleet_status lacks ${key}`);
+      }
+      for (const name of ['fleet_download', 'fleet_fetch']) {
+        assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
+        assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
+      }
+      for (const name of ['fleet_exec', 'fleet_run', 'fleet_job_status']) {
+        assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
+      }
+      assert.ok(tool(tools, 'fleet_jobs').output.properties.jobs.items.properties.replicaId);
     } finally {
       await cleanup();
     }
@@ -228,6 +261,20 @@ describe('OpenCode plugin surface', () => {
     }
   });
 
+  test('gc is a dry run unless it is explicitly applied', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(tool(tools, 'fleet_gc').execute({ host: 'node' }, context));
+      assert.equal(permissions[0].action, 'fleet.gc');
+      assert.equal(permissions[0].metadata.dryRun, true);
+      await assert.rejects(tool(tools, 'fleet_gc').execute({ host: 'node', dryRun: false, minAge: '1h' }, context));
+      assert.equal(permissions[1].metadata.dryRun, false);
+      assert.equal(permissions[1].metadata.minAgeMs, 3_600_000);
+    } finally {
+      await cleanup();
+    }
+  });
+
   test('upload asks for read and the transfer permission on the canonical source', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     const source = path.join(workspace, 'upload-source.txt');
@@ -259,7 +306,8 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'fleet.download']);
       const target = path.join(workspace, 'download-target.txt');
       assert.deepEqual(permissions[0].resources, [target]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:remote.txt->${target}`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:remote.txt->${target}:replica:auto`]);
+      assert.equal(permissions[1].metadata.replicaId, null);
     } finally {
       await cleanup();
     }
@@ -274,9 +322,130 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'fleet.download']);
       const target = path.join(workspace, 'out', 'out.txt');
       assert.deepEqual(permissions[0].resources, [target]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/plugin-tests:out.txt->${target}`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/plugin-tests:out.txt->${target}:replica:auto`]);
+      assert.equal(permissions[1].metadata.replicaId, null);
     } finally {
       await cleanup();
     }
   });
+});
+
+test('background exec and job outputs match their declared schemas', async () => {
+  const { tools, cleanup } = await register(workspace);
+  try {
+    const config = {
+      name: 'plugin-tests',
+      dir: workspace,
+      hosts: {},
+      excludes: [],
+      env: {},
+      shell: 'bash',
+      excludeMatcher: { matches: () => false },
+    };
+    const host = { alias: 'node', ssh: 'test@127.0.0.1', port: 1, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
+    const sync = {
+      changes: 1,
+      generation: 2,
+      planDigest: 'sha256:plan',
+      planToken: null,
+      items: [],
+      changesTruncated: false,
+      replicaId: 0,
+    };
+    const backgroundRun = runOutput(
+      config,
+      host,
+      ['true'],
+      true,
+      'running',
+      sync,
+      null,
+      'job-aaaaaaaaaaaaaaaaaaaaaaaa',
+      true,
+      'workspace',
+      7,
+    );
+    assert.equal(backgroundRun.replicaId, 7);
+    assertSchema(tool(tools, 'fleet_run').output, backgroundRun);
+    const pendingRun = runOutput(
+      config,
+      host,
+      ['true'],
+      true,
+      'queued',
+      sync,
+      null,
+      'job-dddddddddddddddddddddddd',
+      true,
+      'workspace',
+    );
+    assert.equal(pendingRun.replicaId, null, 'a background result must not borrow the preparation replica');
+
+    const runningExec = execOutput(config, host, ['true'], true, {
+      jobId: 'job-bbbbbbbbbbbbbbbbbbbbbbbb',
+      state: 'running',
+      exitCode: null,
+      signal: null,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      replicaId: 2,
+      generation: 3,
+      manifestDigest: `sha256:${'2'.repeat(64)}`,
+    }, true, 'workspace');
+    assert.equal(runningExec.replicaId, 2);
+    assertSchema(tool(tools, 'fleet_exec').output, runningExec);
+
+    const backgroundExec = backgroundExecOutput(config, host, ['true'], {
+      key: 'plugin-tests\0node\0job-eeeeeeeeeeeeeeeeeeeeeeee',
+      jobId: 'job-eeeeeeeeeeeeeeeeeeeeeeee',
+      sessionID: 'ses_test',
+      workspace: 'plugin-tests',
+      directory: workspace,
+      target: 'workspace',
+      host: 'node',
+      argv: ['true'],
+      state: 'running',
+      supervised: false,
+      replicaId: 5,
+      generation: 2,
+      manifestDigest: `sha256:${'5'.repeat(64)}`,
+      notificationID: 'msg_fleet_background',
+      startedAt: 1,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      stdoutTail: '',
+      stderrTail: '',
+      notified: false,
+    });
+    assert.equal(backgroundExec.replicaId, 5);
+    assertSchema(tool(tools, 'fleet_exec').output, backgroundExec);
+
+    const stored = storedJobOutput({
+      key: 'plugin-tests\0node\0job-cccccccccccccccccccccccc',
+      jobId: 'job-cccccccccccccccccccccccc',
+      sessionID: 'ses_test',
+      workspace: 'plugin-tests',
+      directory: workspace,
+      target: 'workspace',
+      host: 'node',
+      argv: ['true'],
+      state: 'running',
+      supervised: true,
+      replicaId: 3,
+      generation: 4,
+      manifestDigest: `sha256:${'3'.repeat(64)}`,
+      notificationID: 'msg_fleet_test',
+      startedAt: 1,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      stdoutTail: '',
+      stderrTail: '',
+      notified: false,
+    });
+    assert.equal(stored.replicaId, 3);
+    assertSchema(tool(tools, 'fleet_job_status').output, stored);
+    assertSchema(tool(tools, 'fleet_job_cancel').output, stored);
+  } finally {
+    await cleanup();
+  }
 });

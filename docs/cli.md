@@ -12,9 +12,10 @@ fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--pl
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
 fleet exec --host <alias> [--cwd PATH] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>
-fleet fetch --host <alias> --dest <dir> [--overwrite] [--scratch] -- <path>
-fleet upload <local-path> --host <alias> --to <remote-path> [--overwrite]
-fleet download <remote-path> --host <alias> --dest <local-path> [--scratch] [--overwrite]
+fleet fetch --host <alias> --dest <dir> [--replica N] [--overwrite] [--scratch] -- <path>
+fleet upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]
+fleet download <remote-path> --host <alias> --dest <local-path> [--replica N] [--scratch] [--overwrite]
+fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]
 ```
 
 Every command opens one SSH session, performs one operation and closes it. `FLEET_AGENT_PATH`
@@ -45,8 +46,18 @@ the global registry when no default is set.
 `fleet run` is the normal agent path. It synchronizes the workspace first (default `--sync auto`),
 then executes. `--sync plan` only plans and exits 6 without running a command when the replica would
 change; `--sync never` is the low-level escape hatch when the caller knows the replica is current.
-The OpenCode tool `fleet_run` has the same semantics and returns a structured result, including the
-sync summary. `fleet exec` remains the raw no-sync variant.
+A never run claims an existing replica only (`createDerived:false`), using owner affinity then most
+recent use, so it cannot land in a fresh empty derived tree; replica 0 still serves an adopted or
+never-synced workspace. A background `sync:"never"` job does no source scan/upload: it pins the
+current committed snapshot and the supervisor materializes it under the current policy on whichever
+replica it claims, deleting managed files that are not in the pinned set. Entries excluded by the
+current policy are removed from that materialized manifest and are never written or deleted, so a
+local excluded value survives; the run manifest is the pin minus excludes. Untracked files remain.
+A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
+manifest at the same generation; a real change bumps it. The run and exec text output includes `replica N`, and `--json` includes
+`replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `fleet_run` has the same
+semantics and returns a structured result, including the sync summary. `fleet exec` remains the raw
+no-sync variant and also claims existing replicas only.
 
 `fleet run --host auto --tag linux -- cargo test` selects the first configured host carrying every
 requested tag. The selection is an agent decision; there is no UI sync switch.
@@ -56,18 +67,44 @@ OpenCode plugin keys scratch by session instead. It has no source and no sync; `
 `fetch`, `status` and `hosts` accept it. Uploads always land in scratch. A download with
 `--scratch` reads that space; without it, the project replica is used. Transfers handle one regular
 file, verify a SHA-256 digest, stream without loading the file into memory and refuse to overwrite
-unless `--overwrite` is given.
+unless `--overwrite` is given. A download or fetch from a workspace with more than one replica
+requires `--replica N`; the text output names the replica. With exactly one replica the id may be
+omitted. Old agents have only replica 0. `fetch --scratch` reads the same unmanaged scratch space
+as upload/exec, including migration of old managed scratch state.
 
 Flag values are fail-closed: `--apply=false` is an error, not a fallback to auto, `--plan-token`
 needs a token, `fleet sync` rejects `--sync`/positionals, duplicate flags are refused, and `--sync`
 cannot be combined with `--plan`/`--apply`. `fleet sync --plan`, `fleet status`, recovery
 inspection and `fleet fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
-prints a `plan-token`; `fleet sync --apply --plan-token TOKEN` refuses a different host, agent
-installation, source content, policy, generation or file set with `PLAN_STALE`, and checks the
-approval before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
+prints a `plan-token`. The token is `fleet-plan-v2:` over
+`{workspaceId, hostIdentity, root, sorted unique excludes, desiredManifestDigest}`. It binds the
+desired state and the host/root; it intentionally does not bind an agent installation or a
+generation, and it stays valid across replicas and change lists. `fleet sync --apply
+--plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
+before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
 `fleet sync --apply` operator action; normal runs never adopt an existing unmanaged directory and
 the model-facing tool cannot request it.
+
+## Garbage collection
+
+`fleet gc` reports unreferenced blobs and manifests in a host's store. It is a dry run unless
+`--apply` is given. `--min-age` accepts a duration such as `30m`, `1h` or `7d`; without it the
+agent's seven-day default grace applies. The agent skips the run while a sync holds the store lock.
+Pins, replica manifests, journals and transaction source manifests are references and are never
+deleted.
+
+```
+$ fleet gc --host workstation --min-age 7d
+my-project@workstation: would delete 12 blob(s), 34816000 byte(s), 3 manifest(s)
+
+$ fleet gc --host workstation --apply
+my-project@workstation: deleted 12 blob(s), 34816000 byte(s), 3 manifest(s)
+```
+
+`fleet status --json` includes `poolSupported`, `maxReplicas`, `idleMs`, `replicas` and `store` for
+a pool agent; the human line prints a `pool:` detail row. An old agent reports no pool rather than
+failing status.
 
 ## Exit codes
 
@@ -111,6 +148,13 @@ exit 0
 - `--` separates the command; argv boundaries are preserved.
 - `--timeout` defaults to the job's own timeout at the agent (none if omitted; the controller waits).
 - stdout and stderr are streamed and printed; `--json` adds the job record.
+
+A plain `fleet exec` (the `fleet_exec` tool) takes no source and no sync policy. It verifies the
+claimed replica against its last committed managed manifest and may restore missing managed files
+from the store, so a path that the current configuration excludes can still be restored by a plain
+exec when the committed manifest still manages it. Policy materialization applies the excludes on background and foreground `never` runs; a
+changed exclude takes effect on the next sync (`fleet sync` or `fleet run` with sync) or a `never`
+run.
 
 ## Fetch
 

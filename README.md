@@ -73,9 +73,18 @@ fleet download report.json --host workstation --dest ./report.json --scratch
 `fleet run` synchronizes first (default `--sync auto`), then executes. `fleet exec` is the low-level
 variant when the replica is intentionally current. `--scratch` selects a private per-session remote
 space without a source tree or manifest. Uploads go only into scratch; downloads can read scratch or
-the replica. The agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
+one named replica (`--replica N`/`replicaId`); with several replicas and no id the read is refused
+with `REPLICA_REQUIRED` instead of guessing replica 0. A background `sync:"never"` job pins a
+committed snapshot and materializes its managed set under the current excludes on the claimed
+replica, including the pinned replica, and foreground `--sync never` applies the same policy;
+excluded local files stay local. A metadata-only source-mtime difference adopts the pinned manifest
+at the same generation, so a snapshot is identified by `(generation, manifestDigest)`. Idle derived
+replicas are evicted opportunistically at claim time, not by a background timer; a claim racing an
+eviction rechecks identity and never takes a recreated empty tree. Foreground `never` on an adopted
+workspace verifies without a store; an unpublished filtered manifest is `SYNC_REQUIRED`. The
+agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
 `fleet_upload`, `fleet_download`, `fleet_hosts`, `fleet_status`, `fleet_jobs`, `fleet_job_status`,
-`fleet_job_cancel` and `fleet_recover`.
+`fleet_job_cancel`, `fleet_recover` and `fleet_gc`.
 
 ### Nix (optional)
 

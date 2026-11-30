@@ -89,7 +89,12 @@ export function sha256File(file: string): Promise<string> {
 
 export function manifestDigest(entries: readonly Entry[]): string {
   const hash = crypto.createHash('sha256');
-  for (const entry of entries) {
+  // The agent sorts entries by path bytes before hashing. Scan order is pre-order DFS
+  // (dir `a`, `a/x`, then `a.txt`), which differs whenever a directory has a sibling
+  // whose name shares its prefix. Sort a copy so the controller and agent agree.
+  const ordered = [...entries].sort((left, right) =>
+    Buffer.compare(Buffer.from(left.path, 'utf8'), Buffer.from(right.path, 'utf8')));
+  for (const entry of ordered) {
     hash.update([
       entry.type,
       entry.path,

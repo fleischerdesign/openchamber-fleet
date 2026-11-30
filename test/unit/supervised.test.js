@@ -7,6 +7,7 @@ import { JobStore } from '../../dist/jobs/store.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { SupervisedJobRegistry } from '../../dist/plugin/supervised.js';
+import { BackgroundJobs } from '../../dist/plugin/background.js';
 
 const roots = [];
 after(() => {
@@ -28,7 +29,7 @@ function deferred() {
 
 function discovery(store, overrides = {}) {
   store.writeSupervisor({
-    protocol: 1,
+    protocol: 2,
     version: 'test',
     instance: 'sup',
     pid: process.pid,
@@ -186,10 +187,21 @@ describe('supervised Fleet jobs', () => {
     const { ctx, notifications } = harness(store);
     const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20, startupWaitMs: 100 });
     try {
-      const started = await registry.start({ ...startInput(configValue), expectedGeneration: 7 });
+      const started = await registry.start({
+        ...startInput(configValue),
+        expectedGeneration: 7,
+        expectedManifestDigest: 'sha256:manifest',
+        owner: 'session:test',
+        preferReplica: 1,
+        target: 'scratch',
+      });
       assert.equal(started.supervised, true);
       assert.equal(started.state, 'running');
       assert.equal(calls.start.expectedGeneration, 7);
+      assert.equal(calls.start.expectedManifestDigest, 'sha256:manifest');
+      assert.equal(calls.start.owner, 'session:test');
+      assert.equal(calls.start.preferReplica, 1);
+      assert.equal(calls.start.unmanaged, true);
       assert.equal((await registry.status(started.jobId, 'ses_test')).state, 'running');
       await assert.rejects(
         registry.status(started.jobId, 'ses_other'),
@@ -295,6 +307,87 @@ describe('supervised Fleet jobs', () => {
       'job-ffffffffffffffffffffffff',
     ]);
     assert.deepEqual((await registry.list('ses_other')).map((job) => job.jobId), ['job-eeeeeeeeeeeeeeeeeeeeeeee']);
+    registry.cleanup();
+  });
+});
+
+describe('supervisor protocol coexistence', () => {
+  test('a live protocol-1 supervisor sends new work to the in-process path without leaking a pin', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    const { ctx } = harness(store);
+    const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
+    let drains = 0;
+    const originalDrain = store.requestDrain.bind(store);
+    store.requestDrain = (instance) => {
+      drains += 1;
+      return originalDrain(instance);
+    };
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(store.readDrain()?.instance, 'sup');
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(drains, 1);
+
+    const calls = [];
+    const client = {
+      request: async (method, params) => {
+        calls.push([method, params]);
+        return { released: true };
+      },
+      close() {},
+    };
+    const background = new BackgroundJobs(ctx, 'fleet-agent', {
+      supervised,
+      inProcess: {
+        start: async () => {
+          calls.push(['inProcess', null]);
+          return { jobId: 'job-in-process', state: 'running' };
+        },
+      },
+      connect: async () => client,
+    });
+    const record = await background.start({ ...startInput(config()), pinId: 'pin-protocol-one' });
+    assert.equal(record.jobId, 'job-in-process');
+    assert.deepEqual(calls.map(([method]) => method), ['store.unpin', 'inProcess']);
+    assert.equal(calls[0][1].pinId, 'pin-protocol-one');
+    supervised.cleanup();
+  });
+
+  test('a failed drain request is retried on the next observation', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    const { ctx } = harness(store);
+    const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
+    let attempts = 0;
+    const originalDrain = store.requestDrain.bind(store);
+    store.requestDrain = (instance) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('drain file is unwritable');
+      return originalDrain(instance);
+    };
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(store.readDrain(), null);
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(attempts, 2);
+    assert.equal(store.readDrain()?.instance, 'sup');
+    supervised.cleanup();
+  });
+
+  test('a live protocol-1 supervisor does not have its jobs marked interrupted', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    const jobId = 'job-ffffffffffffffffffffffff';
+    store.writeJob(record(jobId));
+    const { ctx, notifications } = harness(store);
+    const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20 });
+    await registry.recover();
+    await wait(100);
+    assert.equal(store.readJob(jobId).state, 'running');
+    assert.equal(notifications.length, 0);
+    assert.equal(store.readDrain()?.instance, 'sup');
     registry.cleanup();
   });
 });

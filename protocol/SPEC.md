@@ -65,8 +65,14 @@ Identifiers are strings.
 | `session.shutdown` | C→A | graceful close |
 | `workspace.open` | C→A | register or read a replica root (`readOnly` never provisions) |
 | `workspace.status` | C→A | generation, lock, recovery state |
-| `workspace.lease` | C→A | acquire the workspace lease |
-| `workspace.release` | C→A | release the lease |
+| `workspace.lease` | C→A | acquire the legacy replica-0 lease (a claim of replica 0) |
+| `workspace.release` | C→A | release a legacy lease/claim |
+| `replica.claim` | C→A | claim one replica of the workspace pool |
+| `replica.release` | C→A | release a replica claim (idempotent) |
+| `replica.list` | C→A | read-only replica pool and store statistics |
+| `store.pin` | C→A | protect a published manifest from GC |
+| `store.unpin` | C→A | release a manifest pin (`workspaceId`, `pinId`) |
+| `store.gc` | C→A | collect unreferenced blobs and manifests |
 | `sync.begin` | C→A | open a transaction |
 | `sync.entries` | C→A | stream the desired manifest |
 | `sync.plan` | C→A | compute the diff; returns the digest and counts |
@@ -77,10 +83,10 @@ Identifiers are strings.
 | `sync.previewPage` | C→A | page preview changes or needed digests |
 | `sync.previewEnd` | C→A | discard a preview |
 | `blob.put` | C→A | upload one blob, then DATA frames |
-| `sync.commit` | C→A | apply the plan under the lease per §7.6 |
-| `sync.abort` | C→A | abandon a transaction before apply; requires its lease |
-| `sync.recover` | C→A | complete an interrupted apply; requires the recovery lease |
-| `sync.inspect` | C→A | transaction state after a crash; accepts `root` without opening |
+| `sync.commit` | C→A | apply the plan under the owning claim per §7.6 |
+| `sync.abort` | C→A | abandon a transaction before apply; requires its claim |
+| `sync.recover` | C→A | complete an interrupted apply; requires its claim or a recovery lease |
+| `sync.inspect` | C→A | transaction/liveness state after a crash; accepts `root` without opening |
 | `exec.start` | C→A | start a command |
 | `exec.status` | C→A | inspect a job |
 | `exec.cancel` | C→A | request cancellation |
@@ -99,27 +105,30 @@ The first control message MUST be `session.initialize`:
 
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
-  "protocol":{"major":1,"minor":1},
+  "protocol":{"major":1,"minor":2},
   "client":{"name":"fleet","version":"0.2.0","instance":"8d1f…"},
-  "capabilities":["workspace.sync@1","exec@1","artifact@1"]
+  "capabilities":["workspace.sync@1","workspace.replicas@1","exec@1","artifact@1"]
 }}
 ```
 
 The result:
 
 ```json
-{"protocol":{"major":1,"minor":1},
- "agent":{"version":"0.11.7","build":"2026-11-23","installationId":"…","os":"linux","arch":"x86_64"},
- "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,"exec":1,"artifact":1,"transfer":1},
+{"protocol":{"major":1,"minor":2},
+ "agent":{"version":"0.12.0","build":"2026-11-23","installationId":"…","os":"linux","arch":"x86_64"},
+ "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
+                 "workspace.replicas":1,"exec":1,"artifact":1,"transfer":1},
  "limits":{"maxFrame":16777216,"maxChunk":1048576,"maxControl":1048576,"maxStreams":32,
-           "maxManifestEntries":500000,"defaultLeaseMs":300000}}
+           "maxManifestEntries":500000,"defaultLeaseMs":300000,
+           "defaultMaxReplicas":4,"maxReplicasCap":16,"defaultReplicaIdleHours":168}}
 ```
 
 Rules:
 
 - A major mismatch or a controller minor below 1 is `UNSUPPORTED_PROTOCOL`; the agent closes after
-  the error response, before any workspace operation. A 1.1 controller refuses a 1.0 agent for the
-  same reason. Mixed versions therefore cannot stage a journal and fail later.
+  the error response, before any workspace operation. The agent reports minor 2 and accepts any
+  1.x controller with minor at least 1, so a 1.1 controller keeps working against the replica-pool
+  agent. Mixed versions therefore cannot stage a journal and fail later.
 - A capability the client requires but the agent lacks is `UNSUPPORTED_CAPABILITY`.
 - `installationId` is stable per agent installation (a file in the state directory). It identifies
   the node, not the connection.
@@ -130,16 +139,33 @@ Rules:
 
 ### 6.1 Registration
 
-`workspace.open {workspaceId, root, adopt?, readOnly?, expectedRoot?, expectedManifestDigest?, expectedState?}`
+`workspace.open {workspaceId, root, adopt?, readOnly?, unmanaged?, expectedRoot?, expectedManifestDigest?, expectedState?}`
 
 - `workspaceId` matches `^[a-z0-9][a-z0-9._-]*$`.
 - `root` MUST pass the root guard: not `/`, not a system directory, not the user's home, at least
   two segments. It is canonicalized before use.
-- The agent owns `<stateRoot>/<workspaceId>/` (default `~/.local/state/fleet-agent`), containing the
-  manifest, generation, journal, blob store and job records. It MUST be `0700`.
+- The agent owns `<stateRoot>/<workspaceId>/` (default `~/.local/state/fleet-agent/workspaces`), containing
+  replica 0's manifest/generation/journal, the shared blob and manifest store, pins, the pool policy
+  and job records. Derived replica state is below `<stateRoot>/<workspaceId>/replicas/<id>/`. The
+  state directory MUST be `0700`.
 - `workspace.open` on an unknown root creates it `0700`. On a root that exists but is not managed,
-  it refuses unless `adopt: true` is passed. `readOnly: true` loads a snapshot and never creates a
-  root, state directory or manifest; an absent workspace is returned with generation 0.
+  it refuses with `WORKSPACE_UNMANAGED` unless `adopt: true` is passed. `readOnly: true` loads a
+  snapshot and never creates a root, state directory or manifest; an absent workspace is returned
+  with generation 0.
+- `unmanaged: true` registers a scratch root: it validates the id and root guard, creates the root
+  `0700` if absent, and creates **no** state directory, `state.json`, manifest or journal. The
+  result is the normal open shape with `generation:0`, the empty manifest digest, `recovery:false`,
+  `absent:false` and `state:"UNMANAGED"`. `unmanaged` and `readOnly` are mutually exclusive.
+  Managed open of such a root still reports `WORKSPACE_UNMANAGED` unless adopted.
+  `transfer.put`, `transfer.get` and a claim-less `exec.start` work against it; `replica.claim`,
+  `store.*` and `sync.*` refuse it as unmanaged.
+- A scratch id (`scratch-` prefix) may have been created as managed state by an older
+  controller/agent. `unmanaged: true` may convert it once when the recorded root matches and the
+  state has no journal and no held claim (including derived replicas): the state directory is renamed to
+  `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed so it is no
+  longer a workspace registration. Any other managed id, a different root, or a busy scratch state
+  is `WORKSPACE_MANAGED`/`WORKSPACE_BUSY`; management is never silently stripped for a non-scratch
+  id.
 - A process-wide registry lock serializes root reservation and state creation. One real root MUST
   NOT be bound to two workspace ids or overlap a nested root; a conflict is
   `WORKSPACE_ROOT_CONFLICT`. Corrupt existing state files fail the reservation instead of being
@@ -151,32 +177,154 @@ Rules:
 
 ### 6.2 Generation
 
-A workspace has `generation` (monotonic integer, starts at 0) and `manifestDigest` (SHA-256 over the
-canonical manifest encoding, §7.2). Both are written together after a clean commit. A workspace that
-was mid-transaction at startup is `RECOVERY` until `sync.inspect`/`sync.abort` resolves it.
+Each replica has its own `generation` (monotonic integer, starts at 0) and `manifestDigest` (SHA-256
+over the canonical manifest encoding, §7.2). Both are written together after a clean commit. The
+workspace has no generation of its own; `workspace.open`/`workspace.status` report replica 0 for
+compatibility. A replica that was mid-transaction is:
+- `RECOVERY`/`STALE` only when its journal exists and its claim is free;
+- `SYNCING` while it is claimed and a journal exists;
+- `READY` when it is claimed with no journal.
 
-### 6.3 Lease
+`sync.inspect` and `workspace.status` therefore report `recovery:true` only for a journal whose claim
+is free. A held journal is a live transaction, never an invitation to run `fleet recover`.
 
-One lease per workspace covers every mutation (`sync.*`, `exec.start`).
+### 6.3 Replica pool and claims
 
-`workspace.lease {workspaceId, operationId, ttlMs, recovery?}` →
-`{leaseId, generation, expiresAt}` again. `leaseId` is generated by the agent; `operationId` is
-correlation metadata and MUST NOT be used as the lease identity. `recovery:true` is accepted only
-while a journal exists.
+A workspace owns a pool of independent replicas. Each replica has its own root, manifest, generation,
+journal and exclusive claim:
 
-- The node is the authority: a second lease attempt while one is held returns `WORKSPACE_BUSY`
-  with the holder's `operationId`.
-- A lease is owned by its connection. `ttlMs` and `expiresAt` are advisory metadata; the agent does
-  not revoke a lease while accepted work is using it. The kernel `flock` is released by an explicit
-  release, connection close or process death, which is the effective lifetime.
-- A lease from a closed connection is reclaimed immediately.
-- `workspace.release {leaseId}`. A command with an unknown, expired or foreign lease returns
-  `LEASE_UNKNOWN`/`LEASE_EXPIRED` and MUST NOT mutate anything. Release is refused with
-  `WORKSPACE_BUSY` while a transaction or job of that workspace is still active.
-- `sync.commit`, `sync.abort` and `sync.recover` require the lease that owns the transaction. A
-  journal without a live in-memory owner needs an explicit recovery lease bound to its `txnId`. `exec.status`,
-  `exec.cancel`, `sync.inspect`, `artifact.open` and `doctor` do not need a lease. `exec.start` and
-  `sync.begin` refuse while the workspace has an active job or transaction.
+- **Replica 0** is the configured/adopted root and keeps the legacy state files
+  `<stateRoot>/<workspaceId>/{state.json,manifest.json,journal.json,lease.lock,lease.json,stat.json}`.
+  It is never evicted. Its claim lock is the legacy `lease.lock`, so an old controller and a new
+  controller contend on the same primitive.
+- **Derived replicas** are `<root>.fleet/replicas/<id>` with state below
+  `<stateRoot>/<workspaceId>/replicas/<id>/` (`state.json`, `manifest.json`, `journal.json`,
+  `claim.lock`, `claim.json`, `stat.json`, `meta.json`). `<root>.fleet` MUST NOT be a symlink, and a
+  derived root MUST NOT overlap another workspace's root or its own workspace root.
+- Replica ids are integers `0..maxReplicas-1`; the lowest free id `>=1` is created. `maxReplicas`
+  defaults to 4, is capped at 16, and is persisted in `<state>/<ws>/pool.json` together with
+  `replicaIdleHours` (default 168). `replicaIdleHours` is the default eviction age; `idleMs` may
+  override it per claim.
+- New derived replicas start empty and are materialized from the store (§7.6). They contain managed
+  files only; excluded canonical paths are not copied.
+
+`replica.claim {workspaceId, operationId, owner?, prefer?, desiredManifestDigest?, maxReplicas?,
+idleMs?, verify?, createDerived?}` → `{claimId, replicaId, root, generation, manifestDigest,
+created, verified}`. `createDerived` defaults to `true`.
+
+Selection order:
+
+1. `prefer` if free and usable;
+2. a free replica whose `lastOwner == owner` (session affinity, warm build cache);
+3. a free replica whose manifest digest equals `desiredManifestDigest`;
+4. the most recently used free replica;
+5. create a new replica below `maxReplicas` (skipped when `createDerived:false`);
+6. `REPLICA_POOL_EXHAUSTED` with `data:{holders:[{replicaId,owner,operationId,since}],maxReplicas}`.
+
+Before selection, the claim runs one best-effort bounded idle sweep: derived replicas only, claim
+lock non-blocking, `lastUsedAt` re-read under that lock, no waiting; a sweep failure does not fail
+the claim.
+
+`createDerived:false` restricts selection to replicas that already exist. A never-synced managed
+workspace still has replica 0, so an execution may use its adopted/empty root; a derived replica is
+never created as an empty fallback. When every existing replica is held the error is
+`REPLICA_POOL_EXHAUSTED` with holders, not `REPLICA_REQUIRED`.
+
+- The claim is `flock(LOCK_EX | LOCK_NB)` on the replica's claim file, bound to the connection. A
+  contended replica is skipped; the agent never waits for another agent's sync or run.
+- A claim covers sync and execution together. `replica.release {claimId}` is idempotent
+  (`{released:false}` when unknown). Connection close and `session.shutdown` release every claim.
+  Release is refused as `WORKSPACE_BUSY` while that claim owns a transaction or a running job.
+- `lastOwner`, `lastUsedAt`, `operationId` and `claim.json` are advisory; the kernel lock is the
+  authority. A leftover metadata file is never treated as ownership.
+- Replica 0 with a stale journal is skipped by pool selection; derived replicas remain usable and
+  are selected or created normally. An explicit `prefer:0` is never silently substituted: while
+  replica 0 is stale it returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. A pool that can only
+  resolve to replica 0 (for example `maxReplicas:1`) and a selection that leaves no usable replica
+  after creation and eviction return the same error rather than `REPLICA_POOL_EXHAUSTED`. A held
+  replica-0 journal is a live sync. `workspace.lease` is unchanged: it always claims replica 0 and
+  returns `RECOVERY_REQUIRED` while replica 0 is stale. Manual `fleet_recover` remains the
+  resolution for replica 0. Derived replicas heal on claim: a journal before `applying` is
+  discarded, an `applying` journal resumes forward, and a materialization that never committed is
+  wiped and starts empty. A failed derived heal wipes the replica.
+- `verify:true` runs the drift verification of §7.7 during the claim and returns `verified:true` on
+  success. `exec.start` and the no-op `sync.begin` path verify at the point of use, so a sync that
+  follows a claim does not pay twice.
+
+`replica.list {workspaceId, root?}` → `{replicas:[{replicaId, root, state, generation,
+manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, entries}], store:{blobs, bytes,
+manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
+no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). The call is read-only: it
+never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
+policy, not a visibility filter: every existing replica is listed even when the policy cap was
+lowered below its id.
+
+Eviction is opportunistic at claim time, not a background timer. It removes only free derived
+replicas (`id >= 1`) that Fleet created and that are idle longer than the policy; idle is measured
+from `lastUsedAt`, refreshed at release while the claim lock is still held. Held replicas are
+skipped; replica 0 is never an eviction candidate. A slot stays a claim candidate while it exists,
+even if it fails to load: a damaged derived replica is wiped and claimed. When selection reaches a
+corrupt replica 0, the claim returns `STORE_CORRUPT` and does not continue to the next candidate.
+The root is renamed to
+`<root>.fleet/trash/<id>-<timestamp>` before deletion. A claim that races the sweep rechecks the
+enumerated identity under the registry lock and skips the vanished replica; it never claims a
+recreated empty tree. The replica tree, including untracked files, is removed; leftover trash is
+reclaimed by later sweeps. A sweep failure is logged and does
+not fail the claim. The same claim-start sweep also evicts idle replicas above a lowered cap;
+there is no separate exhaustion-only eviction path.
+
+### 6.3.1 Store
+
+The workspace store lives beside replica 0's state:
+
+```
+<stateRoot>/<workspaceId>/
+  blobs/<sha256>                 immutable, published by verified rename
+  manifests/<sha256>.json        published manifest, verified on load
+  pins/<pinId>.json              durable pin with expiry
+  store.lock                     sync holds LOCK_SH; GC takes LOCK_EX | LOCK_NB
+```
+
+- A blob is created only by a verified rename and is never modified. A manifest becomes visible only
+  after every referenced blob exists; publication is temp + fsync + rename + parent fsync. Loading a
+  manifest re-verifies both its stored digest and the digest over its entries. A missing or corrupt
+  manifest is treated as unknown and falls back to streaming entries, never trusted.
+- `store.pin {workspaceId, manifestDigest, ttlMs}` → `{pinId, expiresAt}` (`ttlMs` defaults to
+  24 h). The manifest MUST already be published; `MANIFEST_MISMATCH` otherwise. `store.unpin
+  {workspaceId, pinId}` → `{released}`. Pins persist across an agent restart; expired pins are
+  ignored and cleaned.
+- `store.gc {workspaceId, dryRun?, minAgeMs?}` → `{deletedBlobs, deletedBytes, deletedManifests,
+  skipped, reason?}`. References are every replica manifest, every journal (any phase, including
+  stale), every pin, and every transaction seeded from the store. Only unreferenced files older
+  than the grace age (default 7 days, tests may pass `minAgeMs`) are deleted. GC takes the exclusive
+  store lock non-blocking and returns `skipped:true` while a sync transaction holds the shared lock.
+- `store.pin`, `store.unpin` and `store.gc` resolve the state by `workspaceId` and do **not**
+  require `workspace.open` on the calling connection. They require `state.json`; an unknown id or
+  unmanaged scratch state is `WORKSPACE_UNKNOWN`. They keep the store lock then registry lock
+  order. This lets the connection running a job unpin its own manifest.
+- Replica 0's legacy manifest is backfilled into the store when it is opened, if all blobs exist.
+- `SYNC_REQUIRED` is a controller-originated code: a claim’s desired filtered/published manifest
+  cannot be materialized without a source because the store lacks it. Run a full sync once; never
+  substitute the unfiltered manifest or an excluded local file.
+
+`replica.claim` requires an opened, managed workspace. `artifact.open` and `transfer.get` accept an
+optional `replicaId` and resolve the path in that replica; absent or `0` means replica 0 and an
+unknown id is `REPLICA_UNKNOWN`. The controller resolves an ambiguous pool before calling: an
+explicit id, or the only replica; more than one without an id is controller-side
+`REPLICA_REQUIRED` with the replica list. A read never gates on replica 0 being `READY` when a
+named healthy replica exists.
+
+### 6.3.2 Legacy lease compatibility
+
+`workspace.lease {workspaceId, operationId, ttlMs, recovery?}` → `{leaseId, claimId, replicaId:0,
+generation, expiresAt}`. It is a claim of replica 0 on the same `lease.lock`; `leaseId` and
+`claimId` carry the same value. `workspace.release` releases it. The old behavior is preserved:
+`operationId` is correlation metadata, `ttlMs`/`expiresAt` are advisory, a second attempt while
+held returns `WORKSPACE_BUSY`, and a recovery lease is accepted only while a journal exists.
+
+`workspace.sync` keeps working on replica 0. All `sync.*` and `exec.start` calls from an old
+controller continue to use the legacy lease; a 1.1 controller therefore observes no change in
+behavior.
 
 ## 7. Synchronization
 
@@ -223,38 +371,92 @@ Policy per transaction:
  "casePolicy":"reject-collisions"}
 ```
 
-- `excludes` are applied to the incoming manifest and to deletion decisions.
+- `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
+  repair and publication. An excluded desired entry is removed from the transaction's managed
+  manifest, never written and never deleted; a local file at that path is left untouched.
 - `preserve` paths are never deleted and never cleaned, even if absent from the manifest.
 - A file that is both excluded and preserved is simply untouched.
 - Paths under `.git` are ordinary entries; no special casing.
 
 ### 7.4 Transaction
 
-1. `sync.begin {workspaceId, leaseId, baseGeneration, policy}` → `{txnId}`.
-   `baseGeneration` must equal the current generation, else `GENERATION_MISMATCH`. The journal
-   records the owning `leaseId`; commit, abort and in-memory recovery refuse a different lease.
-2. `sync.entries {txnId, entries, more}` — zero or more pages of at most 5000 entries.
-3. `sync.plan {txnId}` → `{planDigest, changes:<count>, needed:<count>}`. The agent computes
-   the diff against the last committed manifest. Lists are paged (a 200k-file plan would not fit
-   in a bounded control frame): `sync.planPage {txnId, kind:"changes"|"needed", offset, limit}`
-   → `{items, more}` with `limit` capped at 5000.
-4. For every needed blob: `blob.put {txnId, digest, size}` → `{streamId}`; DATA frames; the agent
-   verifies the digest and size and stores it in the content-addressed store. A mismatch is
-   `BLOB_CORRUPT`; the transaction is aborted.
-5. `sync.commit {txnId, leaseId, planDigest}` → `{generation, manifestDigest}`. A no-op plan keeps
-   the generation unchanged.
-6. `sync.abort {txnId, leaseId}` discards a journal that has not started applying and leaves the
-   previous generation intact. An applying transaction needs `sync.recover`.
+1. `sync.begin {workspaceId?, claimId|leaseId, baseGeneration, policy, desiredManifestDigest?,
+   baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. `baseGeneration` must equal the replica's current
+   generation, else `GENERATION_MISMATCH`. The journal records the owning claim and replica;
+   every transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
+   identifies the workspace.
+
+   Modes:
+   - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
+     applied policy, every referenced store blob exists, the current manifest contains no entry
+     excluded by this policy, and verification is clean. A missing store blob or an excluded entry
+     skips this shortcut so the transaction can upload/repair the store or filter the managed set.
+     No journal and no transaction are created; `txnId` is absent. The result carries `generation`
+     and `manifestDigest`.
+   - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
+     the replica manifest and the manifest is clean under the policy, it may take `noop` even if
+     the store is incomplete: the tree already is the desired content. A legacy state without a
+     policy digest is accepted on this path. If verification finds drift and the needed blob is
+     missing, the result is `STORE_CORRUPT` (run a full sync); the controller must not fall back to
+     an unfiltered manifest or source. A filtered desired manifest whose store manifest is absent
+     yields `entries`, which `ensureReplica` reports as `SYNC_REQUIRED`.
+   - `known`: the desired digest names a published store manifest. The transaction is seeded with
+     that manifest's entries and `txnId` is returned. The controller MUST skip `sync.entries` and
+     use the normal `sync.plan`/`sync.commit` path; no second apply engine exists. Sending entries
+     after a seeded transaction is a duplicate-path error.
+   - `entries`: the agent does not have the desired manifest; the controller streams entries as
+     below.
+
+   An old controller sends neither `claimId` nor `desiredManifestDigest`; it always receives a
+   transaction and the old `entries` behavior (`mode` is additive and may be ignored).
+2. `sync.entries {txnId, entries, more, claimId?}` — zero or more pages of at most 5000 entries.
+   `claimId` is accepted as an alias for the owning claim and is checked when present.
+3. `sync.plan {txnId, claimId?}` → `{planDigest, changes:<count>, needed:<count>}`. The agent
+   computes the diff against the replica's last committed manifest. `needed` includes every file
+   entry in the desired manifest whose blob is absent from the store, including unchanged entries:
+   this is how an adopted or legacy tree completes its store. A controller MUST upload `needed`
+   even when `changes` is zero. Lists are paged (a 200k-file plan would not fit in a bounded
+   control frame): `sync.planPage {txnId, kind:"changes"|"needed", offset, limit}` → `{items,
+   more}` with `limit` capped at 5000.
+4. For every needed blob: `blob.put {txnId, digest, size, claimId?}` → `{streamId}`; DATA frames;
+   the agent verifies the digest and size and stores it in the workspace's content-addressed store.
+   A mismatch is `BLOB_CORRUPT`; the transaction is aborted.
+5. `sync.commit {txnId, claimId|leaseId, planDigest}` → `{generation, manifestDigest}`. An empty
+   plan verifies the managed tree against the desired manifest (stat with a trusted cache, content
+   hash without one), repairs real drift from the store, and then publishes the desired manifest
+   and refreshes the stat cache at the same generation without rewriting matching files. This is
+   metadata-only adoption (for example source mtimes); the generation counts content changes and
+   stays unchanged, while the manifest digest changes. Consumers compare the pair
+   `(generation, manifestDigest)`. A real content, mode, type or link difference is a non-empty
+   plan and bumps the generation.
+6. `sync.abort {txnId, claimId|leaseId}` discards a journal that has not started applying and
+   leaves the previous generation intact. An applying transaction needs `sync.recover`.
+   A commit whose plan has no changes verifies and repairs the tree before writing the `applying`
+   record. If verification fails it clears the planned journal; an existing no-op `applying`
+   journal is cleared on the same failure. Missing managed files are `BLOB_MISSING`/`STORE_CORRUPT`
+   with an actionable message, never an `INTERNAL` wedge.
+
+A transaction holds the store's shared lock from `begin` through commit/abort, so GC cannot remove
+a blob it may still reference. `sync.begin` refuses while the same claim has a transaction or a
+running job; transactions on other replicas proceed in parallel.
 
 #### Read-only preview
 
-`sync.previewBegin {workspaceId, root, policy}` → `{txnId, generation, state, root, manifestDigest}`
-loads the current
-manifest without opening or creating the workspace. `sync.previewEntries` and `sync.previewPlan`
-mirror the transaction steps but keep the result in memory. `sync.previewEnd` discards it. No
-journal, blob, root or generation is written. A preview works for an absent replica; an unmanaged
-root and a recovery journal are refused. The controller uses this for `mode=plan` and for checking a
-plan approval before provisioning.
+`sync.previewBegin {workspaceId, root, replicaId?, policy}` →
+`{txnId, generation, state, root, manifestDigest, replicaId}` loads the selected replica's current
+manifest without opening or creating it. `replicaId` defaults to 0. `sync.previewEntries`,
+`sync.previewPlan` and `sync.previewPage` all compute against that replica. `sync.previewEnd`
+discards the preview. No journal, blob, root, state directory or generation is written.
+
+- Replica 0 keeps the existing preview behavior, including an absent root and refusal of an
+  unmanaged root or a stale replica-0 journal (free claim). A held sync on replica 0 does not block
+  reading the last committed manifest.
+- For `replicaId >= 1`, the derived replica must exist, else `REPLICA_UNKNOWN`. Its committed
+  `state.json`/`manifest.json` are loaded read-only; a replica that exists but has never committed
+  previews as generation 0 with the empty manifest. A stale journal (free claim) is
+  `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest.
+- Preview targets are explicit: the controller previews the affinity replica it intends to claim.
+  The result is advisory and never reserves the replica.
 
 ### 7.5 Filesystem hazards
 
@@ -275,35 +477,98 @@ The agent MUST:
 Cross-filesystem rename is never required: temporary files are created in the destination
 directory.
 
-### 7.6 Commit semantics
+### 7.6 Commit semantics and the store
 
-Commit is **journaled in place under the lease**, not an atomic replacement of the whole tree. The
+Commit is **journaled in place under the claim**, not an atomic replacement of the whole tree. The
 specification therefore promises:
 
-- after a crash, the workspace is either at the previous generation or `RECOVERY`;
+- after a crash, the replica is either at the previous generation or a journaled `applying` state;
 - no partial file is ever visible under a final name;
 - a recovery pass completes an interrupted apply forward before any new mutation; abort is only
   available before apply starts.
 
-It does not promise that 200 000 files change in one instant. Callers that need a snapshot use the
-generation precondition.
+A directory/non-directory type conflict between a pinned manifest and the target tree is
+`UNSUPPORTED_METADATA`; the agent never recursively replaces a real directory. Deletion actions are
+applied deepest-first so a managed directory whose last child is removed also disappears.
 
-### 7.7 Recovery
+On success the agent:
 
-On startup, a workspace with an unfinished journal is `RECOVERY`:
+1. applies the changes (temp file, fsync, rename, directory fsync);
+2. verifies that every referenced blob exists and publishes the manifest into
+   `<state>/<ws>/manifests/<digest>.json` (temp + fsync + rename + parent fsync);
+3. writes the replica `manifest.json`, `stat.json` and `state.json`, then clears the journal.
 
-- `sync.inspect {workspaceId}` → `{state:"RECOVERY"|"READY", txnId?, planDigest?, startedAt?}`
-- `sync.abort {txnId, leaseId}` clears a transaction that has not started applying.
-- `sync.recover {txnId, leaseId}` completes an apply that was interrupted; the apply is idempotent.
-  A lease acquired with `recovery: true` is allowed while the workspace is in `RECOVERY`.
-- Until resolved, `workspace.lease` returns `RECOVERY_REQUIRED`.
+A manifest visible in the store therefore always has all of its blobs. Publishing is idempotent.
+A crash between apply and the state write leaves the journal in `applying`; completing forward is
+idempotent. It does not promise that 200 000 files change in one instant. Callers that need a
+snapshot use the generation precondition.
+
+At apply time the agent records `stat.json` for every managed non-directory entry:
+`{ino, size, mtimeNs, ctimeNs}` (and the link target for a symlink). Directory mtimes are not
+recorded because children change them. Verification is O(managed paths) of `lstat` calls and does
+not hash file content on the normal trusted path; a missing or stale baseline is re-verified by
+content hash as described in §7.7.1. The agent never copies controller mtimes; a replacement's mtime
+only moves forward per replica, so make-style freshness stays correct.
+
+### 7.7 Recovery and liveness
+
+A journal alone never means RECOVERY. The agent classifies a replica by journal and claim:
+
+| journal | claim | state |
+|---|---|---|
+| no | free | FREE |
+| no | held | HELD |
+| yes | held | SYNCING |
+| yes | free | STALE (RECOVERY for replica 0) |
+
+- `sync.inspect {workspaceId}` → `{state:"RECOVERY"|"SYNCING"|"READY", txnId?, phase?, planDigest?,
+  startedAt?}`. A journal whose claim is free is `RECOVERY`; a held journal is `SYNCING`; no
+  journal is `READY`.
+- `sync.abort {txnId, claimId|leaseId}` clears a transaction that has not started applying.
+- `sync.recover {txnId, claimId|leaseId}` completes an apply that was interrupted; the apply is
+  idempotent. A legacy lease acquired with `recovery: true` is allowed only while replica 0 has a
+  journal, and is bound to its `txnId`.
+- Replica 0 with a stale journal is skipped by pool claims; derived replicas remain usable.
+  `prefer:0`, a pool limited to replica 0, or no usable alternative after selection/creation/
+  eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The legacy `workspace.lease` is
+  unchanged and always claims replica 0, so it also returns `RECOVERY_REQUIRED` while stale. A
+  derived replica heals under its new claim: discard a journal before `applying`, resume an
+  `applying` journal forward, wipe a never-committed materialization. A missing, stale or corrupt
+  stat cache is derived data and is kept for verification to rebuild, including untracked files.
+  If an authoritative state/manifest is unloadable or a journal cannot be resumed, the derived
+  replica is wiped and starts empty.
+
+### 7.7.1 Drift verification
+
+Before returning `noop` from `sync.begin`, and at `exec.start` under a claim (unless a sync already
+committed under that claim), the agent lstats every managed path and compares it with `stat.json`.
+A mismatch is drift: the path is repaired from the store as the apply engine does. A missing blob
+for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A missing
+managed path is recorded as missing. A missing or stale baseline is compared against the committed
+manifest (missing paths, types, sizes, modes and link targets) and every regular file is hashed
+against its entry digest; real drift is repaired from the store, and only then is a new baseline
+written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
+A corrupt stat cache is derived-data corruption and rebuilds exactly like a missing one; corrupt
+`state.json`, `manifest.json` or `journal.json` remains `STORE_CORRUPT`. `claim`
+verifies only when `verify:true`; the point of use always verifies so a sync that follows does not
+pay twice.
 
 ## 8. Execution
 
-`exec.start {workspaceId, leaseId, expectedGeneration, argv, cwd?, env?, timeoutMs?, output?}`
+`exec.start {workspaceId, claimId|leaseId, expectedManifestDigest?, expectedGeneration?, argv,
+cwd?, env?, timeoutMs?, output?}`
 
-- `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the workspace root.
-- `expectedGeneration` must match, else `GENERATION_MISMATCH`.
+- `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
+- With `claimId`, the agent requires the claim, no journal, a manifest matching
+  `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
+  `expectedGeneration` when given (`GENERATION_MISMATCH`), and a clean drift verification (unless a
+  sync committed under that claim already). A missing claim on a managed workspace is refused.
+- The legacy `leaseId` path keeps the previous behavior: it is a claim of replica 0, checks the
+  journal and `expectedGeneration`, and does not add a manifest precondition.
+- An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
+  claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
+  manifest. This is the only exception; a managed workspace always requires one.
+- One claim cannot run two jobs concurrently (`WORKSPACE_BUSY`); another replica runs in parallel.
 - `env` replaces the base environment except `HOME`, `PATH`, `LANG=C.UTF-8`, `TZ=UTC`. `PATH` is the
   agent process PATH (node-local); declared entries may override any of them.
 - The agent starts the process in a new session (`setsid`) and, on Linux, inside a cgroup when the
@@ -327,16 +592,17 @@ On startup, a workspace with an unfinished journal is `RECOVERY`:
 
 ## 9. Artifacts and transfers
 
-`artifact.open {workspaceId, path}` → `{streamId, size, digest}`; DATA frames; `stream.end`.
+`artifact.open {workspaceId, path, replicaId?}` → `{streamId, size, digest}`; DATA frames;
+`stream.end`. `replicaId` resolves the path in that replica; absent or `0` means replica 0.
 Paths obey §7.5. A symlink is rejected unless `follow:true`, which the agent refuses for links
 outside the workspace. The controller verifies the digest itself.
 
 `transfer.put {workspaceId, path, size, digest, overwrite}` → `{streamId}`; DATA frames;
 `stream.end` verifies size and digest, fsyncs the temporary file and publishes it atomically.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
-`transfer.get {workspaceId, path}` hashes and streams one regular file; symlinks and special files
-are refused. The controller decides which root is scratch; the agent enforces the root boundary,
-not a scratch identity.
+`transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
+special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. The controller decides
+which root is scratch; the agent enforces the root boundary, not a scratch identity.
 
 ## 10. Errors
 
@@ -349,16 +615,23 @@ Every error response uses a stable code, a human message and optional details:
 
 Codes: `INVALID_FRAME`, `INVALID_REQUEST`, `NOT_INITIALIZED`, `UNSUPPORTED_PROTOCOL`,
 `UNSUPPORTED_CAPABILITY`, `WORKSPACE_UNKNOWN`, `WORKSPACE_BUSY`, `WORKSPACE_UNMANAGED`,
+`WORKSPACE_MANAGED`,
 `WORKSPACE_ROOT_CONFLICT`, `RECOVERY_REQUIRED`, `GENERATION_MISMATCH`, `LEASE_UNKNOWN`,
 `LEASE_MISMATCH`, `LEASE_EXPIRED`, `PATH_UNSAFE`, `UNSUPPORTED_METADATA`, `PLAN_MISMATCH`,
 `BLOB_MISSING`, `BLOB_CORRUPT`, `DISK_FULL`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`,
-`OPERATION_UNKNOWN`, `CANCELLED`, `INTERNAL`.
+`OPERATION_UNKNOWN`, `CANCELLED`, `INTERNAL`, `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`,
+`MANIFEST_MISMATCH`, `STORE_CORRUPT`.
+
+Structured details are additive and ignored by old clients:
+`REPLICA_POOL_EXHAUSTED` carries `{holders:[{replicaId,owner,operationId,since}],maxReplicas}`,
+`RECOVERY_REQUIRED` carries `{replicaId?}`, `MANIFEST_MISMATCH` and `GENERATION_MISMATCH` carry
+`{replicaId,expected,actual}`, and `REPLICA_UNKNOWN` names the replica.
 
 `retryable` is advice, never an instruction to replay a mutation.
 
 ## 11. Idempotency and unknown outcomes
 
-- `operationId` correlates a lease request with its holder; it is not a mutation idempotency key.
+- `operationId` correlates a lease/claim request with its holder; it is not a mutation idempotency key.
 - Repeating a mutation while its transaction or job is still present is refused as
   `WORKSPACE_BUSY`; this version does not keep a general operation-result cache.
 - No exactly-once guarantee exists for process execution: there is a window between spawn and the
@@ -374,15 +647,20 @@ Codes: `INVALID_FRAME`, `INVALID_REQUEST`, `NOT_INITIALIZED`, `UNSUPPORTED_PROTO
 | manifest entries | 500 000 | reject the transaction |
 | streams per session | 32 | reject |
 | spool per stream | 8 MiB | block or truncate per job policy |
-| lease TTL | 300 000 ms | advisory; lease lives with its connection |
+| lease/claim TTL | 300 000 ms | advisory; the claim lives with its connection |
+| replicas per workspace | 4 default, 16 cap | `maxReplicas`, oldest idle derived replicas evicted |
+| derived replica idle age | 168 h | eviction policy in `pool.json` |
+| store GC grace age | 7 days | delete only unreferenced, old objects |
 | operation record TTL | 24 h | prune |
 
 ## 13. Conformance
 
 Conformance is executable. The agent suite is `cargo test --manifest-path agent/Cargo.toml`; the
 controller suite is `npm test` with `FLEET_AGENT_BIN` pointing at the built agent binary. Together
-they cover framing, handshake, workspaces, leases, sync, recovery, execution and artifacts against
-the real agent (see `docs/test-coverage.md`).
+they cover framing, handshake, workspaces, the legacy lease, claims and the replica pool, store
+publish/GC, sync modes, recovery/liveness, execution and artifacts against the real agent (see
+`docs/test-coverage.md`). A 1.1 controller MUST keep passing against the replica-pool agent; that
+compatibility is itself a gate, not a best effort.
 
 `protocol/fixtures/handshake.json` is a readable example of the frame sequence; it is not yet
 consumed by a data-driven runner. A language-agnostic fixture runner is future work, not a claim.

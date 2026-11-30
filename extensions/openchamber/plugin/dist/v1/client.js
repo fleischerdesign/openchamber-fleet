@@ -12,10 +12,14 @@ export class AgentClient {
     streams = new Map();
     nextId = 1;
     closed = false;
+    collectStderr;
+    stderrChunks = [];
+    stderrBytes = 0;
     info;
-    constructor(transport, info) {
+    constructor(transport, info, collectStderr = false) {
         this.transport = transport;
         this.info = info;
+        this.collectStderr = collectStderr;
         this.transport.stdout.on('data', (chunk) => this.onData(chunk));
         this.transport.stdout.on('end', () => {
             if (this.closed)
@@ -33,8 +37,24 @@ export class AgentClient {
             }
             catch { /* already gone */ }
         });
-        this.transport.stderr.on('data', (chunk) => { if (process.env.FLEET_DEBUG)
-            process.stderr.write(chunk); });
+        this.transport.stderr.on('data', (chunk) => {
+            if (process.env.FLEET_DEBUG)
+                process.stderr.write(chunk);
+            if (!this.collectStderr || this.stderrBytes >= 1024)
+                return;
+            const part = chunk.subarray(0, 1024 - this.stderrBytes);
+            this.stderrChunks.push(part);
+            this.stderrBytes += part.length;
+        });
+    }
+    /** Transport stderr, capped and stripped of control characters. */
+    stderrSummary() {
+        return Buffer.concat(this.stderrChunks)
+            .toString('utf8')
+            .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, ' ')
+            .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
     }
     static async connect(transport, options = {}) {
         const provisional = new AgentClient(transport, {
@@ -42,12 +62,25 @@ export class AgentClient {
             agent: { version: 'unknown', installationId: '', os: '', arch: '' },
             capabilities: {},
             limits: { maxControl: 0, maxData: 0, maxStreams: 0 },
-        });
-        const result = (await provisional.request('session.initialize', {
-            protocol: { major: 1, minor: 1 },
-            client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
-            capabilities: options.capabilities ?? [],
-        }, options.timeoutMs ?? 15_000));
+        }, true);
+        let result;
+        try {
+            result = (await provisional.request('session.initialize', {
+                protocol: { major: 1, minor: 1 },
+                client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
+                capabilities: options.capabilities ?? [],
+            }, options.timeoutMs ?? 15_000));
+        }
+        catch (error) {
+            if (error instanceof AgentError && error.code === 'INVALID_FRAME') {
+                const detail = provisional.stderrSummary();
+                provisional.close();
+                if (detail !== '') {
+                    throw new AgentError('INVALID_FRAME', `agent connection failed: ${detail}`, error.retryable, error.details);
+                }
+            }
+            throw error;
+        }
         if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor < 1) {
             throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide protocol 1.1');
         }
@@ -236,7 +269,10 @@ export class AgentClient {
             clearTimeout(pending.timer);
             if (message.error) {
                 const error = message.error;
-                pending.reject(new AgentError(error.code ?? 'INTERNAL', error.message ?? 'agent error', error.retryable === true));
+                const details = error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)
+                    ? error.data
+                    : {};
+                pending.reject(new AgentError(error.code ?? 'INTERNAL', error.message ?? 'agent error', error.retryable === true, details));
             }
             else {
                 pending.resolve(message.result);

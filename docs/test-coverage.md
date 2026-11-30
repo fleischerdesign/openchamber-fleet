@@ -26,7 +26,55 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Disconnect cancels the process group | EXEC-07 | `test/v1/protocol.test.js`, `agent/src/exec.rs` |
 | Credit-controlled streams | EXEC-06 | `session.rs` pump tests |
 | Artifact stream and digest | ART-01, ART-02 | `session.rs`, `test/v1/protocol.test.js` |
-| Controller end-to-end | CTL-02, CTL-04 | `test/v1/protocol.test.js` |
+| Controller end-to-end | CTL-02, CTL-04 | `test/v1/protocol.test.js`, `test/v1/pool.test.js` |
+| Manifest digest path-byte order | CTL-01 | `test/unit/workspace.test.js`, `test/v1/pool.test.js` |
+| One claim across sync+exec, supplied-claim lifecycle | CTL-05 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| True concurrency across two sessions | CTL-06 | `test/v1/pool.test.js` |
+| Affinity and preview target | CTL-07 | `test/v1/pool.test.js` |
+| Desired-state plan token and invalidation | CTL-08 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Background preparation order and pin failure | CTL-13 | `test/unit/background.test.js` |
+| Pin TTL, unpin after start/failure/cancel/shutdown, supervisor fallback unpin | CTL-14 | `test/unit/background.test.js`, `test/unit/supervisor.test.js` |
+| Exhaustion backoff, 10-minute window, cancel during backoff, no retry for other errors | CTL-15 | `test/unit/supervisor.test.js` |
+| GC references, pins, journals, shared lock | CTL-16 | `agent/src/store.rs` tests, `test/v1/pool.test.js` |
+| Scratch upload/download through the unmanaged open | CTL-17 | `test/v1/pool.test.js` |
+| Host pool policy defaults, caps, rejection and legacy inheritance | HOST-12 | `test/unit/config.test.js` |
+| Host pool policy reaches `replica.claim` and the supervisor request | HOST-12 | `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
+| Reflink-or-copy: bytes, mode, distinct inode, blob integrity, monotonic mtime | SYNC-24 | `agent/src/sync.rs` tests |
+| Transport stderr in an initialize failure | PROTO-08 | `test/unit/client.test.js` |
+| GC duration parsing, dry-run default, CLI flags, pool summary and status shape | CTL-19 | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
+| Replica addressing, ambiguous read, stale replica 0, old agent | CTL-20 | `test/v1/pool.test.js` |
+| Never-idle derived creation, background never pin/publication | CTL-21 | `test/v1/pool.test.js`, `test/v1/pin-lifecycle.test.js`, `test/v1/legacy-state.test.js` |
+| Baseline recovery, store completion, adopt and old-agent upgrade | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
+| Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` |
+| Scratch state migration and CLI scratch fetch | CTL-24 | `test/v1/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
+| Supervisor protocol-1 lock/discovery coexistence | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
+| Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
+| Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
+| Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Never snapshot materialization and ghost deletion | CTL-29 | `test/v1/pin-lifecycle.test.js` |
+| Stale-baseline content hashing | CTL-30 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` |
+| Protocol-1 drain handover | CTL-31 | `test/unit/supervised.test.js` |
+| Running job actual replica and output schemas | CTL-32 | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
+| Old-agent explicit replica, unpin logging, lowered-cap visibility, read guarantees | CTL-33 | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs` |
+| Commit hashing without a baseline, corrupt stat rebuild, corrupt authoritative files | CTL-34 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
+| Metadata-only adoption and generation/manifest pair | CTL-35 | `test/v1/pin-lifecycle.test.js`, `agent/src/sync.rs` |
+| Never materialization exclude filtering | CTL-36 | `test/v1/pin-lifecycle.test.js` |
+| Deepest-first delete ordering | CTL-37 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
+| Drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
+| Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
+| Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Adopted-workspace foreground never, verifyOnly and SYNC_REQUIRED | CTL-42 | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
+| Trash reclamation and failed-state-rename undo leaving other candidates intact | POOL-13 | `agent/src/pool.rs` tests |
+| Plain exec verifies/restores the committed manifest without a sync policy | EXEC-11 | `test/v1/legacy-state.test.js` |
+| Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
+| Damaged replicas remain selectable and heal; corrupt c0 manifest is STORE_CORRUPT when reached | CTL-43 | `agent/src/pool.rs` tests |
+| verifyOnly drift with a missing blob is STORE_CORRUPT; with the blob it repairs | CTL-44 | `test/v1/legacy-state.test.js` |
+| Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
+| Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| Pool exhaustion holders, no retry | CTL-12 | `test/v1/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
 | Plugin surface | — | `test/unit/plugin.test.js` |
@@ -68,15 +116,32 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Boolean false is an opt-out, not consent | CLI-04 | `test/unit/cli.test.js` |
 | Ownership is rechecked before the remote start | HOST-11 | `src/v1/operations.ts`, `src/supervisor/core.ts` |
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
+| Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
+| Stale c0 skipped by pool; explicit/no-alternative recovery; legacy lease unchanged | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
+| Claim-time eviction of idle derived replicas only; held/0 survive; untracked removed | POOL-05 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| Legacy lease maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
+| Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |
+| Pool policy persistence | POOL-08 | `agent/src/pool.rs` test |
+| Manifest publish/load/corrupt fallback | STORE-01 | `agent/src/store.rs` tests |
+| GC references, pins, journals, shared lock | STORE-02…STORE-04 | `agent/src/store.rs` tests |
+| Legacy manifest backfill | STORE-05 | `agent/src/store.rs` test |
+| Begin modes: noop, known, entries | SYNC-19 | `agent/src/session.rs` test |
+| Drift detection and repair, stat cache | SYNC-20, SYNC-21 | `agent/src/pool.rs`, `agent/src/stat.rs` tests |
+| Monotonic apply mtimes | SYNC-22 | `agent/src/pool.rs` test |
+| Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
+| Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
+| Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
+| Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
+| Old controller against the replica-pool agent | compatibility gate | `test/v1/*.test.js` with `FLEET_AGENT_BIN` |
 
 ## Planned (the failure suite)
 
 | IDs | Why not yet |
 |---|---|
-| WS-02, WS-05, WS-06 | Need a spawn-kill harness for the journal and a permission test |
-| SYNC-09 | Two controllers mutating one workspace |
+| WS-06 | Need a permission test |
+| SYNC-09 | Two controllers mutating one replica (claim contention covers the selection side) |
 | EXEC-05, EXEC-08 | Environment isolation test, crash-unknown |
-| ART-03, CTL-01, CTL-03 | Artifact refusals, digest parity fixture, SSH argv unit test |
+| ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
 
 ## Rule

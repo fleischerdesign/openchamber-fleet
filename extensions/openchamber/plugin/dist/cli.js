@@ -2,12 +2,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compileExcludes, configPaths, defaultWorkspaceName, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, } from './config.js';
+import { parseDurationMs } from './duration.js';
+import { poolSummary } from './status.js';
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
+import { processOwner, supportsReplicaPool } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
-import { connectSsh, downloadFile, execCommand, recoverWorkspace, status, syncWorkspace, uploadFile, } from './v1/operations.js';
+import { connectSsh, downloadFile, execCommand, openWorkspaceReadOnly, poolStatus, recoverWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
 const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch']);
 export async function main(argv) {
     try {
@@ -22,6 +25,7 @@ export async function main(argv) {
             case 'doctor': return await cmdDoctor(parsed);
             case 'status': return await cmdStatus(parsed);
             case 'recover': return await cmdRecover(parsed);
+            case 'gc': return await cmdGc(parsed);
             case 'sync': return await cmdSync(parsed);
             case 'run': return await cmdRun(parsed);
             case 'exec': return await cmdExec(parsed);
@@ -50,6 +54,9 @@ export async function main(argv) {
 }
 function flagSet(flags, name) {
     return flags.get(name) === true;
+}
+function hostPolicy(host) {
+    return { maxReplicas: host.maxReplicas, idleMs: host.replicaIdleHours * 3_600_000 };
 }
 function parse(argv) {
     const positional = [];
@@ -257,12 +264,82 @@ async function cmdStatus(parsed) {
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
         const info = await status(client, config.name, host.root);
+        const supported = supportsReplicaPool(client);
+        let pool = null;
+        if (supported) {
+            try {
+                await openWorkspaceReadOnly(client, config.name, host.root);
+            }
+            catch {
+                // Pool detail is optional; the status itself is still valid.
+            }
+            try {
+                pool = await poolStatus(client, config.name, host.root);
+            }
+            catch {
+                // Never fail status because replica.list failed.
+            }
+        }
+        const summary = poolSummary({ supported, pool });
         if (flagSet(parsed.flags, 'json')) {
-            process.stdout.write(JSON.stringify(info, null, 2) + '\n');
+            process.stdout.write(JSON.stringify({
+                ...info,
+                poolSupported: summary.supported,
+                maxReplicas: summary.maxReplicas,
+                idleMs: summary.idleMs,
+                replicas: summary.replicas,
+                store: summary.store,
+            }, null, 2) + '\n');
         }
         else {
             process.stdout.write(`${workspaceLabel(config)}: generation ${info.generation} ${info.manifestDigest}${info.recovery ? ' RECOVERY' : ''}\n`);
+            if (summary.supported && summary.label !== '')
+                process.stdout.write(`pool: ${summary.label}\n`);
         }
+    }
+    finally {
+        client.close();
+    }
+}
+async function cmdGc(parsed) {
+    if (parsed.positional.length > 0) {
+        throw new FleetError('usage', `fleet gc does not take positional arguments: ${parsed.positional.join(' ')}`);
+    }
+    const applyFlag = parsed.flags.get('apply');
+    if (applyFlag !== undefined && applyFlag !== true) {
+        throw new FleetError('usage', '--apply is a boolean flag; it is never a fallback to dry-run');
+    }
+    const dryRun = applyFlag !== true;
+    const minAgeFlag = parsed.flags.get('min-age');
+    let minAgeMs;
+    if (minAgeFlag !== undefined) {
+        if (typeof minAgeFlag !== 'string' || minAgeFlag.length === 0) {
+            throw new FleetError('usage', '--min-age needs a duration value such as 30m, 1h or 7d');
+        }
+        try {
+            minAgeMs = parseDurationMs(minAgeFlag);
+        }
+        catch (error) {
+            throw new FleetError('usage', error instanceof Error ? error.message : String(error));
+        }
+    }
+    const config = configOf(parsed.flags);
+    const host = hostOf(config, parsed.flags, 'workspace');
+    const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+    try {
+        const result = await storeGc(client, {
+            workspaceId: config.name,
+            dryRun,
+            ...(minAgeMs === undefined ? {} : { minAgeMs }),
+        });
+        if (flagSet(parsed.flags, 'json')) {
+            process.stdout.write(JSON.stringify({ dryRun, minAgeMs: minAgeMs ?? null, ...result }, null, 2) + '\n');
+            return;
+        }
+        const label = dryRun ? 'would delete' : 'deleted';
+        process.stdout.write(`${workspaceLabel(config)}@${host.alias}: ${label} ${result.deletedBlobs} blob(s), ${result.deletedBytes} byte(s), ${result.deletedManifests} manifest(s)\n`);
+        if (result.skipped)
+            process.stdout.write(`skipped: ${result.reason ?? 'the store is locked'}\n`);
     }
     finally {
         client.close();
@@ -336,6 +413,8 @@ async function cmdSync(parsed) {
             excludes,
             mode: plan ? 'plan' : 'apply',
             adopt: flagSet(parsed.flags, 'adopt'),
+            owner: processOwner(),
+            ...hostPolicy(host),
             ...(typeof tokenFlag === 'string' ? { planToken: tokenFlag } : {}),
         });
         process.stdout.write(`plan ${result.changes.length} change(s) ${result.planDigest}\n`);
@@ -367,6 +446,15 @@ function envOf(flags) {
 function timeoutMsOf(flags) {
     const timeout = flags.get('timeout');
     return typeof timeout === 'string' ? Number(timeout) * 1000 : undefined;
+}
+function replicaIdOf(flags) {
+    const value = flags.get('replica');
+    if (value === undefined)
+        return undefined;
+    if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+        throw new FleetError('usage', '--replica needs a non-negative integer');
+    }
+    return Number(value);
 }
 async function cmdRun(parsed) {
     const planFlag = parsed.flags.get('plan');
@@ -422,7 +510,10 @@ async function cmdRun(parsed) {
                 cwd: typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined,
                 env: envOf(parsed.flags),
                 timeoutMs: timeoutMsOf(parsed.flags),
-            }).then((exec) => ({ state: exec.state, sync: null, exec }))
+                owner: processOwner(),
+                ...hostPolicy(host),
+                unmanaged: true,
+            }).then((exec) => ({ state: exec.state, sync: null, exec, replicaId: exec.replicaId }))
             : await runWorkspace(client, config, host, {
                 argv,
                 cwd: typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined,
@@ -430,6 +521,8 @@ async function cmdRun(parsed) {
                 timeoutMs: timeoutMsOf(parsed.flags),
                 sync,
                 excludes: additions,
+                owner: processOwner(),
+                ...hostPolicy(host),
             });
         if (flagSet(parsed.flags, 'json')) {
             process.stdout.write(`${JSON.stringify({
@@ -437,6 +530,7 @@ async function cmdRun(parsed) {
                 state: result.state,
                 sync: result.sync,
                 jobId: result.exec?.jobId ?? null,
+                replicaId: result.replicaId ?? result.exec?.replicaId ?? null,
                 exitCode: result.exec?.exitCode ?? null,
                 signal: result.exec?.signal ?? null,
             }, null, 2)}\n`);
@@ -452,6 +546,8 @@ async function cmdRun(parsed) {
         else if (result.exec) {
             process.stdout.write(result.exec.stdout);
             process.stderr.write(result.exec.stderr);
+            if (result.replicaId !== undefined)
+                process.stderr.write(`replica ${result.replicaId}\n`);
         }
         if (result.state === 'sync-required') {
             process.exitCode = 6;
@@ -510,11 +606,23 @@ async function cmdExec(parsed) {
             cwd,
             env,
             timeoutMs,
+            owner: processOwner(),
+            ...hostPolicy(host),
+            unmanaged: flagSet(parsed.flags, 'scratch'),
         });
         process.stdout.write(result.stdout);
         process.stderr.write(result.stderr);
+        if (result.replicaId !== undefined)
+            process.stderr.write(`replica ${result.replicaId}\n`);
         if (flagSet(parsed.flags, 'json')) {
-            process.stdout.write(JSON.stringify({ jobId: result.jobId, state: result.state, exitCode: result.exitCode }, null, 2) + '\n');
+            process.stdout.write(JSON.stringify({
+                jobId: result.jobId,
+                replicaId: result.replicaId ?? null,
+                generation: result.generation ?? null,
+                manifestDigest: result.manifestDigest ?? null,
+                state: result.state,
+                exitCode: result.exitCode,
+            }, null, 2) + '\n');
         }
         process.exitCode = result.exitCode ?? 1;
     }
@@ -531,6 +639,7 @@ async function cmdFetch(parsed) {
     const artifact = parsed.rest[0] ?? parsed.positional[0];
     if (!artifact)
         throw new FleetError('usage', 'fetch needs an artifact path');
+    const replicaId = replicaIdOf(parsed.flags);
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
         const result = await downloadFile(client, {
@@ -539,8 +648,10 @@ async function cmdFetch(parsed) {
             path: artifact,
             dest: path.join(dest, path.basename(artifact)),
             overwrite: flagSet(parsed.flags, 'overwrite'),
+            unmanaged: flagSet(parsed.flags, 'scratch'),
+            ...(replicaId === undefined ? {} : { replicaId }),
         });
-        process.stdout.write(`fetched ${result.file} (${result.bytes} bytes) ${result.digest}\n`);
+        process.stdout.write(`fetched ${result.file} (${result.bytes} bytes) ${result.digest}${result.replicaId === undefined ? '' : ` from replica ${result.replicaId}`}\n`);
     }
     finally {
         client.close();
@@ -568,6 +679,7 @@ async function cmdUpload(parsed) {
             path: remote,
             source: path.resolve(source),
             overwrite: flagSet(parsed.flags, 'overwrite'),
+            unmanaged: true,
         });
         process.stdout.write(`uploaded ${source} -> ${remote} (${result.bytes} bytes) ${result.digest}\n`);
     }
@@ -581,6 +693,7 @@ async function cmdDownload(parsed) {
     if (!remote || typeof dest !== 'string') {
         throw new FleetError('usage', 'download needs <remote-path> and --dest <local-path>');
     }
+    const replicaId = replicaIdOf(parsed.flags);
     const config = executionConfigOf(parsed.flags);
     const host = hostOf(config, parsed.flags, 'transfer');
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
@@ -591,8 +704,10 @@ async function cmdDownload(parsed) {
             path: remote,
             dest: path.resolve(dest),
             overwrite: flagSet(parsed.flags, 'overwrite'),
+            unmanaged: flagSet(parsed.flags, 'scratch'),
+            ...(replicaId === undefined ? {} : { replicaId }),
         });
-        process.stdout.write(`downloaded ${remote} -> ${result.file} (${result.bytes} bytes) ${result.digest}\n`);
+        process.stdout.write(`downloaded ${remote} -> ${result.file} (${result.bytes} bytes) ${result.digest}${result.replicaId === undefined ? '' : ` from replica ${result.replicaId}`}\n`);
     }
     finally {
         client.close();
@@ -611,13 +726,14 @@ function printHelp() {
         '  fleet hosts [--tag a,b] [--json]',
         '  fleet status --host <alias> [--json]',
         '  fleet recover --host <alias> [--abort] [--json]',
+        '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
         '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt]',
         '  fleet run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
         '            [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>',
         '  fleet exec --host <alias> [--cwd P] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>',
-        '  fleet fetch --host <alias> --dest <dir> [--overwrite] [--scratch] -- <path>',
+        '  fleet fetch --host <alias> --dest <dir> [--replica N] [--overwrite] [--scratch] -- <path>',
         '  fleet upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]',
-        '  fleet download <remote-path> --host <alias> --dest <local-path> [--scratch] [--overwrite]',
+        '  fleet download <remote-path> --host <alias> --dest <local-path> [--replica N] [--scratch] [--overwrite]',
         '  all commands accept --config-dir <dir>; --scratch uses a private remote-only session space',
         '',
     ].join('\n'));

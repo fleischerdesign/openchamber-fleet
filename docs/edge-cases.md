@@ -13,16 +13,17 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | PROTO-04 | Major version mismatch is `UNSUPPORTED_PROTOCOL` and closes | `session::tests::version_mismatch_closes` |
 | PROTO-05 | A required capability the agent lacks is `UNSUPPORTED_CAPABILITY` | handshake fixtures |
 | PROTO-06 | Control frames are bounded at 1 MiB, data at 1 MiB | `frame::tests::rejects_oversize_control` |
+| PROTO-08 | A transport that ends during initialize reports sanitized stderr in `INVALID_FRAME` | `test/unit/client.test.js` |
 
 ## Workspace and leases
 
 | ID | Statement | Test |
 |---|---|---|
 | WS-01 | The root guard refuses `/`, system directories, the home and short paths | `workspace::resolve_root` (unit) |
-| WS-02 | An existing unmanaged root is refused without `adopt` | planned |
-| WS-03 | A second lease is `WORKSPACE_BUSY`; the kernel releases a dead lease | planned (two-process test) |
+| WS-02 | An existing unmanaged root is refused with `WORKSPACE_UNMANAGED` without `adopt` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
+| WS-03 | A second lease/claim is `WORKSPACE_BUSY` or selects another replica; the kernel releases a dead claim | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
 | WS-04 | Generation mismatch is refused at `begin` and `exec.start` | `sync::tests::generation_mismatch_is_refused` |
-| WS-05 | A journal makes the workspace `RECOVERY` and blocks leases | planned |
+| WS-05 | A journal with a free claim is STALE/RECOVERY; a held journal is SYNCING and does not block derived replicas | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
 | WS-06 | Workspace state is `0700`, files `0600` | planned |
 
 ## Synchronization
@@ -37,8 +38,9 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SYNC-06 | A blob is verified against its digest before commit | `sync::tests` (planned corrupt case) |
 | SYNC-07 | A commit with a wrong plan digest is `PLAN_MISMATCH` | planned |
 | SYNC-08 | A crash during apply leaves `RECOVERY`, never a marked generation | `test/v1/failure.test.js` |
-| SYNC-09 | Two controllers cannot mutate one workspace | planned (two-process test) |
+| SYNC-09 | Two controllers cannot mutate one replica; different replicas proceed in parallel | `agent/src/pool.rs` claim contention tests, `test/v1/failure.test.js` |
 | SYNC-10 | Symlinks are recreated, never followed | planned (agent test) |
+| SYNC-24 | A replica file is reflinked or copied, never hardlinked; bytes, mode and monotonic mtime match | `agent/src/sync.rs` tests |
 
 ## Execution
 
@@ -52,6 +54,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | EXEC-06 | Output is credit-controlled with a bounded spool | `session` pump test |
 | EXEC-07 | A connection loss cancels its jobs | `test/v1/protocol.test.js` |
 | EXEC-08 | A crash leaves `unknown`, never a guessed outcome | planned (failure suite) |
+| EXEC-11 | Policy materialization (`never`, background and foreground) applies the excludes; a plain `fleet_exec` takes no source or policy, verifies and may restore the last committed managed manifest, so a deleted managed file is restored; a changed exclude takes effect on the next sync or `never` run, not on a plain exec | `test/v1/legacy-state.test.js` (`a plain exec restores a deleted managed file without a sync policy`); `test/v1/pin-lifecycle.test.js` (`excluded local files stay local and are removed from the materialized manifest`, `a foreground never run applies the current policy before exec`) |
 
 ## Artifacts
 
@@ -65,10 +68,53 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 
 | ID | Statement | Test |
 |---|---|---|
-| CTL-01 | The manifest digest matches the agent's encoding | planned (parity fixture) |
+| CTL-01 | The manifest digest sorts entries by path bytes exactly like the agent | `test/unit/workspace.test.js`, `test/v1/pool.test.js` |
 | CTL-02 | The controller scans the source, never the replica | `test/v1/protocol.test.js` |
 | CTL-03 | SSH argv is fixed and the agent path is validated | planned (unit) |
-| CTL-04 | Sync, exec and fetch work against the real agent | `test/v1/protocol.test.js` |
+| CTL-04 | Sync, exec and fetch work against the real agent | `test/v1/protocol.test.js`, `test/v1/pool.test.js` |
+| CTL-05 | One claim is held across sync and execution; a supplied claim is never opened, claimed or released by sync | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-06 | Two sessions sync and execute concurrently in one workspace without waiting | `test/v1/pool.test.js` |
+| CTL-07 | Claim affinity reuses the same owner's replica; preview targets the affinity replica | `test/v1/pool.test.js` |
+| CTL-08 | The plan token binds desired state, survives a different replica and is invalidated by source/policy changes | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-09 | `sync.begin` noop/known/entries modes skip work correctly | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-10 | Unmanaged scratch executes without a claim; managed exec still needs one | `test/v1/pool.test.js` |
+| CTL-11 | An old agent keeps the legacy lease sync+exec path | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| CTL-12 | Pool exhaustion is not retried and exposes `details.holders` | `test/v1/pool.test.js` |
+| CTL-13 | Background preparation uses one claim in the order commit → pin → release; a pin failure prevents the job | `test/unit/background.test.js` |
+| CTL-14 | The manifest pin survives a supervisor crash until its TTL and is released after start, start failure, queued cancellation, shutdown and the retry deadline | `test/unit/supervisor.test.js`, `test/unit/background.test.js` |
+| CTL-15 | Only `REPLICA_POOL_EXHAUSTED` is requeued, with 1/2/4 s backoff capped at 30 s; the 10-minute window fails with holders, and cancellation during backoff cancels and unpins | `test/unit/supervisor.test.js` |
+| CTL-16 | GC keeps every pinned, replica, journal and transaction-reference file and skips while a sync holds the store lock | `agent/src/store.rs` tests, `test/v1/pool.test.js` |
+| CTL-17 | Scratch upload/download use the unmanaged open and a claim-less exec; managed transfers keep the managed path | `test/v1/pool.test.js` |
+| CTL-18 | A path excluded but present locally stays out of every remote replica by design; a command must not require it | `docs/config.md` (policy statement) |
+| CTL-19 | GC defaults to a dry run, accepts a duration grace age, reports pool status additively and never fails status when `replica.list` fails | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
+| CTL-20 | A read names one replica; no id with more than one replica is `REPLICA_REQUIRED`, a stale replica 0 never blocks a healthy replica, and old agents read replica 0 | `test/v1/pool.test.js` |
+| CTL-21 | `sync:"never"` and foreground exec never create an empty derived replica; a background never job pins the current published snapshot or fails preparation | `test/v1/pool.test.js`, `test/v1/pin-lifecycle.test.js`, `test/v1/legacy-state.test.js` |
+| CTL-22 | A missing file or stale stat baseline repairs from the store without an applying journal; adopt and old-agent state publish a complete store; unique blobs are uploaded even when no path changes | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` tests, `agent/src/sync.rs` tests |
+| CTL-23 | `store.pin`/`unpin`/`gc` work on a fresh connection and unpin real pins on cancel, shutdown and retry deadline | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` tests |
+| CTL-24 | Old managed scratch state converts once for the same scratch id/root; non-scratch state stays managed; CLI `fetch --scratch` works | `test/v1/legacy-state.test.js`, `agent/src/session.rs` tests, `test/unit/cli.test.js` |
+| CTL-25 | A live protocol-1 supervisor is left in place and gets no new work; a dead one is replaced by protocol 2; its jobs are not interrupted | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
+| CTL-26 | Cancellation during a start attempt wins over exhaustion; the job becomes cancelled and the pin is released | `test/unit/supervisor.test.js` |
+| CTL-27 | Materialization sends the preparing sync policy, so excluded previously managed paths are not deleted | `test/unit/operations.test.js`, `test/unit/background.test.js` |
+| CTL-28 | A failed claim release stays unreleased and is retried; a failed release does not mask the operation; the CLI owner is stable and a probe does not make a free replica look busy | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
+| CTL-29 | A background `sync:"never"` pins a committed snapshot and materializes exactly that managed set on the claimed replica, deleting old managed ghosts and keeping untracked files | `test/v1/pin-lifecycle.test.js` |
+| CTL-30 | A missing or stale stat baseline re-verifies regular files by content hash; a trusted baseline stays on ino/size/mtime/ctime and does not hash | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` tests |
+| CTL-31 | A live protocol-1 supervisor is asked to drain once, runs no new jobs, and its jobs are never interrupted; protocol 2 is unchanged | `test/unit/supervised.test.js` |
+| CTL-32 | A running background job exposes the actual replica from `exec.start`, not the preparation replica; output schemas match background/foreground results | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
+| CTL-33 | An old agent rejects an explicit non-zero replica; a failed best-effort unpin is logged; a lowered `maxReplicas` still lists existing replicas; reads make no multi-file snapshot promise | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs`, `docs/adr/0008-replica-pool.md` |
+| CTL-34 | A changed sync without a trusted stat baseline hashes unchanged managed files and repairs same-size rewrites before capture; a corrupt stat cache rebuilds, while corrupt state/manifest/journal stays `STORE_CORRUPT` | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` tests |
+| CTL-35 | Equal content/mode/link with different source mtimes is an empty plan that adopts the desired manifest at the same generation without rewriting files; real content/mode/type/link changes bump the generation | `test/v1/pin-lifecycle.test.js`, `agent/src/sync.rs` tests |
+| CTL-36 | A `sync:"never"` materialization filters currently excluded entries out of the managed manifest and never writes or deletes them; the run manifest is the pin minus excludes | `test/v1/pin-lifecycle.test.js` |
+| CTL-37 | Deletes run deepest-first, so a managed parent directory whose last child is removed disappears | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` tests |
+| CTL-38 | A failed protocol-1 drain write is retried on the next observation instead of being marked done | `test/unit/supervised.test.js` |
+| CTL-39 | A supplied `syncPolicy` materializes on every pool claim, including the pinned replica and foreground `sync:"never"`; an empty legacy digest skips materialization without sending an empty expected digest | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
+| CTL-40 | A corrupt or stale stat cache never wipes a derived replica or its untracked files; authoritative state/manifest/journal corruption still wipes | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| POOL-12 | Idle eviction is opportunistic at claim time, never a timer; the sweep is bounded, non-blocking, best-effort, and skips held replicas and replica 0 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| CTL-41 | A claim racing an idle sweep rechecks state `(dev, ino)`, optional root identity and optional content; changed content re-enumerates once, a swept slot is skipped and never claimed as an empty replacement, and candidate acquire never recreates a missing state/root | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| CTL-42 | Foreground `never` on an old-agent adopted workspace uses `verifyOnly`, succeeds without a complete store, and reports `SYNC_REQUIRED` for an unpublished filtered manifest without touching excluded files | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
+| POOL-13 | Leftover eviction trash is reclaimed by later sweeps; a failed state rename undoes the root rename, the sweep returns success, and other candidates are left intact for a later sweep | `pool::tests::a_failed_state_rename_undoes_the_root_rename_and_keeps_other_candidates`, `pool::tests::a_sweep_reclaims_leftover_trash` |
+| CTL-43 | A damaged but existing replica stays a candidate: a corrupt derived state or missing, non-directory or symlinked root is wiped and claimed, and a missing replica 0 root stays claimable for `prefer:0`, `maxReplicas:1` and `createDerived:false`; when selection reaches a corrupt replica 0, the claim returns `STORE_CORRUPT` and does not continue to the next candidate | `agent/src/pool.rs` tests |
+| CTL-44 | `verifyOnly` drift with a missing store blob is `STORE_CORRUPT` (with or without a stat baseline); with the blob present the tree is repaired and executes at the same generation | `test/v1/legacy-state.test.js` |
+| POOL-14 | Idle time counts from the last recorded claim or release; an agent killed before recording its release leaves the claim time, so eviction can come sooner than a full idle period after the job ended; a dropped SSH connection ends in EOF and records the release normally | `agent/src/pool.rs` release/idle code path |
 
 ## Context, transfers and read-only operations
 
@@ -93,6 +139,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | HOST-04 | An explicit empty allowlist denies every operation | `test/unit/config.test.js` |
 | HOST-02 | Invalid host operation names are refused | `test/unit/config.test.js` |
 | HOST-03 | An idle supervisor of another version is replaced; a busy one defers | `test/unit/health.test.js` |
+| HOST-12 | Pool policy defaults to 4/168, accepts 16/8760, rejects out-of-range values and reaches claims | `test/unit/config.test.js`, `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
 
 ## Host selection
 
@@ -128,6 +175,36 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | JOB-05 | Closing the agent session kills the remote process group | `test/v1/protocol.test.js` |
 | JOB-06 | Without the service the plugin falls back to the runtime-bound path | `test/unit/supervised.test.js` |
 | JOB-07 | The spool is `0700`/`0600` and carries no environment in job records | `test/unit/job-store.test.js` |
+
+## Replica pool, claims and store
+
+| ID | Statement | Test |
+|---|---|---|
+| POOL-01 | A contended replica is skipped for another free replica; no claim waits | `pool::tests::contention_moves_to_another_replica_and_affinity_reuses_it` |
+| POOL-02 | Exhaustion returns `REPLICA_POOL_EXHAUSTED` with holders and maxReplicas | `pool::tests::exhaustion_reports_holders`, `session::tests::replica_pool_exhaustion_has_structured_holders` |
+| POOL-03 | A free replica last used by the same owner is reused before MRU order | `pool::tests::contention_moves_to_another_replica_and_affinity_reuses_it` |
+| POOL-04 | A stale replica 0 is skipped by pool claims; a derived replica is created or reused, and a stale derived replica heals on claim | `pool::tests::stale_replica_zero_requires_recovery_but_derived_replica_heals` |
+| POOL-10 | Explicit `prefer:0` and `maxReplicas:1` return `RECOVERY_REQUIRED` with `replicaId:0` while c0 is stale, never a substitute | same test |
+| POOL-11 | Legacy `workspace.lease` still claims replica 0 and returns `RECOVERY_REQUIRED` while it is stale | same test, `test/v1/failure.test.js` |
+| POOL-05 | Claim-time eviction removes only free, idle, Fleet-created replicas `k>=1`; replica 0 and held replicas survive; release refreshes idleness; untracked files go with the tree | `pool::tests::claim_start_sweep_evicts_an_idle_derived_replica`, `test/v1/pool.test.js` |
+| POOL-06 | `workspace.lease` maps to replica 0 on `lease.lock` and returns a claimId | `pool::tests::legacy_claim_maps_to_replica_zero`, `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| POOL-07 | `replica.list` is read-only and reports FREE/HELD/SYNCING/STALE | `pool::tests::list_is_read_only_and_reports_syncing_stale` |
+| POOL-08 | Pool policy (`maxReplicas`, idle) round-trips through `pool.json` | `pool::tests::materialized_pool_policy_round_trips` |
+| POOL-09 | A claim covers sync plus exec and rejects a second concurrent job | `session::tests::replica_pool_wire_modes_and_legacy_lease`, `test/v1/protocol.test.js` EXEC-09 |
+| STORE-01 | A manifest is published only with all blobs and is verified on load; corrupt/missing falls back | `store::tests::published_manifest_loads_and_corrupt_is_ignored` |
+| STORE-02 | GC protects replica manifests, journals and pins; deletes only old unreferenced files | `store::tests::gc_protects_referenced_blobs_and_manifests`, `store::tests::gc_protects_journals_and_pins` |
+| STORE-03 | GC skips while a sync holds the shared store lock | `store::tests::gc_skips_while_a_sync_holds_the_shared_lock` |
+| STORE-04 | Dry-run reports without deleting; grace age is overridable | `store::tests::dry_run_reports_without_deleting` |
+| STORE-05 | Replica 0's legacy manifest is backfilled only when every blob exists | `store::tests::backfill_requires_every_blob` |
+| SYNC-19 | `sync.begin` returns `noop`, `known` or `entries` and seeds known transactions | `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| SYNC-20 | Drift is detected by lstat and repaired from the store without hashing | `pool::tests::verify_repairs_drifted_file_from_store`, `stat::tests` |
+| SYNC-21 | The stat cache records no directory mtimes and is strict about ctime/ino/size | `stat::tests::capture_and_verify_detects_changes` |
+| WS-14 | A journal with a held claim is SYNCING; the same journal with a free claim is STALE/RECOVERY | `pool::tests::list_is_read_only_and_reports_syncing_stale`, `test/v1/failure.test.js` |
+| SYNC-22 | Apply never copies controller mtimes and a repaired file's mtime stays above the previous watermark | `pool::tests::repair_keeps_mtime_monotonic` |
+| SYNC-23 | `sync.previewBegin.replicaId` previews the selected replica's committed manifest; missing derived replica is `REPLICA_UNKNOWN`; preview writes nothing | `session::tests::preview_can_target_a_derived_replica` |
+| WS-15 | `workspace.open {unmanaged:true}` creates only a private root with no state/manifest/journal; transfer and claim-less exec work there; managed open is `WORKSPACE_UNMANAGED`; unmanaged open of a managed workspace is `WORKSPACE_MANAGED` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
+| EXEC-10 | `exec.start` under a claim checks the manifest and verifies the replica; legacy lease keeps old behavior | `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| XFR-08 | `artifact.open`/`transfer.get` resolve an optional `replicaId`; an unknown id is `REPLICA_UNKNOWN` | `session::tests::replica_pool_wire_modes_and_legacy_lease` (artifact), shared root resolver for transfer |
 
 ## Recovery, failure, performance
 

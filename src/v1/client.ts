@@ -49,11 +49,15 @@ export class AgentClient {
   private readonly streams = new Map<number, IncomingStream>();
   private nextId = 1;
   private closed = false;
+  private readonly collectStderr: boolean;
+  private stderrChunks: Buffer[] = [];
+  private stderrBytes = 0;
   readonly info: AgentInfo;
 
-  private constructor(transport: AgentTransport, info: AgentInfo) {
+  private constructor(transport: AgentTransport, info: AgentInfo, collectStderr = false) {
     this.transport = transport;
     this.info = info;
+    this.collectStderr = collectStderr;
     this.transport.stdout.on('data', (chunk: Buffer) => this.onData(chunk));
     this.transport.stdout.on('end', () => {
       if (this.closed) return;
@@ -66,7 +70,23 @@ export class AgentClient {
       this.failAll(new AgentError('INVALID_FRAME', `agent connection closed: ${error.message}`));
       try { this.transport.kill(); } catch { /* already gone */ }
     });
-    this.transport.stderr.on('data', (chunk: Buffer) => { if (process.env.FLEET_DEBUG) process.stderr.write(chunk); });
+    this.transport.stderr.on('data', (chunk: Buffer) => {
+      if (process.env.FLEET_DEBUG) process.stderr.write(chunk);
+      if (!this.collectStderr || this.stderrBytes >= 1024) return;
+      const part = chunk.subarray(0, 1024 - this.stderrBytes);
+      this.stderrChunks.push(part);
+      this.stderrBytes += part.length;
+    });
+  }
+
+  /** Transport stderr, capped and stripped of control characters. */
+  private stderrSummary(): string {
+    return Buffer.concat(this.stderrChunks)
+      .toString('utf8')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, ' ')
+      .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   static async connect(transport: AgentTransport, options: { capabilities?: string[]; timeoutMs?: number } = {}): Promise<AgentClient> {
@@ -75,12 +95,24 @@ export class AgentClient {
       agent: { version: 'unknown', installationId: '', os: '', arch: '' },
       capabilities: {},
       limits: { maxControl: 0, maxData: 0, maxStreams: 0 },
-    });
-    const result = (await provisional.request('session.initialize', {
-      protocol: { major: 1, minor: 1 },
-      client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
-      capabilities: options.capabilities ?? [],
-    }, options.timeoutMs ?? 15_000)) as AgentInfo;
+    }, true);
+    let result: AgentInfo;
+    try {
+      result = (await provisional.request('session.initialize', {
+        protocol: { major: 1, minor: 1 },
+        client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
+        capabilities: options.capabilities ?? [],
+      }, options.timeoutMs ?? 15_000)) as AgentInfo;
+    } catch (error) {
+      if (error instanceof AgentError && error.code === 'INVALID_FRAME') {
+        const detail = provisional.stderrSummary();
+        provisional.close();
+        if (detail !== '') {
+          throw new AgentError('INVALID_FRAME', `agent connection failed: ${detail}`, error.retryable, error.details);
+        }
+      }
+      throw error;
+    }
     if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor < 1) {
       throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide protocol 1.1');
     }
@@ -267,8 +299,16 @@ export class AgentClient {
       this.pending.delete(String(message.id));
       clearTimeout(pending.timer);
       if (message.error) {
-        const error = message.error as { code?: string; message?: string; retryable?: boolean };
-        pending.reject(new AgentError(error.code ?? 'INTERNAL', error.message ?? 'agent error', error.retryable === true));
+        const error = message.error as { code?: string; message?: string; retryable?: boolean; data?: unknown };
+        const details = error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)
+          ? error.data as Record<string, unknown>
+          : {};
+        pending.reject(new AgentError(
+          error.code ?? 'INTERNAL',
+          error.message ?? 'agent error',
+          error.retryable === true,
+          details,
+        ));
       } else {
         pending.resolve(message.result);
       }

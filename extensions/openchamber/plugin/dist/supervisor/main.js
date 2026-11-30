@@ -2,12 +2,12 @@
 import crypto from 'node:crypto';
 import { JobStore } from '../jobs/store.js';
 import { configuredStateRoot, readServiceHeartbeat } from '../jobs/paths.js';
-import { currentBootTime, lockActive } from '../jobs/health.js';
+import { currentBootTime, lockActive, readLiveSupervisor } from '../jobs/health.js';
 import { SUPERVISOR_PROTOCOL } from '../jobs/protocol.js';
 import { SupervisorCore } from './core.js';
 const SERVICE_FRESH_MS = 30_000;
 const DEFAULT_IDLE_MS = 90_000;
-function acquireLock(store, lock, now) {
+export function acquireLock(store, lock, now) {
     if (store.createLock(lock))
         return true;
     const existing = store.readLock();
@@ -44,6 +44,11 @@ export async function runSupervisor() {
         startedAt,
         bootTime,
     };
+    const foreign = readLiveSupervisor(store, startedAt);
+    if (foreign !== null && foreign.protocol !== SUPERVISOR_PROTOCOL) {
+        store.log(`live protocol-${foreign.protocol} supervisor ${foreign.pid}; refusing to start`);
+        return;
+    }
     if (!acquireLock(store, lock, startedAt))
         return;
     store.log(`started instance ${instance} (pid ${process.pid})`);

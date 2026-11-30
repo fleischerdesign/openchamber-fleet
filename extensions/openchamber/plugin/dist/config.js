@@ -12,13 +12,17 @@ import path from 'node:path';
 import { FleetError } from './errors.js';
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
 const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
-const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags']);
+const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
-const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'tags', 'allow']);
+const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours']);
 const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'excludes', 'env', 'shell']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
+export const DEFAULT_MAX_REPLICAS = 4;
+export const MAX_REPLICAS_CAP = 16;
+export const DEFAULT_REPLICA_IDLE_HOURS = 168;
+export const MAX_REPLICA_IDLE_HOURS = 8760;
 export function workspaceLabel(config) {
     return config.label ?? config.name;
 }
@@ -152,6 +156,8 @@ export function loadHostsOnlyConfig(directory = process.cwd(), options = {}) {
             root: defaultRemoteRoot(alias),
             tags: entry.tags ?? [],
             ...(entry.allow === undefined ? {} : { allow: entry.allow }),
+            maxReplicas: entry.maxReplicas ?? DEFAULT_MAX_REPLICAS,
+            replicaIdleHours: entry.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS,
         };
     }
     return {
@@ -329,6 +335,12 @@ export function initProjectConfig(cwd, options) {
                     // A legacy file has no policy. Reusing an existing alias keeps the
                     // shared allowlist instead of silently widening it.
                     ...(entry?.allow === undefined ? {} : { allow: [...entry.allow] }),
+                    ...(entry?.maxReplicas === undefined && legacyHost.maxReplicas === DEFAULT_MAX_REPLICAS
+                        ? {}
+                        : { maxReplicas: entry?.maxReplicas ?? legacyHost.maxReplicas }),
+                    ...(entry?.replicaIdleHours === undefined && legacyHost.replicaIdleHours === DEFAULT_REPLICA_IDLE_HOURS
+                        ? {}
+                        : { replicaIdleHours: entry?.replicaIdleHours ?? legacyHost.replicaIdleHours }),
                 };
                 if (!entry) {
                     registryHosts[legacyAlias] = merged;
@@ -540,6 +552,8 @@ function loadSplitConfig(paths) {
             root,
             tags: entry.tags ?? [],
             ...(entry.allow === undefined ? {} : { allow: entry.allow }),
+            maxReplicas: entry.maxReplicas ?? DEFAULT_MAX_REPLICAS,
+            replicaIdleHours: entry.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS,
         };
     }
     return {
@@ -598,6 +612,12 @@ function loadLegacyConfig(file, options = {}, allowConflict = false) {
             });
         }
         const allow = registered?.allow;
+        const maxReplicas = entry.maxReplicas === undefined
+            ? registered?.maxReplicas ?? DEFAULT_MAX_REPLICAS
+            : requireMaxReplicas(entry.maxReplicas, `hosts.${alias}.maxReplicas`);
+        const replicaIdleHours = entry.replicaIdleHours === undefined
+            ? registered?.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS
+            : requireReplicaIdleHours(entry.replicaIdleHours, `hosts.${alias}.replicaIdleHours`);
         hosts[alias] = {
             alias,
             ssh,
@@ -605,6 +625,8 @@ function loadLegacyConfig(file, options = {}, allowConflict = false) {
             root,
             tags,
             ...(allow === undefined ? {} : { allow: [...allow] }),
+            maxReplicas,
+            replicaIdleHours,
         };
     }
     return {
@@ -656,6 +678,12 @@ function parseHostRegistry(value, file) {
         const port = entry.port === undefined ? undefined : requirePort(entry.port, `hosts.${alias}.port`);
         const tags = readTags(entry.tags, `hosts.${alias}.tags`);
         const allow = readAllow(entry.allow, `hosts.${alias}.allow`);
+        const maxReplicas = entry.maxReplicas === undefined
+            ? undefined
+            : requireMaxReplicas(entry.maxReplicas, `hosts.${alias}.maxReplicas`);
+        const replicaIdleHours = entry.replicaIdleHours === undefined
+            ? undefined
+            : requireReplicaIdleHours(entry.replicaIdleHours, `hosts.${alias}.replicaIdleHours`);
         hosts[alias] = {
             ssh,
             ...(port === undefined ? {} : { port }),
@@ -663,6 +691,8 @@ function parseHostRegistry(value, file) {
             // An explicit empty array denies every operation; an absent key keeps the
             // compatibility default of allowing all operations.
             ...(allow === undefined ? {} : { allow }),
+            ...(maxReplicas === undefined ? {} : { maxReplicas }),
+            ...(replicaIdleHours === undefined ? {} : { replicaIdleHours }),
         };
     }
     if (Object.keys(hosts).length === 0) {
@@ -788,6 +818,8 @@ function documentsFromConfig(config, paths, sourceFile) {
             ...(host.port === 22 ? {} : { port: host.port }),
             ...(host.tags.length === 0 ? {} : { tags: [...host.tags] }),
             ...(host.allow === undefined ? {} : { allow: [...host.allow] }),
+            ...(host.maxReplicas === DEFAULT_MAX_REPLICAS ? {} : { maxReplicas: host.maxReplicas }),
+            ...(host.replicaIdleHours === DEFAULT_REPLICA_IDLE_HOURS ? {} : { replicaIdleHours: host.replicaIdleHours }),
         };
         if (host.root !== defaultRemoteRoot(config.name))
             roots[alias] = host.root;
@@ -930,6 +962,18 @@ function requireString(value, key, where) {
 function requirePort(value, where) {
     if (!Number.isInteger(value) || value < 1 || value > 65535) {
         throw new FleetError('config-invalid', `${where} must be an integer between 1 and 65535`);
+    }
+    return value;
+}
+function requireMaxReplicas(value, where) {
+    if (!Number.isInteger(value) || value < 1 || value > MAX_REPLICAS_CAP) {
+        throw new FleetError('config-invalid', `${where} must be an integer between 1 and ${MAX_REPLICAS_CAP}`);
+    }
+    return value;
+}
+function requireReplicaIdleHours(value, where) {
+    if (!Number.isInteger(value) || value < 1 || value > MAX_REPLICA_IDLE_HOURS) {
+        throw new FleetError('config-invalid', `${where} must be an integer between 1 and ${MAX_REPLICA_IDLE_HOURS}`);
     }
     return value;
 }

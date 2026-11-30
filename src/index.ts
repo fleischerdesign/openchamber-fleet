@@ -28,12 +28,14 @@ export type {
 export { FleetError, friendlyErrorMessage } from './errors.js';
 export { hostViews, selectHost } from './hosts.js';
 export type { HostQuery, HostView } from './hosts.js';
-export { runWorkspace, syncForRun } from './run.js';
-export type { RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
+export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
+export type { PreparedBackgroundRun, RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
 export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
 export { AgentClient } from './v1/client.js';
 export type { AgentInfo, CollectOptions } from './v1/client.js';
+export { acquireClaim, processOwner, supportsReplicaPool } from './v1/claim.js';
+export type { ClaimOptions, ReplicaClaim } from './v1/claim.js';
 export { AgentError, exitCodeFor } from './v1/errors.js';
 export {
   artifactTarget,
@@ -42,13 +44,20 @@ export {
   connectSsh,
   execCommand,
   fetchArtifact,
+  ensureReplica,
   inspectRecovery,
   localDigest,
   openWorkspace,
+  openWorkspaceUnmanaged,
+  pinManifest,
+  poolStatus,
   recoverWorkspace,
+  resolveReadReplica,
   startExecCommand,
   status,
+  storeGc,
   syncWorkspace,
+  unpinManifest,
 } from './v1/operations.js';
 export type {
   ExecHandle,
@@ -59,8 +68,14 @@ export type {
   FetchProgress,
   FetchResult,
   Host,
+  MaterializedClaim,
+  PinInfo,
   RecoveryInfo,
+  ReplicaInfo,
+  ReplicaPoolInfo,
+  StoreGcResult,
   SyncOptions,
+  SyncPolicy,
   SyncProgress,
   SyncSummary,
   WorkspaceInfo,

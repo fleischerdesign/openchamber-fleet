@@ -52,7 +52,7 @@ describe('OpenChamber extension package', () => {
       session: { get: async () => ({ location: { directory: process.cwd() } }), synthetic: async () => ({}) },
     });
     try {
-      assert.equal(tools.length, 12);
+      assert.equal(tools.length, 13);
       assert.ok(tools.some((tool) => tool.name === 'fleet_exec' && tool.output));
     } finally {
       await cleanup();

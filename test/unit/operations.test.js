@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -87,31 +88,22 @@ describe('transfer path policy', () => {
 describe('plan approval binding', () => {
   const baseToken = {
     workspaceId: 'workspace',
-    source: '/local/source',
     root: '/replica',
-    generation: 4,
-    excludes: ['.git'],
-    planDigest: 'sha256:plan',
-    changes: [{ action: 'update', path: 'src/app.txt' }],
-    needed: ['sha256:blob'],
+    excludes: ['.git', 'target/'],
     hostIdentity: 'u@host:22',
-    agentIdentity: 'agent-1',
-    sourceDigest: 'sha256:source',
-    resolvedRoot: '/srv/replica',
-    baseManifestDigest: 'sha256:base',
-    baseState: 'READY',
+    desiredManifestDigest: 'sha256:desired',
   };
 
-  test('binds host, agent, source content and the plan', () => {
+  test('binds host, root, policy and desired state', () => {
     const token = syncPlanToken(baseToken);
+    assert.match(token, /^fleet-plan-v2:/);
     assert.notEqual(syncPlanToken({ ...baseToken, hostIdentity: 'u@other:22' }), token);
-    assert.notEqual(syncPlanToken({ ...baseToken, agentIdentity: 'agent-2' }), token);
-    assert.notEqual(syncPlanToken({ ...baseToken, sourceDigest: 'sha256:other' }), token);
-    assert.notEqual(syncPlanToken({ ...baseToken, generation: 5 }), token);
-    assert.notEqual(syncPlanToken({ ...baseToken, resolvedRoot: '/srv/other' }), token);
-    assert.notEqual(syncPlanToken({ ...baseToken, baseManifestDigest: 'sha256:other-base' }), token);
-    assert.notEqual(syncPlanToken({ ...baseToken, baseState: 'ABSENT' }), token);
-    assert.equal(syncPlanToken({ ...baseToken, needed: ['sha256:different-cache-state'] }), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, workspaceId: 'other' }), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, root: '/srv/other' }), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, desiredManifestDigest: 'sha256:other' }), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, excludes: ['.git'] }), token);
+    // Policy order and duplicates do not change the desired state.
+    assert.equal(syncPlanToken({ ...baseToken, excludes: ['target/', '.git', '.git'] }), token);
   });
 });
 
@@ -154,47 +146,33 @@ describe('read-only planning', () => {
     assert.equal(methods.includes('sync.begin'), false);
   });
 
-  test('a token from one resolved root is stale for another root', async () => {
-    const source = path.join(base, 'root-token-source');
+  test('a token for another desired state is stale before any open', async () => {
+    const source = path.join(base, 'token-source');
     fs.mkdirSync(source);
-    let resolved = '/replica-a';
-    let sequence = 0;
     const calls = [];
     const client = {
       info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
-      request: async (method, params) => {
-        calls.push([method, params]);
-        if (method === 'sync.previewBegin') {
-          sequence += 1;
-          return { txnId: `preview-${sequence}`, generation: 0, state: 'ABSENT', root: resolved, manifestDigest: 'sha256:base' };
-        }
-        if (method === 'sync.previewEntries') return { accepted: true };
-        if (method === 'sync.previewPlan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
-        if (method === 'sync.previewPage') return { items: [], total: 0, offset: 0 };
-        if (method === 'sync.previewEnd') return { ok: true };
-        if (method === 'workspace.open') return { generation: 0, manifestDigest: 'sha256:base', recovery: false, root: resolved, state: 'ABSENT' };
+      request: async (method) => {
+        calls.push(method);
         throw new Error(`unexpected ${method}`);
       },
       close: () => {},
     };
-    const planned = await syncWorkspace(client, { matches: () => false }, {
+    const token = syncPlanToken({
       workspaceId: 'root-token',
-      source,
       root: '/configured-root',
       excludes: [],
-      mode: 'plan',
+      desiredManifestDigest: 'sha256:a-different-desired-state',
     });
-    resolved = '/replica-b';
-    const before = calls.filter(([method]) => method === 'workspace.open').length;
     await assert.rejects(syncWorkspace(client, { matches: () => false }, {
       workspaceId: 'root-token',
       source,
       root: '/configured-root',
       excludes: [],
       mode: 'apply',
-      planToken: planned.planToken,
+      planToken: token,
     }), (error) => error.code === 'PLAN_STALE');
-    assert.equal(calls.filter(([method]) => method === 'workspace.open').length, before);
+    assert.deepEqual(calls, []);
   });
 
   test('a stale apply is refused before workspace.open can provision', async () => {
@@ -224,6 +202,251 @@ describe('read-only planning', () => {
       planToken: 'sha256:not-the-plan',
     }), (error) => error.code === 'PLAN_STALE');
     assert.equal(calls.some(([method]) => method === 'workspace.open'), false);
+  });
+});
+
+describe('supplied claim lifecycle', () => {
+  function claim() {
+    return {
+      id: 'claim-1',
+      replicaId: 1,
+      root: '/replica',
+      generation: 0,
+      manifestDigest: '',
+      created: false,
+      verified: false,
+      legacy: false,
+      synced: false,
+      markSynced(generation, manifestDigest) {
+        this.generation = generation;
+        this.manifestDigest = manifestDigest;
+        this.synced = true;
+      },
+      async release() {
+        throw new Error('a supplied claim must not be released by sync');
+      },
+    };
+  }
+
+  test('does not open, claim or release when a claim is supplied', async () => {
+    const source = path.join(base, 'supplied-claim-source');
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, 'file.txt'), 'payload');
+    const calls = [];
+    const active = claim();
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { txnId: 'txn-1', mode: 'entries' };
+        if (method === 'sync.entries') return { accepted: true };
+        if (method === 'sync.plan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.planPage') return { items: [], more: false };
+        if (method === 'sync.commit') return { generation: 1, manifestDigest: 'sha256:committed' };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    const result = await syncWorkspace(client, { matches: () => false }, {
+      workspaceId: 'supplied',
+      source,
+      root: '/replica',
+      excludes: [],
+      mode: 'apply',
+      claim: active,
+    });
+    assert.equal(result.mode, 'entries');
+    assert.equal(result.replicaId, 1);
+    assert.equal(result.manifestDigest, 'sha256:committed');
+    assert.equal(active.synced, true);
+    assert.equal(active.generation, 1);
+    const methods = calls.map(([method]) => method);
+    assert.equal(methods.includes('workspace.open'), false);
+    assert.equal(methods.includes('workspace.lease'), false);
+    assert.equal(methods.includes('replica.claim'), false);
+    assert.equal(methods.includes('workspace.release'), false);
+    assert.equal(methods.includes('replica.release'), false);
+    const begin = calls.find(([method]) => method === 'sync.begin')[1];
+    assert.equal(begin.claimId, 'claim-1');
+    assert.equal(begin.leaseId, undefined);
+    assert.equal(begin.verifyOnly, undefined);
+    assert.equal(typeof begin.desiredManifestDigest, 'string');
+    for (const method of ['sync.entries', 'sync.plan', 'sync.planPage', 'sync.commit']) {
+      const entry = calls.find(([name]) => name === method);
+      assert.equal(entry[1].claimId, 'claim-1', method);
+    }
+  });
+
+  test('noop begin creates no transaction and marks the claim synced', async () => {
+    const source = path.join(base, 'supplied-noop-source');
+    fs.mkdirSync(source);
+    const active = claim();
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test-agent' } },
+      request: async (method) => {
+        calls.push(method);
+        if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:current' };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    const result = await syncWorkspace(client, { matches: () => false }, {
+      workspaceId: 'supplied-noop',
+      source,
+      root: '/replica',
+      excludes: [],
+      mode: 'apply',
+      claim: active,
+    });
+    assert.equal(result.mode, 'noop');
+    assert.equal(result.generation, 4);
+    assert.equal(result.manifestDigest, 'sha256:current');
+    assert.deepEqual(calls, ['sync.begin']);
+    assert.equal(active.synced, true);
+    assert.equal(active.generation, 4);
+  });
+
+  test('known begin skips entries and commits through the same plan path', async () => {
+    const source = path.join(base, 'supplied-known-source');
+    fs.mkdirSync(source);
+    const active = claim();
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { txnId: 'txn-known', mode: 'known' };
+        if (method === 'sync.plan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.planPage') return { items: [], more: false };
+        if (method === 'sync.commit') return { generation: 2, manifestDigest: 'sha256:known' };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    const result = await syncWorkspace(client, { matches: () => false }, {
+      workspaceId: 'supplied-known',
+      source,
+      root: '/replica',
+      excludes: [],
+      mode: 'apply',
+      claim: active,
+    });
+    assert.equal(result.mode, 'known');
+    const methods = calls.map(([method]) => method);
+    assert.equal(methods.includes('sync.entries'), false);
+    assert.equal(methods.includes('blob.put'), false);
+    assert.equal(result.manifestDigest, 'sha256:known');
+  });
+});
+
+describe('ensureReplica', () => {
+  function claim(overrides = {}) {
+    return {
+      id: 'claim-ensure',
+      replicaId: 1,
+      root: '/replica',
+      generation: 3,
+      manifestDigest: 'sha256:current',
+      created: false,
+      verified: false,
+      legacy: false,
+      synced: false,
+      markSynced(generation, manifestDigest) {
+        this.generation = generation;
+        this.manifestDigest = manifestDigest;
+        this.synced = true;
+      },
+      async release() {
+        throw new Error('ensureReplica must not release');
+      },
+      ...overrides,
+    };
+  }
+
+  test('noop marks the claim without a transaction', async () => {
+    const calls = [];
+    const active = claim();
+    const client = {
+      request: async (method) => {
+        calls.push(method);
+        if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:desired' };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const materialized = await ensureReplica(client, active, 'sha256:desired');
+    assert.deepEqual(calls, ['sync.begin']);
+    assert.equal(materialized.generation, 4);
+    assert.equal(materialized.manifestDigest, 'sha256:desired');
+    assert.equal(active.generation, 4);
+    assert.equal(active.manifestDigest, 'sha256:desired');
+    assert.equal(active.synced, true);
+  });
+
+  test('sends the preparing sync policy with the desired manifest', async () => {
+    const calls = [];
+    const active = claim();
+    const client = {
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:desired' };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const policy = { excludes: ['secret/'], preserve: [], deleteManaged: true };
+    await ensureReplica(client, active, 'sha256:desired', policy);
+    assert.deepEqual(calls[0][1].policy, policy);
+    assert.equal(calls[0][1].verifyOnly, true);
+  });
+
+  test('known plans and commits from the store', async () => {
+    const calls = [];
+    const active = claim();
+    const client = {
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { mode: 'known', txnId: 'txn-known' };
+        if (method === 'sync.plan') return { planDigest: 'sha256:plan' };
+        if (method === 'sync.commit') return { generation: 5, manifestDigest: 'sha256:desired' };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const materialized = await ensureReplica(client, active, 'sha256:desired');
+    const methods = calls.map(([method]) => method);
+    assert.deepEqual(methods, ['sync.begin', 'sync.plan', 'sync.commit']);
+    assert.equal(materialized.generation, 5);
+    assert.equal(materialized.manifestDigest, 'sha256:desired');
+    assert.equal(calls[1][1].claimId, 'claim-ensure');
+    assert.equal(calls[2][1].claimId, 'claim-ensure');
+    assert.equal(active.generation, 5);
+    assert.equal(active.manifestDigest, 'sha256:desired');
+    assert.equal(active.synced, true);
+  });
+
+  test('entries mode is SYNC_REQUIRED and aborts its transaction', async () => {
+    const calls = [];
+    const active = claim();
+    const client = {
+      request: async (method) => {
+        calls.push(method);
+        if (method === 'sync.begin') return { mode: 'entries', txnId: 'txn-entries' };
+        if (method === 'sync.abort') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    await assert.rejects(
+      ensureReplica(client, active, 'sha256:missing'),
+      (error) => error.code === 'SYNC_REQUIRED' && error.details.replicaId === 1,
+    );
+    assert.deepEqual(calls, ['sync.begin', 'sync.abort']);
+    assert.equal(active.synced, false);
+  });
+
+  test('a legacy claim has no store materialization path', async () => {
+    await assert.rejects(
+      ensureReplica({ request: async () => { throw new Error('must not call'); } }, claim({ legacy: true }), 'sha256:x'),
+      (error) => error.code === 'INVALID_REQUEST',
+    );
   });
 });
 
@@ -281,5 +504,176 @@ describe('exec failure cleanup', () => {
     await assert.rejects(handle.result, /stream failed/);
     assert.ok(calls.indexOf('exec.cancel') >= 0);
     assert.ok(calls.indexOf('exec.cancel') < calls.indexOf('workspace.release'));
+  });
+});
+
+describe('claim policy', () => {
+  test('maxReplicas and idleMs reach replica.claim', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'replica.claim') {
+          return {
+            claimId: 'claim-1',
+            replicaId: 1,
+            root: '/replica',
+            generation: 3,
+            manifestDigest: 'sha256:m',
+            created: false,
+            verified: false,
+          };
+        }
+        if (method === 'replica.release') return { released: true };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const claim = await acquireClaim(client, {
+      workspaceId: 'policy',
+      root: '/replica',
+      owner: 'session:policy',
+      maxReplicas: 12,
+      idleMs: 3_600_000,
+    });
+    const params = calls.find(([method]) => method === 'replica.claim')[1];
+    assert.equal(params.maxReplicas, 12);
+    assert.equal(params.idleMs, 3_600_000);
+    await claim.release();
+  });
+});
+
+describe('claim release and owner', () => {
+  function poolClient(releaseError) {
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'replica.claim') {
+          return {
+            claimId: 'claim-release',
+            replicaId: 1,
+            root: '/replica',
+            generation: 1,
+            manifestDigest: 'sha256:m',
+            created: false,
+            verified: false,
+          };
+        }
+        if (method === 'replica.release') {
+          if (releaseError !== undefined) throw releaseError;
+          return { released: true };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    return { calls, client };
+  }
+
+  test('a failed release stays unreleased and is retried on the next call', async () => {
+    const { calls, client } = poolClient(new Error('claim still owns a job'));
+    const claim = await acquireClaim(client, { workspaceId: 'release', root: '/replica' });
+    await claim.release();
+    await claim.release();
+    assert.equal(calls.filter(([method]) => method === 'replica.release').length, 2);
+  });
+
+  test('a successful release is idempotent', async () => {
+    const { calls, client } = poolClient();
+    const claim = await acquireClaim(client, { workspaceId: 'release', root: '/replica' });
+    await claim.release();
+    await claim.release();
+    assert.equal(calls.filter(([method]) => method === 'replica.release').length, 1);
+  });
+
+  test('the CLI owner is stable across invocations', () => {
+    assert.equal(processOwner(), processOwner());
+    assert.match(processOwner(), /^cli@[^:]+$/);
+  });
+});
+
+describe('exec materialization policy', () => {
+  function activeClaim(manifestDigest) {
+    return {
+      id: 'claim-exec-policy',
+      replicaId: 1,
+      root: '/replica',
+      generation: 3,
+      manifestDigest,
+      created: false,
+      verified: false,
+      legacy: false,
+      synced: false,
+      markSynced(generation, digest) {
+        this.generation = generation;
+        this.manifestDigest = digest;
+        this.synced = true;
+      },
+      async release() {},
+    };
+  }
+
+  const digest = `sha256:${'a'.repeat(64)}`;
+
+  function client(calls) {
+    return {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { mode: 'noop', generation: 3, manifestDigest: digest };
+        if (method === 'exec.start') return { jobId: 'job-policy', stdoutStream: 1, stderrStream: 2 };
+        if (method === 'exec.status') return { state: 'succeeded', exitCode: 0, signal: null };
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => Buffer.alloc(0),
+      close() {},
+    };
+  }
+
+  test('a supplied policy materializes even when the claim digest already matches', async () => {
+    const calls = [];
+    const handle = await startExecCommand(client(calls), {
+      workspaceId: 'policy',
+      root: '/replica',
+      argv: ['true'],
+      claim: activeClaim(digest),
+      expectedManifestDigest: digest,
+      syncPolicy: { excludes: ['.env'], preserve: [], deleteManaged: true },
+    });
+    await handle.result;
+    const begin = calls.find(([method]) => method === 'sync.begin');
+    assert.ok(begin, 'sync.begin must run for a supplied policy');
+    assert.deepEqual(begin[1].policy, { excludes: ['.env'], preserve: [], deleteManaged: true });
+    assert.equal(begin[1].desiredManifestDigest, digest);
+  });
+
+  test('without a policy the conditional materialization behavior is unchanged', async () => {
+    const calls = [];
+    const handle = await startExecCommand(client(calls), {
+      workspaceId: 'policy',
+      root: '/replica',
+      argv: ['true'],
+      claim: activeClaim(digest),
+      expectedManifestDigest: digest,
+    });
+    await handle.result;
+    assert.equal(calls.some(([method]) => method === 'sync.begin'), false);
+  });
+
+  test('an empty manifest digest skips materialization and is not sent to exec.start', async () => {
+    const calls = [];
+    const handle = await startExecCommand(client(calls), {
+      workspaceId: 'policy',
+      root: '/replica',
+      argv: ['true'],
+      claim: activeClaim(''),
+      syncPolicy: { excludes: ['.env'], preserve: [], deleteManaged: true },
+    });
+    await handle.result;
+    assert.equal(calls.some(([method]) => method === 'sync.begin'), false);
+    const start = calls.find(([method]) => method === 'exec.start');
+    assert.ok(start);
+    assert.equal(Object.hasOwn(start[1], 'expectedManifestDigest'), false);
   });
 });

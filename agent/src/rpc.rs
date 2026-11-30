@@ -35,6 +35,16 @@ pub fn error(id: &Value, code: &str, message: &str, retryable: bool) -> String {
     .to_string()
 }
 
+/// Error with structured details. Old clients ignore the additive `data` field.
+pub fn error_data(id: &Value, code: &str, message: &str, retryable: bool, data: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message, "retryable": retryable, "data": data }
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

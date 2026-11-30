@@ -30,17 +30,28 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-export function supervisorHealthy(record: SupervisorDiscovery | null, now = Date.now()): record is SupervisorDiscovery {
-  if (!record || record.protocol !== SUPERVISOR_PROTOCOL) return false;
+/** Any live supervisor, including protocol 1, which this build must coexist with. */
+export function supervisorAlive(record: SupervisorDiscovery | null, now = Date.now()): record is SupervisorDiscovery {
+  if (!record || (record.protocol !== 1 && record.protocol !== SUPERVISOR_PROTOCOL)) return false;
   if (!sameBoot(record.bootTime, currentBootTime(now))) return false;
   if (record.updatedAt > now + CLOCK_SKEW_MS) return false;
   if (now - record.updatedAt > HEARTBEAT_STALE_MS) return false;
   return pidAlive(record.pid);
 }
 
+/** A supervisor this build may submit work to. */
+export function supervisorHealthy(record: SupervisorDiscovery | null, now = Date.now()): record is SupervisorDiscovery {
+  return record !== null && record.protocol === SUPERVISOR_PROTOCOL && supervisorAlive(record, now);
+}
+
 export function readHealthySupervisor(store: JobStore, now = Date.now()): SupervisorDiscovery | null {
   const record = store.readSupervisor();
   return supervisorHealthy(record, now) ? record : null;
+}
+
+export function readLiveSupervisor(store: JobStore, now = Date.now()): SupervisorDiscovery | null {
+  const record = store.readSupervisor();
+  return supervisorAlive(record, now) ? record : null;
 }
 
 export type SupervisorVersionDecision = 'start' | 'reuse' | 'replace' | 'defer';
@@ -51,6 +62,7 @@ export function supervisorVersionDecision(
   version: string,
 ): SupervisorVersionDecision {
   if (!record) return 'start';
+  if (record.protocol !== SUPERVISOR_PROTOCOL) return 'defer';
   if (record.draining === true) return 'defer';
   if (record.version === version) return 'reuse';
   return (record.activeJobs ?? 0) > 0 ? 'defer' : 'replace';
@@ -58,7 +70,7 @@ export function supervisorVersionDecision(
 
 /** A lock without discovery is a supervisor that is still starting; do not spawn a second. */
 export function lockActive(lock: SupervisorLock | null, now = Date.now()): lock is SupervisorLock {
-  if (!lock || lock.protocol !== SUPERVISOR_PROTOCOL) return false;
+  if (!lock || (lock.protocol !== 1 && lock.protocol !== SUPERVISOR_PROTOCOL)) return false;
   if (!sameBoot(lock.bootTime, currentBootTime(now))) return false;
   return pidAlive(lock.pid);
 }

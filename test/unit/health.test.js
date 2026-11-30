@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { supervisorVersionDecision } from '../../dist/jobs/health.js';
+import { supervisorAlive, supervisorHealthy, lockActive, currentBootTime } from '../../dist/jobs/health.js';
 
 function record(overrides = {}) {
   return {
-    protocol: 1,
+    protocol: 2,
     version: '0.9.1',
     instance: 'instance',
     pid: 123,
@@ -35,4 +36,35 @@ test('a draining supervisor defers even when its version matches', () => {
 
 test('a missing supervisor starts one', () => {
   assert.equal(supervisorVersionDecision(null, '0.9.1'), 'start');
+});
+
+test('protocol 1 is structurally valid but is not admitted for new work', () => {
+  const live = record({
+    protocol: 1,
+    pid: process.pid,
+    bootTime: currentBootTime(),
+    updatedAt: Date.now(),
+  });
+  assert.equal(supervisorAlive(live), true);
+  assert.equal(supervisorHealthy(live), false);
+  assert.equal(supervisorVersionDecision(live, '0.9.1'), 'defer');
+
+  const dead = record({
+    protocol: 1,
+    pid: 2_147_483_647,
+    bootTime: currentBootTime(),
+    updatedAt: Date.now(),
+  });
+  assert.equal(supervisorAlive(dead), false);
+  assert.equal(lockActive(dead), false);
+
+  const lock = {
+    protocol: 1,
+    version: 'old',
+    instance: 'old',
+    pid: process.pid,
+    startedAt: 1,
+    bootTime: currentBootTime(),
+  };
+  assert.equal(lockActive(lock), true);
 });

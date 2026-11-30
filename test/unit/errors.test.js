@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { FleetError, friendlyErrorMessage } from '../../dist/errors.js';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError, exitCodeFor } from '../../dist/v1/errors.js';
 
 describe('friendly errors', () => {
   test('explains a busy workspace and a missing protocol match', () => {
@@ -23,4 +23,14 @@ describe('friendly errors', () => {
       /run `fleet init`/,
     );
   });
+});
+
+test('new agent error codes have stable exit codes', () => {
+  assert.equal(exitCodeFor('REPLICA_POOL_EXHAUSTED'), 5);
+  assert.equal(exitCodeFor('REPLICA_REQUIRED'), 6);
+  assert.equal(exitCodeFor('REPLICA_UNKNOWN'), 6);
+  assert.equal(exitCodeFor('MANIFEST_MISMATCH'), 6);
+  assert.equal(exitCodeFor('STORE_CORRUPT'), 6);
+  assert.equal(exitCodeFor('SYNC_REQUIRED'), 6);
+  assert.equal(exitCodeFor('WORKSPACE_MANAGED'), 6);
 });

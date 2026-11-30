@@ -86,6 +86,13 @@ export class FleetJobRegistry {
                 env: input.env,
                 timeoutMs: input.timeoutMs,
                 ...(input.expectedGeneration === undefined ? {} : { expectedGeneration: input.expectedGeneration }),
+                ...(input.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: input.expectedManifestDigest }),
+                ...(input.owner === undefined ? {} : { owner: input.owner }),
+                ...(input.preferReplica === undefined ? {} : { preferReplica: input.preferReplica }),
+                ...(input.maxReplicas === undefined ? {} : { maxReplicas: input.maxReplicas }),
+                ...(input.idleMs === undefined ? {} : { idleMs: input.idleMs }),
+                ...(input.syncPolicy === undefined ? {} : { syncPolicy: input.syncPolicy }),
+                ...(input.target === 'scratch' ? { unmanaged: true } : {}),
                 signal: startup.signal,
                 onProgress: input.onProgress,
             });
@@ -100,6 +107,7 @@ export class FleetJobRegistry {
         const record = {
             key,
             jobId: handle.jobId,
+            ...(handle.replicaId === undefined ? {} : { replicaId: handle.replicaId }),
             sessionID: input.sessionID,
             workspace: input.config.name,
             directory: this.ctx.location?.directory ?? input.config.dir,
@@ -235,6 +243,12 @@ export class FleetJobRegistry {
             return;
         active.finished = true;
         active.record.state = result.state;
+        if (result.replicaId !== undefined)
+            active.record.replicaId = result.replicaId;
+        if (result.generation !== undefined)
+            active.record.generation = result.generation;
+        if (result.manifestDigest !== undefined)
+            active.record.manifestDigest = result.manifestDigest;
         active.record.exitCode = result.exitCode;
         active.record.signal = result.signal;
         active.record.endedAt = result.endedAt ?? Date.now();

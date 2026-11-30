@@ -891,3 +891,80 @@ describe('host policy and checkout identity', () => {
     assert.equal(loadConfig(workspace, { configDir }).name, 'shared');
   });
 });
+
+describe('host replica pool policy (HOST-12)', () => {
+  test('legacy and registry hosts default to 4 replicas and 168 idle hours', () => {
+    const workspace = writeConfig({ name: 'pool-defaults', hosts: { node: { ssh: 'u@h' } } });
+    const legacy = loadConfig(workspace);
+    assert.equal(legacy.hosts.node.maxReplicas, 4);
+    assert.equal(legacy.hosts.node.replicaIdleHours, 168);
+
+    const configDir = fs.mkdtempSync(path.join(tmp, 'pool-defaults-config-'));
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { node: { ssh: 'u@h' } },
+    }));
+    const registry = loadHostsOnlyConfig(workspace, { configDir });
+    assert.equal(registry.hosts.node.maxReplicas, 4);
+    assert.equal(registry.hosts.node.replicaIdleHours, 168);
+  });
+
+  test('accepts the cap values for both keys', () => {
+    const workspace = writeConfig({
+      name: 'pool-caps',
+      hosts: { node: { ssh: 'u@h', maxReplicas: 16, replicaIdleHours: 8760 } },
+    });
+    const config = loadConfig(workspace);
+    assert.equal(config.hosts.node.maxReplicas, 16);
+    assert.equal(config.hosts.node.replicaIdleHours, 8760);
+  });
+
+  test('rejects out-of-range, zero, float and string values', () => {
+    for (const value of [17, 0, -1, 4.5, '4']) {
+      const workspace = writeConfig({ name: 'pool-bad', hosts: { node: { ssh: 'u@h', maxReplicas: value } } });
+      assert.throws(() => loadConfig(workspace), /maxReplicas must be an integer between 1 and 16/);
+    }
+    for (const value of [8761, 0, -1, 1.5, '168']) {
+      const workspace = writeConfig({ name: 'pool-bad-idle', hosts: { node: { ssh: 'u@h', replicaIdleHours: value } } });
+      assert.throws(() => loadConfig(workspace), /replicaIdleHours must be an integer between 1 and 8760/);
+    }
+  });
+
+  test('a legacy value overrides the registry default; a legacy default keeps the registry policy', () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'pool-legacy-config-'));
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { node: { ssh: 'u@h', maxReplicas: 8, replicaIdleHours: 24 } },
+    }));
+    const inherited = loadConfig(
+      writeConfig({ name: 'pool-legacy', hosts: { node: { ssh: 'u@h' } } }),
+      { configDir },
+    );
+    assert.equal(inherited.hosts.node.maxReplicas, 8);
+    assert.equal(inherited.hosts.node.replicaIdleHours, 24);
+
+    const explicit = loadConfig(
+      writeConfig({ name: 'pool-legacy-explicit', hosts: { node: { ssh: 'u@h', maxReplicas: 2, replicaIdleHours: 48 } } }),
+      { configDir },
+    );
+    assert.equal(explicit.hosts.node.maxReplicas, 2);
+    assert.equal(explicit.hosts.node.replicaIdleHours, 48);
+  });
+
+  test('a saved registry keeps a non-default policy', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'pool-save-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'pool-save-config-'));
+    const saved = saveConfigDocuments(workspace, {
+      version: 1,
+      hosts: { node: { ssh: 'u@h', maxReplicas: 12, replicaIdleHours: 72 } },
+    }, {
+      ...projectDraft({ name: 'pool-save' }),
+      hosts: ['node'],
+    }, { configDir });
+    assert.equal(saved.hosts.hosts.node.maxReplicas, 12);
+    assert.equal(saved.hosts.hosts.node.replicaIdleHours, 72);
+    const reloaded = loadConfig(workspace, { configDir });
+    assert.equal(reloaded.hosts.node.maxReplicas, 12);
+    assert.equal(reloaded.hosts.node.replicaIdleHours, 72);
+  });
+});

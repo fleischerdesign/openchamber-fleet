@@ -20,8 +20,9 @@ export function pidAlive(pid) {
         return error.code === 'EPERM';
     }
 }
-export function supervisorHealthy(record, now = Date.now()) {
-    if (!record || record.protocol !== SUPERVISOR_PROTOCOL)
+/** Any live supervisor, including protocol 1, which this build must coexist with. */
+export function supervisorAlive(record, now = Date.now()) {
+    if (!record || (record.protocol !== 1 && record.protocol !== SUPERVISOR_PROTOCOL))
         return false;
     if (!sameBoot(record.bootTime, currentBootTime(now)))
         return false;
@@ -31,14 +32,24 @@ export function supervisorHealthy(record, now = Date.now()) {
         return false;
     return pidAlive(record.pid);
 }
+/** A supervisor this build may submit work to. */
+export function supervisorHealthy(record, now = Date.now()) {
+    return record !== null && record.protocol === SUPERVISOR_PROTOCOL && supervisorAlive(record, now);
+}
 export function readHealthySupervisor(store, now = Date.now()) {
     const record = store.readSupervisor();
     return supervisorHealthy(record, now) ? record : null;
+}
+export function readLiveSupervisor(store, now = Date.now()) {
+    const record = store.readSupervisor();
+    return supervisorAlive(record, now) ? record : null;
 }
 /** Decide whether a healthy supervisor can serve this build, must wait, or may be retired. */
 export function supervisorVersionDecision(record, version) {
     if (!record)
         return 'start';
+    if (record.protocol !== SUPERVISOR_PROTOCOL)
+        return 'defer';
     if (record.draining === true)
         return 'defer';
     if (record.version === version)
@@ -47,7 +58,7 @@ export function supervisorVersionDecision(record, version) {
 }
 /** A lock without discovery is a supervisor that is still starting; do not spawn a second. */
 export function lockActive(lock, now = Date.now()) {
-    if (!lock || lock.protocol !== SUPERVISOR_PROTOCOL)
+    if (!lock || (lock.protocol !== 1 && lock.protocol !== SUPERVISOR_PROTOCOL))
         return false;
     if (!sameBoot(lock.bootTime, currentBootTime(now)))
         return false;

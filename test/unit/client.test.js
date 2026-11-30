@@ -31,6 +31,17 @@ function fakeTransport(maxData, minor = 1) {
         }));
       } else if (message.method === 'stream.end') {
         stdout.write(encodeControl({ jsonrpc: '2.0', id: message.id, result: { ok: true } }));
+      } else if (message.method === 'test.error') {
+        stdout.write(encodeControl({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: {
+            code: 'REPLICA_POOL_EXHAUSTED',
+            message: 'all replicas are claimed',
+            retryable: true,
+            data: { holders: [{ replicaId: 0, owner: 'other' }], maxReplicas: 1 },
+          },
+        }));
       }
     }
   });
@@ -55,6 +66,24 @@ describe('protocol minor', () => {
       (error) => error.code === 'UNSUPPORTED_PROTOCOL',
     );
     transport.kill();
+  });
+});
+
+describe('agent error details', () => {
+  test('keeps structured error data and retryability', async () => {
+    const transport = fakeTransport(4096);
+    const client = await AgentClient.connect(transport);
+    try {
+      await assert.rejects(client.request('test.error', {}), (error) => {
+        assert.equal(error.code, 'REPLICA_POOL_EXHAUSTED');
+        assert.equal(error.retryable, true);
+        assert.equal(error.details.maxReplicas, 1);
+        assert.equal(error.details.holders[0].replicaId, 0);
+        return true;
+      });
+    } finally {
+      client.close();
+    }
   });
 });
 
@@ -83,5 +112,32 @@ describe('negotiated data limit', () => {
     } finally {
       transport.kill();
     }
+  });
+});
+describe('transport diagnostics', () => {
+  test('a transport that ends during initialize reports sanitized stderr', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    stdin.on('data', () => {
+      stderr.write('\u001b[31mssh: connect to host 10.0.0.9 port 22: Connection timed out\u001b[0m\r\n');
+      setImmediate(() => stdout.end());
+    });
+    const transport = {
+      stdin,
+      stdout,
+      stderr,
+      kill() {
+        stdin.destroy();
+        stdout.destroy();
+        stderr.destroy();
+      },
+    };
+    await assert.rejects(AgentClient.connect(transport), (error) => {
+      assert.equal(error.code, 'INVALID_FRAME');
+      assert.match(error.message, /agent connection failed: ssh: connect to host 10\.0\.0\.9 port 22: Connection timed out/);
+      assert.doesNotMatch(error.message, /\u001b|\r/);
+      return true;
+    });
   });
 });

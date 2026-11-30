@@ -1,6 +1,6 @@
 /** Shared types and validation for detached Fleet jobs. */
 import crypto from 'node:crypto';
-export const SUPERVISOR_PROTOCOL = 1;
+export const SUPERVISOR_PROTOCOL = 2;
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -62,6 +62,13 @@ function isEnv(value) {
         return false;
     return Object.entries(value).every(([key, entry]) => key.length > 0 && typeof entry === 'string');
 }
+function isSyncPolicy(value) {
+    if (!isRecord(value))
+        return false;
+    return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string')
+        && Array.isArray(value.preserve) && value.preserve.every((entry) => typeof entry === 'string')
+        && typeof value.deleteManaged === 'boolean';
+}
 export function isJobRecord(value) {
     if (!isRecord(value))
         return false;
@@ -83,10 +90,17 @@ export function isJobRecord(value) {
         && isSupervisor(value.supervisor)
         && (value.cwd === undefined || typeof value.cwd === 'string')
         && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
+        && (value.replicaId === undefined || (isInteger(value.replicaId) && value.replicaId >= 0))
+        && (value.generation === undefined || isInteger(value.generation))
+        && (value.manifestDigest === undefined || isNonEmptyString(value.manifestDigest))
         && (value.endedAt === undefined || isInteger(value.endedAt))
         && (value.exitCode === undefined || value.exitCode === null || isInteger(value.exitCode))
         && (value.signal === undefined || value.signal === null || isInteger(value.signal))
-        && (value.error === undefined || typeof value.error === 'string');
+        && (value.error === undefined || typeof value.error === 'string')
+        && (value.pinId === undefined || isNonEmptyString(value.pinId))
+        && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
+        && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
+        && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt));
 }
 export function isStartRequest(value) {
     if (!isRecord(value))
@@ -103,15 +117,28 @@ export function isStartRequest(value) {
         && isEnv(value.env)
         && (value.timeoutMs === undefined || (isInteger(value.timeoutMs) && value.timeoutMs > 0))
         && (value.expectedGeneration === undefined || isInteger(value.expectedGeneration))
+        && (value.expectedManifestDigest === undefined || isNonEmptyString(value.expectedManifestDigest))
+        && (value.owner === undefined || isNonEmptyString(value.owner))
+        && (value.preferReplica === undefined || (isInteger(value.preferReplica) && value.preferReplica >= 0))
+        && (value.maxReplicas === undefined || (isInteger(value.maxReplicas) && value.maxReplicas >= 1 && value.maxReplicas <= 16))
+        && (value.idleMs === undefined || (isInteger(value.idleMs) && value.idleMs > 0))
+        && (value.syncPolicy === undefined || isSyncPolicy(value.syncPolicy))
+        && (value.pinId === undefined || isNonEmptyString(value.pinId))
+        && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
         && isNonEmptyString(value.agentPath)
         && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
         && (value.sshEnv === undefined || isEnv(value.sshEnv))
         && isInteger(value.requestedAt);
 }
+function supportedSupervisorProtocol(value) {
+    // Protocol 1 is structurally readable so a live foreign supervisor can be recognised and left
+    // alone. Only protocol 2 is admitted for new work.
+    return value === 1 || value === SUPERVISOR_PROTOCOL;
+}
 export function isSupervisorDiscovery(value) {
     if (!isRecord(value))
         return false;
-    return value.protocol === SUPERVISOR_PROTOCOL
+    return supportedSupervisorProtocol(value.protocol)
         && isNonEmptyString(value.version)
         && isNonEmptyString(value.instance)
         && isInteger(value.pid) && value.pid > 0
@@ -131,7 +158,7 @@ export function isSupervisorDrain(value) {
 export function isSupervisorLock(value) {
     if (!isRecord(value))
         return false;
-    return value.protocol === SUPERVISOR_PROTOCOL
+    return supportedSupervisorProtocol(value.protocol)
         && isNonEmptyString(value.version)
         && isNonEmptyString(value.instance)
         && isInteger(value.pid) && value.pid > 0

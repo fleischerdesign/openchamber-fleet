@@ -17,7 +17,7 @@
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "fleet-agent";
-          version = "0.11.7";
+          version = "0.12.0";
           src = ./agent;
           cargoLock.lockFile = ./agent/Cargo.lock;
           # The handshake fixture creates the installation identity in the state root.
@@ -41,7 +41,7 @@
           pname = "openchamber-fleet";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-Lk133n/wNmXbDulGBoQuzy4uocRFGNWsEyUxqgBbkps=";
+          npmDepsHash = "sha256-/9HiMhLJBQVWfrnSR91pYaTJwGCehTFEFjxPsEAbZZo=";
           buildPhase = ''
             npm run build
           '';
@@ -89,7 +89,7 @@
           version = packageVersion;
           src = self;
           doCheck = true;
-          npmDepsHash = "sha256-Lk133n/wNmXbDulGBoQuzy4uocRFGNWsEyUxqgBbkps=";
+          npmDepsHash = "sha256-/9HiMhLJBQVWfrnSR91pYaTJwGCehTFEFjxPsEAbZZo=";
           nativeBuildInputs = with pkgs; [
             openssh
             git

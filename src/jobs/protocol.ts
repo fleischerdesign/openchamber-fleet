@@ -2,7 +2,7 @@
 
 import crypto from 'node:crypto';
 
-export const SUPERVISOR_PROTOCOL = 1;
+export const SUPERVISOR_PROTOCOL = 2;
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -56,6 +56,9 @@ export interface JobRecord {
   readonly cwd?: string;
   state: string;
   remoteJobId?: string;
+  replicaId?: number;
+  generation?: number;
+  manifestDigest?: string;
   startedAt: number;
   updatedAt: number;
   endedAt?: number;
@@ -66,6 +69,12 @@ export interface JobRecord {
   stdoutTail: string;
   stderrTail: string;
   error?: string;
+  /** Manifest pin held by the preparing controller until the supervisor starts the job. */
+  pinId?: string;
+  pinExpiresAt?: number;
+  /** Exhaustion retries while the job waits for a free replica. */
+  requeueCount?: number;
+  lastAttemptAt?: number;
   readonly supervisor: JobSupervisor;
 }
 
@@ -83,6 +92,24 @@ export interface StartRequest {
   readonly timeoutMs?: number;
   /** Replica generation the caller synchronized against. */
   readonly expectedGeneration?: number;
+  /** Manifest the caller synchronized against; materialized from the store if needed. */
+  readonly expectedManifestDigest?: string;
+  /** Affinity key for claim selection. */
+  readonly owner?: string;
+  /** Replica the caller synchronized against. */
+  readonly preferReplica?: number;
+  /** Host pool policy for the executing claim. */
+  readonly maxReplicas?: number;
+  readonly idleMs?: number;
+  /** Policy the preparing sync used; materialization must not delete excluded paths. */
+  readonly syncPolicy?: {
+    readonly excludes: readonly string[];
+    readonly preserve: readonly string[];
+    readonly deleteManaged: boolean;
+  };
+  /** Manifest pin from the preparing claim; released after the job starts. */
+  readonly pinId?: string;
+  readonly pinExpiresAt?: number;
   readonly agentPath: string;
   readonly sshPath?: string;
   readonly sshEnv?: Record<string, string>;
@@ -186,6 +213,13 @@ function isEnv(value: unknown): value is Record<string, string> {
   return Object.entries(value).every(([key, entry]) => key.length > 0 && typeof entry === 'string');
 }
 
+function isSyncPolicy(value: unknown): value is StartRequest['syncPolicy'] {
+  if (!isRecord(value)) return false;
+  return Array.isArray(value.excludes) && value.excludes.every((entry) => typeof entry === 'string')
+    && Array.isArray(value.preserve) && value.preserve.every((entry) => typeof entry === 'string')
+    && typeof value.deleteManaged === 'boolean';
+}
+
 export function isJobRecord(value: unknown): value is JobRecord {
   if (!isRecord(value)) return false;
   return value.version === JOB_RECORD_VERSION
@@ -206,10 +240,17 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && isSupervisor(value.supervisor)
     && (value.cwd === undefined || typeof value.cwd === 'string')
     && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
+    && (value.replicaId === undefined || (isInteger(value.replicaId) && value.replicaId >= 0))
+    && (value.generation === undefined || isInteger(value.generation))
+    && (value.manifestDigest === undefined || isNonEmptyString(value.manifestDigest))
     && (value.endedAt === undefined || isInteger(value.endedAt))
     && (value.exitCode === undefined || value.exitCode === null || isInteger(value.exitCode))
     && (value.signal === undefined || value.signal === null || isInteger(value.signal))
-    && (value.error === undefined || typeof value.error === 'string');
+    && (value.error === undefined || typeof value.error === 'string')
+    && (value.pinId === undefined || isNonEmptyString(value.pinId))
+    && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
+    && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
+    && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt));
 }
 
 export function isStartRequest(value: unknown): value is StartRequest {
@@ -226,15 +267,29 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && isEnv(value.env)
     && (value.timeoutMs === undefined || (isInteger(value.timeoutMs) && value.timeoutMs > 0))
     && (value.expectedGeneration === undefined || isInteger(value.expectedGeneration))
+    && (value.expectedManifestDigest === undefined || isNonEmptyString(value.expectedManifestDigest))
+    && (value.owner === undefined || isNonEmptyString(value.owner))
+    && (value.preferReplica === undefined || (isInteger(value.preferReplica) && value.preferReplica >= 0))
+    && (value.maxReplicas === undefined || (isInteger(value.maxReplicas) && value.maxReplicas >= 1 && value.maxReplicas <= 16))
+    && (value.idleMs === undefined || (isInteger(value.idleMs) && value.idleMs > 0))
+    && (value.syncPolicy === undefined || isSyncPolicy(value.syncPolicy))
+    && (value.pinId === undefined || isNonEmptyString(value.pinId))
+    && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
     && isNonEmptyString(value.agentPath)
     && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
     && (value.sshEnv === undefined || isEnv(value.sshEnv))
     && isInteger(value.requestedAt);
 }
 
+function supportedSupervisorProtocol(value: unknown): boolean {
+  // Protocol 1 is structurally readable so a live foreign supervisor can be recognised and left
+  // alone. Only protocol 2 is admitted for new work.
+  return value === 1 || value === SUPERVISOR_PROTOCOL;
+}
+
 export function isSupervisorDiscovery(value: unknown): value is SupervisorDiscovery {
   if (!isRecord(value)) return false;
-  return value.protocol === SUPERVISOR_PROTOCOL
+  return supportedSupervisorProtocol(value.protocol)
     && isNonEmptyString(value.version)
     && isNonEmptyString(value.instance)
     && isInteger(value.pid) && value.pid > 0
@@ -254,7 +309,7 @@ export function isSupervisorDrain(value: unknown): value is SupervisorDrain {
 
 export function isSupervisorLock(value: unknown): value is SupervisorLock {
   if (!isRecord(value)) return false;
-  return value.protocol === SUPERVISOR_PROTOCOL
+  return supportedSupervisorProtocol(value.protocol)
     && isNonEmptyString(value.version)
     && isNonEmptyString(value.instance)
     && isInteger(value.pid) && value.pid > 0
