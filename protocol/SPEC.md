@@ -263,9 +263,12 @@ Eviction is opportunistic at claim time, not a background timer. It removes only
 replicas (`id >= 1`) that Fleet created and that are idle longer than the policy; idle is measured
 from `lastUsedAt`, refreshed at release while the claim lock is still held. Held replicas are
 skipped; replica 0 is never a candidate. The root is renamed to
-`<root>.fleet/trash/<id>-<timestamp>` before deletion, so a claimer never observes a half-deleted
-replica; the replica tree, including untracked files, is removed. A sweep failure is logged and does
-not fail the claim. Replicas above a lowered cap are evicted on exhaustion by the same sweep.
+`<root>.fleet/trash/<id>-<timestamp>` before deletion. A claim that races the sweep rechecks the
+enumerated identity under the registry lock and skips the vanished replica; it never claims a
+recreated empty tree. The replica tree, including untracked files, is removed; leftover trash is
+reclaimed by later sweeps. A sweep failure is logged and does
+not fail the claim. The same claim-start sweep also evicts idle replicas above a lowered cap;
+there is no separate exhaustion-only eviction path.
 
 ### 6.3.1 Store
 
@@ -297,6 +300,9 @@ The workspace store lives beside replica 0's state:
   unmanaged scratch state is `WORKSPACE_UNKNOWN`. They keep the store lock then registry lock
   order. This lets the connection running a job unpin its own manifest.
 - Replica 0's legacy manifest is backfilled into the store when it is opened, if all blobs exist.
+- `SYNC_REQUIRED` is a controller-originated code: a claim’s desired filtered/published manifest
+  cannot be materialized without a source because the store lacks it. Run a full sync once; never
+  substitute the unfiltered manifest or an excluded local file.
 
 `replica.claim` requires an opened, managed workspace. `artifact.open` and `transfer.get` accept an
 optional `replicaId` and resolve the path in that replica; absent or `0` means replica 0 and an
@@ -372,7 +378,7 @@ Policy per transaction:
 ### 7.4 Transaction
 
 1. `sync.begin {workspaceId?, claimId|leaseId, baseGeneration, policy, desiredManifestDigest?,
-   baseManifestDigest?}` → `{txnId, mode}`. `baseGeneration` must equal the replica's current
+   baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. `baseGeneration` must equal the replica's current
    generation, else `GENERATION_MISMATCH`. The journal records the owning claim and replica;
    every transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
    identifies the workspace.
@@ -384,6 +390,13 @@ Policy per transaction:
      skips this shortcut so the transaction can upload/repair the store or filter the managed set.
      No journal and no transaction are created; `txnId` is absent. The result carries `generation`
      and `manifestDigest`.
+   - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
+     the replica manifest and the manifest is clean under the policy, it may take `noop` even if
+     the store is incomplete: the tree already is the desired content. A legacy state without a
+     policy digest is accepted on this path. If verification finds drift and the needed blob is
+     missing, the result is `STORE_CORRUPT` (run a full sync); the controller must not fall back to
+     an unfiltered manifest or source. A filtered desired manifest whose store manifest is absent
+     yields `entries`, which `ensureReplica` reports as `SYNC_REQUIRED`.
    - `known`: the desired digest names a published store manifest. The transaction is seeded with
      that manifest's entries and `txnId` is returned. The controller MUST skip `sync.entries` and
      use the normal `sync.plan`/`sync.commit` path; no second apply engine exists. Sending entries

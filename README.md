@@ -79,7 +79,10 @@ committed snapshot and materializes its managed set under the current excludes o
 replica, including the pinned replica, and foreground `--sync never` applies the same policy;
 excluded local files stay local. A metadata-only source-mtime difference adopts the pinned manifest
 at the same generation, so a snapshot is identified by `(generation, manifestDigest)`. Idle derived
-replicas are evicted opportunistically at claim time, not by a background timer. The agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
+replicas are evicted opportunistically at claim time, not by a background timer; a claim racing an
+eviction rechecks identity and never takes a recreated empty tree. Foreground `never` on an adopted
+workspace verifies without a store; an unpublished filtered manifest is `SYNC_REQUIRED`. The
+agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
 `fleet_upload`, `fleet_download`, `fleet_hosts`, `fleet_status`, `fleet_jobs`, `fleet_job_status`,
 `fleet_job_cancel`, `fleet_recover` and `fleet_gc`.
 

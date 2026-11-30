@@ -131,6 +131,11 @@
       "meaning": "the replica manifest is not the expected digest; sync or claim another replica"
     },
     {
+      "code": "SYNC_REQUIRED",
+      "retryable": false,
+      "meaning": "a filtered or adopted manifest cannot be materialized without a full source sync"
+    },
+    {
       "code": "STORE_CORRUPT",
       "retryable": false,
       "meaning": "the content-addressed store is inconsistent (manifest digest, missing object)"

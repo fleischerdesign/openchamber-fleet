@@ -207,8 +207,10 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
   replacement).
 - Idle eviction is opportunistic at the start of a claim, not a timer: the sweep takes each
   derived replica's claim lock non-blocking, re-reads release-refreshed idleness, skips held
-  replicas and replica 0, and removes the replica tree including untracked files. A sweep failure
-  is logged, never fatal.
+  replicas and replica 0, and removes the replica tree including untracked files. Leftover trash is
+  reclaimed by later sweeps. A claim racing the sweep rechecks its enumerated
+  `(generation, manifestDigest, state/root dev+ino)` under the registry lock and skips the vanished
+  replica, never an empty replacement. A sweep failure is logged, never fatal.
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.
@@ -241,7 +243,9 @@ that policy are filtered out of the materialized manifest and never written or d
 manifest is the pin minus excludes, and excluded local values survive. The policy applies even
 when the job lands on the pinned replica itself; foreground `sync:"never"` passes the same policy
 before exec (and on a never-synced empty manifest, skips materialization without sending an empty
-expected digest). The pin names the pinned manifest; materialization returns the filtered pair, `exec.start` expects the filtered digest, and
+expected digest). Foreground `never` on an old-agent adopted workspace uses `verifyOnly` so an
+incomplete store does not force `entries`; a filtered manifest that is not published is
+`SYNC_REQUIRED`, never an unfiltered fallback. The pin names the pinned manifest; materialization returns the filtered pair, `exec.start` expects the filtered digest, and
 the exec result/job record carry it. An unpublished legacy manifest fails
 preparation with `STORE_CORRUPT` telling the caller to sync once. The pin TTL is
 `min(7d, max(24h, effectiveTimeout + 1h))`, so a supervisor crash is covered until expiry. A pin

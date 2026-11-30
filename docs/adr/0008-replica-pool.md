@@ -98,11 +98,13 @@ agent". A contended replica is skipped, not queued.
   rebuilt by verification, never a reason to wipe a committed replica. A corrupt authoritative
   `state.json`/`manifest.json` or an unresumable journal still wipes.
 - Eviction runs only at claim time, not from a background timer. It renames the root to
-  `<root>.fleet/trash/<id>-<timestamp>` before deleting, so no claimer observes a half-deleted
-  replica. Only free, idle, Fleet-created replicas `k>=1` are candidates; a just-released replica is
-  protected by the release-time `lastUsedAt`, and a held replica is never touched. Eviction removes
-  the replica tree including untracked files. Replicas above a lowered cap are evicted on exhaustion
-  by the same sweep.
+  `<root>.fleet/trash/<id>-<timestamp>` before deleting. A claim that races the sweep rechecks the
+  enumerated `(generation, manifestDigest)` and state/root `(dev, ino)` under the registry lock,
+  skips a vanished candidate, and never claims a recreated empty tree. Only free, idle,
+  Fleet-created replicas `k>=1` are candidates; a just-released replica is protected by the
+  release-time `lastUsedAt`, and a held replica is never touched. Eviction removes the replica tree
+  including untracked files. Leftover trash is reclaimed by later sweeps; a failed state rename
+  undoes the root rename and continues with other candidates.
 
 Replica/claim state:
 
@@ -220,7 +222,11 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   carry it. If the manifest is not published, preparation fails with
   `STORE_CORRUPT` telling the caller to sync once; it never starts an unmaterializable job. A pin
   failure fails preparation and no job starts.
-  The pin TTL is `min(7d, max(24h, effectiveTimeout + 1h))`, where an absent timeout means the
+  Foreground `never` on an old-agent adopted workspace uses a no-source `verifyOnly` materialization:
+  the claimed tree is the desired content, so an incomplete store does not force `entries`. If the
+  current policy excludes a path whose remaining manifest cannot be published, the controller
+  reports `SYNC_REQUIRED` and never substitutes the unfiltered manifest. The pin TTL is
+  `min(7d, max(24h, effectiveTimeout + 1h))`, where an absent timeout means the
   agent's 24 h default. The pin id and expiry travel in `StartRequest` and the `JobRecord`
   additively. The supervisor materializes `expectedManifestDigest` through `ensureReplica` under its
   own claim, then unpins on the same connection once `exec.start` has resolved; it also unpins on
@@ -391,6 +397,12 @@ test remain hard acceptance gates.
 - Claim-time eviction: `agent/src/pool.rs` and `test/v1/pool.test.js` cover idle derived eviction at
   claim start, held-replica survival, replica 0 permanence, release-refreshed idleness and removal
   of untracked files with an evicted tree.
+- Claim identity and adopted never: `agent/src/pool.rs` covers a swept candidate identity being
+  rejected without recreating state/root and a recreated same-id replica being rejected under the
+  old enumeration. `test/v1/pool.test.js` races claims against a sweep over a large materialized manifest.
+  `test/v1/legacy-state.test.js` covers an old-agent adopted workspace under foreground `never`
+  through `verifyOnly`, and `SYNC_REQUIRED` for an unpublished filtered manifest without touching
+  the excluded file.
 - Changed-sync hashing and metadata adoption: `test/v1/legacy-state.test.js` runs a changed sync
   after old-agent state with no baseline, after a stale generation bump, and with a same-size
   rewrite; `agent/src/sync.rs` covers corrupt stat rebuild, corrupt manifest refusal, equal-content

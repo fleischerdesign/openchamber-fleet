@@ -113,6 +113,9 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
+- Candidate enumeration captures `(generation, manifestDigest)` and state/root `(dev, ino)`;
+  after the claim lock, the candidate is rechecked under the registry lock. A swept or recreated
+  replica is skipped, never claimed empty.
 - A contended replica is skipped, never waited for.
 - Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (only
   when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`. Before selection one
@@ -137,8 +140,11 @@ pin:      absent ──pin──▶ present ──unpin/expiry──▶ absent
 ```
 
 - A sync transaction holds `store.lock` `LOCK_SH` from `sync.begin` through commit/abort. A no-op
-  `sync.begin` takes no store lock and creates no transaction; it is only eligible when every
-  referenced store blob exists.
+  `sync.begin` takes no store lock and creates no transaction; normally it is only eligible when
+  every referenced store blob exists. `verifyOnly` may accept the current policy-filtered tree
+  without a complete store (the tree is the desired content); drift with a missing blob is
+  `STORE_CORRUPT`, and a filtered manifest that is not published requires a full sync
+  (`SYNC_REQUIRED`).
 - `store.pin`, `store.unpin` and `store.gc` address the workspace by id and do not require
   `workspace.open` on the connection. They require `state.json` (otherwise `WORKSPACE_UNKNOWN`).
 - A pin requires a published manifest. Unpin is `{workspaceId, pinId}` and removes real pin state.
@@ -165,9 +171,10 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
 
 - `BEGIN` records the journal header with `baseGeneration`, owning claim and replica **before** any
   file is touched. A transaction on one replica never blocks a transaction on another.
-- Modes: `noop` returns without a journal only when the store has every referenced blob and
-  verification is clean; `known` seeds entries from the store and skips `sync.entries`; `entries`
-  streams as before.
+- Modes: `noop` returns without a journal when the store has every referenced blob and
+  verification is clean; `verifyOnly` may take the same noop path without a complete store when
+  the current tree is the desired policy-filtered content. `known` seeds entries from the store and
+  skips `sync.entries`; `entries` streams as before.
 - `sync.plan.needed` includes every desired file blob missing from the store, even for an unchanged
   path, so a legacy/adopted tree completes the store without a content change. The controller
   uploads `needed` even when `changes` is empty.

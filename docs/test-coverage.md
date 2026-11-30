@@ -64,6 +64,9 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
 | Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
 | Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Adopted-workspace foreground never, verifyOnly and SYNC_REQUIRED | CTL-42 | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
+| Trash reclamation and half-sweep continuation | POOL-13 | `agent/src/pool.rs` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |

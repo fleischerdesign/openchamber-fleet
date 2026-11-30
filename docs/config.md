@@ -53,7 +53,8 @@ bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` 
 eviction age; a caller may override it per claim (`idleMs`). Eviction is opportunistic at claim
 time, never a background timer: idle counts from release, held replicas and replica 0 are skipped,
 and an evicted replica tree (including untracked files) is removed. Replicas above a lowered cap are
-evicted on exhaustion by the same claim-time sweep. Reusing an existing registry
+evicted by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a
+later sweep. Reusing an existing registry
 alias in a legacy file keeps the registry's policy unless the legacy entry names its own value.
 
 ## Project configuration

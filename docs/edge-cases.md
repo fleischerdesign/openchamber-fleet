@@ -108,6 +108,9 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-39 | A supplied `syncPolicy` materializes on every pool claim, including the pinned replica and foreground `sync:"never"`; an empty legacy digest skips materialization without sending an empty expected digest | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
 | CTL-40 | A corrupt or stale stat cache never wipes a derived replica or its untracked files; authoritative state/manifest/journal corruption still wipes | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
 | POOL-12 | Idle eviction is opportunistic at claim time, never a timer; the sweep is bounded, non-blocking, best-effort, and skips held replicas and replica 0 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| CTL-41 | A claim racing an idle sweep rechecks enumerated `(generation, manifestDigest)` and state/root `(dev, ino)` and never claims a recreated empty replica; a missing state/root is never recreated by candidate acquire | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| CTL-42 | Foreground `never` on an old-agent adopted workspace uses `verifyOnly`, succeeds without a complete store, and reports `SYNC_REQUIRED` for an unpublished filtered manifest without touching excluded files | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
+| POOL-13 | Leftover eviction trash is reclaimed by later sweeps; a failed state rename undoes the root rename and the sweep continues with other candidates | `agent/src/pool.rs` tests, code path |
 
 ## Context, transfers and read-only operations
 
