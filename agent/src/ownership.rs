@@ -79,6 +79,10 @@ pub struct OwnershipEntry {
     pub dev: u64,
     #[serde(default)]
     pub ino: u64,
+    /// Nanosecond change time of the planned object. Files and symlinks include it in their
+    /// identity guard; directories compare only `(dev, ino)` because a child write bumps ctime.
+    #[serde(default, rename = "ctimeNs")]
+    pub ctime_ns: i64,
 }
 
 /// A desired path whose disk type differs from the desired type. It is applied by the same delete
@@ -542,6 +546,7 @@ fn walk_managed(
                 action: "overwrite".into(),
                 dev: metadata.dev(),
                 ino: metadata.ino(),
+                ctime_ns: crate::stat::ctime_ns(metadata),
             });
             if input.origin == Origin::Adopted || escalation {
                 *required = true;
@@ -650,6 +655,7 @@ fn walk_foreign(
                 action: "overwrite".into(),
                 dev: metadata.dev(),
                 ino: metadata.ino(),
+                ctime_ns: crate::stat::ctime_ns(metadata),
             });
             if input.origin == Origin::Adopted {
                 *required = true;
@@ -722,6 +728,7 @@ fn walk_foreign(
         action: "delete".into(),
         dev: metadata.dev(),
         ino: metadata.ino(),
+        ctime_ns: crate::stat::ctime_ns(metadata),
     });
     // A sweep delete is not an exclusion removal: there is no path the new manifest writes.
     // A created replica owns it; an adopted replica needs a grant.
@@ -894,6 +901,7 @@ mod tests {
             action: action.into(),
             dev: 0,
             ino: 0,
+            ctime_ns: 0,
         }
     }
 

@@ -121,6 +121,72 @@ pub struct Change {
     pub path: String,
 }
 
+/// Object identity of a planned path at the moment the commit wrote its `applying` record.
+///
+/// It is deliberately not a content hash: files and symlinks are `(type, dev, ino, ctimeNs)`, and
+/// directories are `(type, dev, ino)` because writing a child changes a directory's ctime. A path
+/// with no entry was absent at commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreState {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub dev: u64,
+    pub ino: u64,
+    #[serde(default, rename = "ctimeNs")]
+    pub ctime_ns: i64,
+}
+
+impl PreState {
+    fn from_metadata(path: &str, metadata: &fs::Metadata) -> Self {
+        let kind = disk_type(metadata);
+        Self {
+            path: path.to_string(),
+            kind: kind.to_string(),
+            dev: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.dev()
+            },
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+            ctime_ns: if kind == "dir" {
+                0
+            } else {
+                stat::ctime_ns(metadata)
+            },
+        }
+    }
+
+    fn from_ownership(entry: &OwnershipEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            kind: entry.kind.clone(),
+            dev: entry.dev,
+            ino: entry.ino,
+            ctime_ns: if entry.kind == "dir" {
+                0
+            } else {
+                entry.ctime_ns
+            },
+        }
+    }
+
+    /// Whether the object on disk is still the one the journal recorded. Directories compare only
+    /// `(dev, ino)`; a child write must not make a planned directory look replaced.
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if disk_type(metadata) != self.kind
+            || metadata.dev() != self.dev
+            || metadata.ino() != self.ino
+        {
+            return false;
+        }
+        self.kind == "dir" || stat::ctime_ns(metadata) == self.ctime_ns
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxnRecord {
     /// Journal schema marker. Journals without schema 2 are refused before any operation.
@@ -170,6 +236,10 @@ pub struct TxnRecord {
     /// Desired paths whose disk type differs. Part of the delete set, never a content change.
     #[serde(default)]
     pub transitions: Vec<Transition>,
+    /// Identity at commit of every path a change, transition or ownership entry names, sorted by
+    /// path bytes. Written once with the `applying` record; resume never rescans to build it.
+    #[serde(default)]
+    pub pre: Vec<PreState>,
     #[serde(rename = "startedAt")]
     pub started_at: u64,
 }
@@ -270,6 +340,7 @@ pub fn begin_with_entries(
         ownership_grant: None,
         retained: Vec::new(),
         transitions: Vec::new(),
+        pre: Vec::new(),
         started_at: now,
     };
     {
@@ -713,6 +784,54 @@ fn resolve_grant(
     }))
 }
 
+/// Whether two ownership entries describe the same object. A zero identity is a test/legacy
+/// placeholder and accepts the current entry. Directories ignore ctime.
+fn same_object_identity(left: &OwnershipEntry, right: &OwnershipEntry) -> bool {
+    if (left.dev, left.ino) == (0, 0) {
+        return true;
+    }
+    left.kind == right.kind
+        && left.dev == right.dev
+        && left.ino == right.ino
+        && (left.kind == "dir" || left.ctime_ns == right.ctime_ns)
+}
+
+/// Capture the identity of every path the committed change set names.
+///
+/// Ownership paths copy the plan entry, which is the identity the grant reviewed. Everything else
+/// is a commit-time `lstat`, O(changes). A path that is absent contributes no entry: the resume
+/// table reads that as "absent at commit", which is what makes an add's third-party appearance a
+/// block instead of an overwrite.
+fn capture_pre(
+    replica: &Replica,
+    changes: &[Change],
+    transitions: &[Transition],
+    ownership: &[OwnershipEntry],
+) -> Vec<PreState> {
+    let mut paths: BTreeMap<String, PreState> = BTreeMap::new();
+    let mut insert = |path: &str| {
+        if paths.contains_key(path) {
+            return;
+        }
+        let Ok(target) = safe_join(&replica.root, path) else {
+            return;
+        };
+        if let Ok(metadata) = fs::symlink_metadata(&target) {
+            paths.insert(path.to_string(), PreState::from_metadata(path, &metadata));
+        }
+    };
+    for change in changes {
+        insert(&change.path);
+    }
+    for transition in transitions {
+        insert(&transition.path);
+    }
+    for entry in ownership {
+        paths.insert(entry.path.clone(), PreState::from_ownership(entry));
+    }
+    paths.into_values().collect()
+}
+
 pub fn commit(
     record: &mut TxnRecord,
     replica: &mut Replica,
@@ -770,9 +889,7 @@ pub fn commit(
                 json!({"path": planned.path}),
             ));
         };
-        if (planned.dev, planned.ino) != (0, 0)
-            && (planned.dev, planned.ino) != (current.dev, current.ino)
-        {
+        if !same_object_identity(planned, current) {
             return Err(SyncError::with_data(
                 "PLAN_MISMATCH",
                 format!("{} was replaced after the plan; plan again", planned.path),
@@ -790,6 +907,14 @@ pub fn commit(
     record.ownership_digest = Some(scan.digest.clone());
     record.ownership_required = scan.required;
     record.ownership_grant = accepted;
+    // The pre-apply identity is data, not policy: it is written once with `applying` and read by
+    // every resume. Recomputing it from disk later would launder a third party's replacement.
+    record.pre = capture_pre(
+        replica,
+        &record.changes,
+        &record.transitions,
+        &record.ownership,
+    );
 
     // The apply phase is recorded first: a crash from here on is recovered by completion.
     record.phase = "applying".into();
@@ -1967,6 +2092,68 @@ mod tests {
             digest: None,
             link: None,
         }
+    }
+
+    #[test]
+    fn pre_records_plan_identity_and_directories_ignore_ctime() {
+        let (root, state) = temp_workspace("pre-identity");
+        let replica = replica(&root, &state);
+        fs::write(root.join("f"), b"old").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        let metadata = fs::symlink_metadata(root.join("f")).unwrap();
+        let dir_metadata = fs::symlink_metadata(root.join("d")).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let ownership = vec![
+            OwnershipEntry {
+                path: "f".into(),
+                kind: "file".into(),
+                action: "overwrite".into(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime_ns: crate::stat::ctime_ns(&metadata),
+            },
+            OwnershipEntry {
+                path: "d".into(),
+                kind: "dir".into(),
+                action: "overwrite".into(),
+                dev: dir_metadata.dev(),
+                ino: dir_metadata.ino(),
+                ctime_ns: 123,
+            },
+        ];
+        let changes = vec![
+            Change {
+                action: "update".into(),
+                path: "f".into(),
+            },
+            Change {
+                action: "update".into(),
+                path: "absent".into(),
+            },
+        ];
+        let pre = capture_pre(&replica, &changes, &[], &ownership);
+        assert_eq!(
+            pre.iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d", "f"],
+            "pre is sorted by path and omits a path absent at commit"
+        );
+        assert_eq!(pre[1].ctime_ns, crate::stat::ctime_ns(&metadata));
+        assert_eq!(pre[0].ctime_ns, 0, "a directory identity has no ctime");
+
+        let mut replacement = ownership[0].clone();
+        replacement.ctime_ns += 1;
+        assert!(
+            !same_object_identity(&ownership[0], &replacement),
+            "a file rewrite changes its ctime and is a replacement"
+        );
+        let mut dir_replacement = ownership[1].clone();
+        dir_replacement.ctime_ns += 1;
+        assert!(
+            same_object_identity(&ownership[1], &dir_replacement),
+            "a directory child write changes ctime but not its identity"
+        );
     }
 
     #[test]
@@ -3355,6 +3542,7 @@ mod tests {
             ownership_grant: None,
             retained: Vec::new(),
             transitions: Vec::new(),
+            pre: Vec::new(),
             started_at: 0,
         };
         record.entries = Vec::new();

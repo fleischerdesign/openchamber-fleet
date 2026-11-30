@@ -1479,6 +1479,7 @@ impl Session {
             ownership_grant: None,
             retained: Vec::new(),
             transitions: Vec::new(),
+            pre: Vec::new(),
             started_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_millis() as u64)
