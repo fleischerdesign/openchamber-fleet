@@ -108,8 +108,9 @@ agent". A contended replica is skipped, not queued.
   idle period after the job ended. A dropped SSH connection ends in EOF, and the agent records the
   release normally. Eviction removes the replica tree including untracked files. Deletion stays
   synchronous inside the claim; measured cost is about 2.6 s per 100,000 files, bounded by the
-  number of evicted replicas. A very large deletion can exceed the controller request timeout; the
-  replica is already renamed to trash by then, so a retry sees it gone. Leftover trash is reclaimed
+  number of evicted replicas and any leftover trash. A very large deletion can exceed the controller
+  request timeout; the slot is already renamed to trash, but the retry's claim-start sweep reclaims
+  that trash synchronously and may spend the remaining deletion time. Leftover trash is reclaimed
   by later sweeps; a failed state rename undoes the root rename and continues with other candidates.
 
 Replica/claim state:
@@ -194,11 +195,13 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   digest, most recently used free, else replica 0. Preview never claims.
 - **Exec without a claim.** A pool-capable agent gets a self-owned claim for a managed workspace
   (open, claim, optional `ensureReplica`, exec, release after terminal). `ensureReplica` uses
-  `sync.begin` with `claimId` and the desired digest: `noop` is done, `known` plans/commits from the
-  store, `entries` is `STORE_CORRUPT` because no source is available. A supplied claim skips open
-  and release but still runs `ensureReplica` when it is not synced and the expected manifest
-  differs. Scratch is registered with `workspace.open {unmanaged:true}` and executed without a
-  claim.
+  `sync.begin` with `claimId`, the desired digest and `verifyOnly:true`: `noop` is done even when
+  the store is incomplete, because an adopted replica's tree already is the desired content;
+  `known` plans/commits from the store; `entries` is `SYNC_REQUIRED` because no source is available
+  to stream a filtered or unpublished manifest. Verification drift whose needed blob is missing is
+  `STORE_CORRUPT`; one full sync repairs it. A supplied claim skips open and release but still runs
+  `ensureReplica` when it is not synced and the expected manifest differs. Scratch is registered
+  with `workspace.open {unmanaged:true}` and executed without a claim.
 - **Legacy fallback.** `workspace.replicas` absent means `workspace.lease`, replica 0, an empty
   claim manifest, no `claimId`/`desiredManifestDigest` fields and the old lease-per-operation
   lifecycle. `runWorkspace` keeps the legacy sync-then-exec lease flow; scratch follows the same

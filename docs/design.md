@@ -176,7 +176,10 @@ agent claims a different replica and runs the same flow concurrently.
 5. **Exec.** `exec.start` sends the same `claimId`, `expectedManifestDigest` and generation. If the
    claim is not yet marked synced and the expected manifest differs, the controller calls
    `ensureReplica`: `known` plans/commits from the store, `noop` does nothing, and `entries` is
-   `STORE_CORRUPT` because the controller has no source at that point.
+   `SYNC_REQUIRED` because the controller has no source at that point. The `sync.begin` is
+   `verifyOnly:true` for the no-source path: a clean adopted tree may noop without a complete store,
+   drift with a missing blob is `STORE_CORRUPT`, and a filtered manifest that was never published
+   needs one full sync.
 6. **Scratch.** An unmanaged root is opened with `workspace.open {unmanaged:true}` and executed
    without a claim. An old agent keeps the legacy lease path.
 
@@ -211,9 +214,10 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
   reclaimed by later sweeps. A claim racing the sweep rechecks its enumerated
   `(generation, manifestDigest, state/root dev+ino)` under the registry lock and skips the vanished
   replica, never an empty replacement. Deletion stays synchronous inside the claim: measured cost is
-  about 2.6 s per 100,000 files, bounded by the number of evicted replicas. A very large deletion can
-  exceed the controller request timeout; the replica is already renamed to trash by then, so a retry
-  sees it gone. A sweep failure is logged, never fatal.
+  about 2.6 s per 100,000 files, bounded by the number of evicted replicas and any leftover trash. A
+  very large deletion can exceed the controller request timeout; the slot is already renamed to
+  trash, but the retry's claim-start sweep reclaims that trash synchronously and may spend the
+  remaining deletion time. A sweep failure is logged, never fatal.
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.
@@ -290,8 +294,11 @@ usable; an explicit `prefer:0`, a pool limited to replica 0, or no usable altern
 `RECOVERY_REQUIRED`, while a live journal on a held replica is `SYNCING`, never a recovery
 instruction. The legacy lease still claims replica 0 and reports recovery; derived replicas heal
 under a new claim, and manual `fleet_recover` keeps working on replica 0. A corrupt or stale stat
-cache never wipes a derived replica or its untracked files; verification rebuilds it. Only
-authoritative state/manifest corruption or an unresumable journal triggers a wipe.
+cache never wipes a derived replica or its untracked files; verification rebuilds it. A damaged but
+existing replica stays selectable: authoritative derived state/manifest corruption or an
+unresumable journal triggers a wipe and the claim continues empty, a missing derived root is
+recreated the same way, and a corrupt replica 0 manifest is `STORE_CORRUPT` rather than a silent
+replica 1 claim.
 
 ## 9. Non-goals for v1
 

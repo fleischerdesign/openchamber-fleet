@@ -262,7 +262,9 @@ lowered below its id.
 Eviction is opportunistic at claim time, not a background timer. It removes only free derived
 replicas (`id >= 1`) that Fleet created and that are idle longer than the policy; idle is measured
 from `lastUsedAt`, refreshed at release while the claim lock is still held. Held replicas are
-skipped; replica 0 is never a candidate. The root is renamed to
+skipped; replica 0 is never an eviction candidate. A slot stays a claim candidate while it exists,
+even if it fails to load: a damaged derived replica is wiped and claimed, while a corrupt replica 0
+reports `STORE_CORRUPT`. The root is renamed to
 `<root>.fleet/trash/<id>-<timestamp>` before deletion. A claim that races the sweep rechecks the
 enumerated identity under the registry lock and skips the vanished replica; it never claims a
 recreated empty tree. The replica tree, including untracked files, is removed; leftover trash is
