@@ -54,7 +54,7 @@ current committed snapshot and the supervisor materializes it under the current 
 replica it claims, deleting managed files that are not in the pinned set. Entries excluded by the
 current policy are removed from that materialized manifest and are never written or deleted, so a
 local excluded value survives; the run manifest is the pin minus excludes. A created replica's
-non-excluded untracked paths are swept by the invariant; excluded, preserved, mount and
+non-excluded untracked paths are swept by the invariant; excluded, mount and
 retained-content paths remain. A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
 manifest at the same generation; a real change bumps it. The run and exec text output includes `replica N`, and `--json` includes
 `replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `fleet_run` has the same
