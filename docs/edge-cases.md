@@ -54,6 +54,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | EXEC-06 | Output is credit-controlled with a bounded spool | `session` pump test |
 | EXEC-07 | A connection loss cancels its jobs | `test/v1/protocol.test.js` |
 | EXEC-08 | A crash leaves `unknown`, never a guessed outcome | planned (failure suite) |
+| EXEC-11 | Policy materialization (`never`, background and foreground) applies the excludes; a plain `fleet_exec` takes no source or policy, verifies and may restore the last committed managed manifest, so a path now excluded can be restored by a plain exec; a changed exclude takes effect on the next sync or `never` run | `test/unit/operations.test.js` (`ensureReplica`), code path |
 
 ## Artifacts
 
@@ -111,6 +112,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-41 | A claim racing an idle sweep rechecks enumerated `(generation, manifestDigest)` and state/root `(dev, ino)` and never claims a recreated empty replica; a missing state/root is never recreated by candidate acquire | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
 | CTL-42 | Foreground `never` on an old-agent adopted workspace uses `verifyOnly`, succeeds without a complete store, and reports `SYNC_REQUIRED` for an unpublished filtered manifest without touching excluded files | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
 | POOL-13 | Leftover eviction trash is reclaimed by later sweeps; a failed state rename undoes the root rename and the sweep continues with other candidates | `agent/src/pool.rs` tests, code path |
+| POOL-14 | Idle time counts from the last recorded claim or release; an agent killed before recording its release leaves the claim time, so eviction can come sooner than a full idle period after the job ended; a dropped SSH connection ends in EOF and records the release normally | `agent/src/pool.rs` release/idle code path |
 
 ## Context, transfers and read-only operations
 

@@ -51,10 +51,13 @@ The registry must define at least one host. Unknown keys are an error. File mode
 `replica.claim`; a legacy `fleet.json` may set them on a host entry too. `maxReplicas` is a hard
 bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` is the default
 eviction age; a caller may override it per claim (`idleMs`). Eviction is opportunistic at claim
-time, never a background timer: idle counts from release, held replicas and replica 0 are skipped,
-and an evicted replica tree (including untracked files) is removed. Replicas above a lowered cap are
-evicted by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a
-later sweep. Reusing an existing registry
+time, never a background timer: idle counts from the last recorded claim or release, held replicas
+and replica 0 are skipped, and an evicted replica tree (including untracked files) is removed. If
+the agent is killed before it records a release, the claim time remains the last record, so the
+replica can become eligible sooner than a full idle period after the job ended; a dropped SSH
+connection ends in EOF and records the release normally. Replicas above a lowered cap are evicted
+by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a later
+sweep. Reusing an existing registry
 alias in a legacy file keeps the registry's policy unless the legacy entry names its own value.
 
 ## Project configuration
@@ -273,6 +276,11 @@ so it is never written or deleted; a local value already present on a replica su
 during background or foreground `sync:"never"`). A command must therefore not depend on an
 excluded file being present in the replica; the omission is policy, not a sync gap. Include the
 value through the host's `env` or a declared secret when the command genuinely needs it.
+
+A plain `fleet exec`/`fleet_exec` takes no source or sync policy: it verifies the claimed replica and
+may restore the last committed managed manifest, including a path that the current configuration
+excludes but that manifest still manages. A changed exclusion takes effect on the next sync
+(`fleet_sync`/`fleet_run` with sync) or a `never` run.
 
 ## Replica root
 

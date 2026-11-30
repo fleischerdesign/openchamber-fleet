@@ -102,9 +102,15 @@ agent". A contended replica is skipped, not queued.
   enumerated `(generation, manifestDigest)` and state/root `(dev, ino)` under the registry lock,
   skips a vanished candidate, and never claims a recreated empty tree. Only free, idle,
   Fleet-created replicas `k>=1` are candidates; a just-released replica is protected by the
-  release-time `lastUsedAt`, and a held replica is never touched. Eviction removes the replica tree
-  including untracked files. Leftover trash is reclaimed by later sweeps; a failed state rename
-  undoes the root rename and continues with other candidates.
+  release-time `lastUsedAt`, and a held replica is never touched. Idle time counts from the last
+  recorded claim or release: if the agent process is killed before it records the release, the claim
+  time remains the last record, so the replica can become eligible for eviction sooner than a full
+  idle period after the job ended. A dropped SSH connection ends in EOF, and the agent records the
+  release normally. Eviction removes the replica tree including untracked files. Deletion stays
+  synchronous inside the claim; measured cost is about 2.6 s per 100,000 files, bounded by the
+  number of evicted replicas. A very large deletion can exceed the controller request timeout; the
+  replica is already renamed to trash by then, so a retry sees it gone. Leftover trash is reclaimed
+  by later sweeps; a failed state rename undoes the root rename and continues with other candidates.
 
 Replica/claim state:
 

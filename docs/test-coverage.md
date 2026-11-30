@@ -67,6 +67,8 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
 | Adopted-workspace foreground never, verifyOnly and SYNC_REQUIRED | CTL-42 | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
 | Trash reclamation and half-sweep continuation | POOL-13 | `agent/src/pool.rs` |
+| Plain exec verifies/restores the committed manifest despite a new exclude | EXEC-11 | `test/unit/operations.test.js`, code path |
+| Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |

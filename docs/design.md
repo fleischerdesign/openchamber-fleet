@@ -210,7 +210,10 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
   replicas and replica 0, and removes the replica tree including untracked files. Leftover trash is
   reclaimed by later sweeps. A claim racing the sweep rechecks its enumerated
   `(generation, manifestDigest, state/root dev+ino)` under the registry lock and skips the vanished
-  replica, never an empty replacement. A sweep failure is logged, never fatal.
+  replica, never an empty replacement. Deletion stays synchronous inside the claim: measured cost is
+  about 2.6 s per 100,000 files, bounded by the number of evicted replicas. A very large deletion can
+  exceed the controller request timeout; the replica is already renamed to trash by then, so a retry
+  sees it gone. A sweep failure is logged, never fatal.
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.
