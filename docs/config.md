@@ -258,13 +258,25 @@ Patterns use the rsync subset the agent implements:
 | `target/` | any directory named `target`, at any depth |
 | `/dist` | `dist` at the workspace root only |
 | `*.log` | basenames at any depth |
-| `build/**` | everything below a `build` directory |
-| `**/tmp/` | any directory named `tmp` at any depth |
+| `build/**` | the `build` directory itself and everything below it, at any depth |
+| `**/tmp/` | any directory named `tmp` at any depth, including the directory itself |
+
+`dir/**` matches the directory `dir` itself, not only its children. That is the agent's semantics
+and the reason the controller evaluates the agent's compiled AST instead of a second matcher:
+`build/**` excludes the entry `build` (a directory) and `build/x`, and also `pkg/build`.
 
 A call may add patterns (`--exclude`, or `excludes` on the tool). The union is used for that
 transaction and stored with the replica, so the next `exec`/`status` judges it against the set it
 was synced with. Nothing is guessed from the project type; a plan names generated output it is about
 to replicate, and the caller decides.
+
+An agent that advertises `workspace.policy` is the single compiler: the controller asks it for the
+AST (`policy.compile`), scans with a direct port of the agent's evaluator, and binds the plan token
+(`fleet-plan-v2`, including `matcherDigest`) to that AST. The agent recompiles the raw excludes at
+`sync.begin` and refuses a different digest as `POLICY_MISMATCH` before any journal. A 0.12 agent
+that lacks the capability keeps the older controller-side matcher; that path is deprecated, has no
+sweep and no invariant claim, and differs for a pattern such as `build/**` on the directory `build`
+itself.
 
 Patterns are compiled before `fleet init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.

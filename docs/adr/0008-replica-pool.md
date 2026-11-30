@@ -188,8 +188,9 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   sync/exec never open, acquire or release it. `syncWorkspace` without a claim is the standalone
   path: it opens, claims and releases in `finally`.
 - **Plan token.** The token is `fleet-plan-v2:` + SHA-256 of canonical
-  `{workspaceId, hostIdentity, root, excludes: sorted unique, desiredManifestDigest}`. The desired
-  digest is the controller's sorted-path manifest digest, not the agent base. The token is
+  `{workspaceId, hostIdentity, root, excludes: sorted unique, matcherDigest, desiredManifestDigest}`.
+  `matcherDigest` is the agent-compiled exclude AST digest (empty only on the deprecated 0.12
+  fallback). The desired digest is the controller's sorted-path manifest digest, not the agent base. The token is
   replica-independent and survives a different change list; a changed local source, policy,
   workspace, host or root invalidates it. An apply rescans and compares it before opening or
   claiming. Preview target selection uses `replica.list`: free affinity (`lastOwner`), free desired

@@ -100,7 +100,9 @@ Both are excellent at what they do, and both create a second contract:
 - a bash wrapper cannot stream with backpressure, cannot report structured progress, and needs
   quoted-script tricks for cancellation;
 - rsync excludes must stay byte-for-byte compatible with the manifest matcher, or the plan and the
-  transfer disagree — a class of bug we had to test around.
+  transfer disagree — a class of bug we had to test around. This is why the agent is the single
+  exclude compiler: the controller evaluates the agent's AST instead of maintaining a second
+  matcher.
 
 The agent owns both the file semantics and the process semantics in one place. This costs an
 installed binary per node. That is the trade: one contract instead of three.
@@ -165,7 +167,8 @@ agent claims a different replica and runs the same flow concurrently.
    claims or provisions.
 2. **Approve.** The plan token is
    `fleet-plan-v2:` + SHA-256 of canonical
-   `{workspaceId, hostIdentity, root, excludes: sorted-unique, desiredManifestDigest}`. It is
+   `{workspaceId, hostIdentity, root, excludes: sorted-unique, matcherDigest, desiredManifestDigest}`.
+   `matcherDigest` is the agent-compiled AST digest (empty on the deprecated 0.12 path). It is
    replica-independent. An apply rescans and compares it before opening or claiming.
 3. **Claim.** A standalone sync opens the workspace, acquires one claim and releases it in
    `finally`. A run opens once, acquires one claim, and passes the same claim through sync and

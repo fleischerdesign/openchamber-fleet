@@ -32,6 +32,10 @@ pub struct TxnRecord {
     pub base_generation: u64,
     pub phase: String,
     pub policy: Policy,
+    /// Digest of the compiled exclude AST supplied by the controller. `None` for legacy
+    /// transactions that only carry raw patterns.
+    #[serde(default, rename = "matcherDigest")]
+    pub matcher_digest: Option<String>,
     #[serde(default, rename = "leaseId")]
     pub lease_id: String,
     /// The pool claim that owns this transaction. Old journals have an empty value and are owned
@@ -57,6 +61,7 @@ pub struct TxnRecord {
     pub started_at: u64,
 }
 
+#[allow(dead_code)]
 pub fn begin(
     replica: &Replica,
     policy: Policy,
@@ -71,12 +76,14 @@ pub fn begin(
         txn_id,
         claim_id,
         None,
+        None,
         Vec::new(),
     )
 }
 
 /// Begin a transaction seeded from a published manifest. This is the `known` mode: the controller
 /// skips `sync.entries` and plans/commits against the seeded entries.
+#[allow(clippy::too_many_arguments)]
 pub fn begin_with_entries(
     replica: &Replica,
     policy: Policy,
@@ -84,6 +91,7 @@ pub fn begin_with_entries(
     txn_id: &str,
     claim_id: &str,
     source_manifest: Option<String>,
+    matcher_digest: Option<String>,
     entries: Vec<Entry>,
 ) -> Result<TxnRecord, String> {
     if workspace::read_journal(&replica.state)?.is_some() {
@@ -105,6 +113,7 @@ pub fn begin_with_entries(
         base_generation,
         phase: "entries".into(),
         policy,
+        matcher_digest,
         lease_id: claim_id.to_string(),
         claim_id: claim_id.to_string(),
         replica_id: replica.id,
@@ -138,8 +147,27 @@ pub fn add_entries(
             .map(|entry| entry.path.clone())
             .collect();
     }
+    // The invariant path streams a manifest the controller already filtered with the agent's
+    // compiled AST. An excluded entry means the controller evaluated a different policy, which is
+    // a contract violation and must never be repaired silently. Store-seeded (`known`) entries
+    // and legacy transactions (no matcher digest) keep the filtering behavior.
+    let streamed_contract = record.matcher_digest.is_some() && record.source_manifest.is_none();
+    let compiled = if streamed_contract {
+        Some(record.policy.compile()?)
+    } else {
+        None
+    };
     for entry in entries {
         entry.validate()?;
+        if let Some(policy) = &compiled {
+            if policy.is_excluded(&entry.path, entry.is_dir()) {
+                return Err(format!(
+                    "INVALID_REQUEST streamed entry {} is excluded by matcher {}",
+                    entry.path,
+                    record.matcher_digest.as_deref().unwrap_or_default()
+                ));
+            }
+        }
         if !record.seen.insert(entry.path.clone()) {
             return Err(format!("duplicate entry {}", entry.path));
         }
@@ -208,12 +236,20 @@ pub fn compute(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, 
     let policy = record.policy.compile()?;
     // Excluded entries are unmanaged: remove them before the plan, store completion, residual
     // repair and published manifest. A materialization must never write an excluded local file.
-    let desired_entries: Vec<Entry> = record
-        .entries
-        .iter()
-        .filter(|entry| !policy.is_excluded(&entry.path, entry.is_dir()))
-        .cloned()
-        .collect();
+    // Streamed entries under a verified matcher digest were already filtered by the controller;
+    // an excluded entry there is rejected in `add_entries`, not filtered here. Store-seeded and
+    // legacy transactions keep the filtering step.
+    let streamed_contract = record.matcher_digest.is_some() && record.source_manifest.is_none();
+    let desired_entries: Vec<Entry> = if streamed_contract {
+        record.entries.clone()
+    } else {
+        record
+            .entries
+            .iter()
+            .filter(|entry| !policy.is_excluded(&entry.path, entry.is_dir()))
+            .cloned()
+            .collect()
+    };
     let desired = Manifest::from_entries(desired_entries)?;
 
     let old: BTreeMap<&str, &Entry> = replica
@@ -546,8 +582,25 @@ fn mtime_watermark(replica: &Replica) -> i64 {
 }
 
 /// Stable digest of the policy that produced a generation, used by the no-op fast path.
+///
+/// The agent is the compiler: the digest covers the compiled matcher identities, never the raw
+/// pattern strings. Field order is declaration order and is part of the canonical encoding.
 pub fn policy_digest(policy: &Policy) -> Result<String, String> {
-    let bytes = serde_json::to_vec(policy).map_err(|error| error.to_string())?;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PolicyIdentity {
+        matcher_digest: String,
+        preserve_digest: String,
+        delete_managed: bool,
+    }
+    let identity = PolicyIdentity {
+        matcher_digest: crate::model::matcher_digest_for(&policy.excludes)
+            .map_err(|error| format!("INVALID_REQUEST {error}"))?,
+        preserve_digest: crate::model::matcher_digest_for(&policy.preserve)
+            .map_err(|error| format!("INVALID_REQUEST {error}"))?,
+        delete_managed: policy.delete_managed,
+    };
+    let bytes = serde_json::to_vec(&identity).map_err(|error| error.to_string())?;
     Ok(format!("sha256:{}", crate::model::sha256_hex(&bytes)))
 }
 

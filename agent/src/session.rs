@@ -28,9 +28,9 @@ use crate::sync::{self, TxnRecord};
 use crate::workspace::{self, Registry, Replica};
 
 pub const PROTOCOL_MAJOR: u64 = 1;
-/// The agent speaks 1.2 and accepts any 1.x controller whose minor is at least 1. Older
+/// The agent speaks 1.3 and accepts any 1.x controller whose minor is at least 1. Older
 /// controllers therefore keep working against the replica-pool agent.
-pub const PROTOCOL_MINOR: u64 = 2;
+pub const PROTOCOL_MINOR: u64 = 3;
 pub const PROTOCOL_MINOR_MIN: u64 = 1;
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -40,6 +40,8 @@ pub struct Capabilities {
     pub workspace_probe: bool,
     pub workspace_preview: bool,
     pub workspace_replicas: bool,
+    /// The agent compiles exclude patterns and classifies paths with the same AST.
+    pub workspace_policy: bool,
     pub exec: bool,
     pub artifact: bool,
     pub transfer: bool,
@@ -52,6 +54,7 @@ impl Default for Capabilities {
             workspace_probe: true,
             workspace_preview: true,
             workspace_replicas: true,
+            workspace_policy: true,
             exec: true,
             artifact: true,
             transfer: true,
@@ -74,6 +77,9 @@ impl Capabilities {
         if self.workspace_replicas {
             map.insert("workspace.replicas".into(), json!(1));
         }
+        if self.workspace_policy {
+            map.insert("workspace.policy".into(), json!(1));
+        }
         if self.exec {
             map.insert("exec".into(), json!(1));
         }
@@ -92,6 +98,7 @@ impl Capabilities {
             "workspace.probe" => self.workspace_probe,
             "workspace.preview" => self.workspace_preview,
             "workspace.replicas" => self.workspace_replicas,
+            "workspace.policy" => self.workspace_policy,
             "exec" => self.exec,
             "artifact" => self.artifact,
             "transfer" => self.transfer,
@@ -234,6 +241,8 @@ impl Session {
             "replica.claim" => self.replica_claim(&request),
             "replica.release" => self.replica_release(&request),
             "replica.list" => self.replica_list(&request),
+            "policy.compile" => self.policy_compile(&request),
+            "policy.classify" => self.policy_classify(&request),
             "store.pin" => self.store_pin(&request),
             "store.unpin" => self.store_unpin(&request),
             "store.gc" => self.store_gc(&request),
@@ -904,6 +913,91 @@ impl Session {
         }
     }
 
+    /// Compile excludes into the versioned AST and return its canonical digest.
+    fn policy_compile(&mut self, request: &Request) -> Action {
+        let excludes = match excludes_param(&request.params) {
+            Ok(excludes) => excludes,
+            Err(error) => return usage_error(request, &error),
+        };
+        match crate::model::compile_matcher_digest(&excludes) {
+            Ok((ast, matcher_digest)) => Action::Reply(rpc::response(
+                &request.id,
+                json!({"ast": ast, "matcherDigest": matcher_digest}),
+            )),
+            Err(error) => Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", &error, false)),
+        }
+    }
+
+    /// Differential oracle: compile the excludes, check the caller's digest, classify each path.
+    fn policy_classify(&mut self, request: &Request) -> Action {
+        let excludes = match excludes_param(&request.params) {
+            Ok(excludes) => excludes,
+            Err(error) => return usage_error(request, &error),
+        };
+        let Some(provided) = request.params.get("matcherDigest").and_then(Value::as_str) else {
+            return usage_error(request, "matcherDigest is required");
+        };
+        if !crate::model::is_digest(provided) {
+            return usage_error(request, "matcherDigest must be sha256:<hex>");
+        }
+        let ast = match crate::model::compile_matcher(&excludes) {
+            Ok(ast) => ast,
+            Err(error) => {
+                return Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", &error, false))
+            }
+        };
+        let actual = crate::model::matcher_digest(&ast);
+        if actual != provided {
+            return Action::Reply(rpc::error(
+                &request.id,
+                "POLICY_MISMATCH",
+                &format!("matcher digest {provided} does not match the compiled excludes {actual}"),
+                false,
+            ));
+        }
+        let Some(entries) = request.params.get("entries").and_then(Value::as_array) else {
+            return usage_error(request, "entries must be an array");
+        };
+        if entries.len() > crate::model::MAX_MATCHER_ENTRIES {
+            return usage_error(
+                request,
+                &format!(
+                    "entries has {} items; the limit is {}",
+                    entries.len(),
+                    crate::model::MAX_MATCHER_ENTRIES
+                ),
+            );
+        }
+        let mut excluded = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(path) = entry.get("path").and_then(Value::as_str) else {
+                return usage_error(request, &format!("entries[{index}].path must be a string"));
+            };
+            if path.len() > crate::model::MAX_MATCHER_PATH_BYTES {
+                return usage_error(
+                    request,
+                    &format!(
+                        "entries[{index}].path is {} bytes; the limit is {}",
+                        path.len(),
+                        crate::model::MAX_MATCHER_PATH_BYTES
+                    ),
+                );
+            }
+            let Some(is_dir) = entry.get("isDir").and_then(Value::as_bool) else {
+                return usage_error(
+                    request,
+                    &format!("entries[{index}].isDir must be a boolean"),
+                );
+            };
+            excluded.push(crate::model::matches_with_ancestors(
+                &ast.patterns,
+                path,
+                is_dir,
+            ));
+        }
+        Action::Reply(rpc::response(&request.id, json!({"excluded": excluded})))
+    }
+
     fn sync_begin(&mut self, request: &Request) -> Action {
         let claim_ref = request
             .params
@@ -942,6 +1036,13 @@ impl Session {
                 Err(error) => return usage_error(request, &format!("invalid policy: {error}")),
             },
             None => Policy::default(),
+        };
+        // The controller compiled the excludes with this agent and now asks the agent to apply
+        // that exact AST. Recompile the raw patterns and refuse a mismatch before any journal is
+        // written. An old controller sends no digest and keeps the legacy raw-policy behavior.
+        let matcher_digest = match check_matcher_digest(&request.params, &policy) {
+            Ok(digest) => digest,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
         let policy_digest = match sync::policy_digest(&policy) {
             Ok(digest) => digest,
@@ -1073,9 +1174,19 @@ impl Session {
                 &txn_id,
                 claim,
                 desired.clone(),
+                matcher_digest.clone(),
                 manifest.entries,
             ),
-            None => sync::begin(&replica, policy, base, &txn_id, claim),
+            None => sync::begin_with_entries(
+                &replica,
+                policy,
+                base,
+                &txn_id,
+                claim,
+                None,
+                matcher_digest.clone(),
+                Vec::new(),
+            ),
         };
         match begun {
             Ok(record) => {
@@ -1170,6 +1281,10 @@ impl Session {
             },
             None => Policy::default(),
         };
+        let matcher_digest = match check_matcher_digest(&request.params, &policy) {
+            Ok(digest) => digest,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
         let (replica, state) = if replica_id == 0 {
             let workspace = match workspace::preview_workspace(workspace_id, root) {
                 Ok(workspace) => workspace,
@@ -1209,6 +1324,7 @@ impl Session {
             base_generation: replica.generation,
             phase: "entries".into(),
             policy,
+            matcher_digest,
             lease_id: String::new(),
             claim_id: String::new(),
             replica_id: replica.id,
@@ -2642,6 +2758,49 @@ fn usage_error(request: &Request, message: &str) -> Action {
     Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", message, false))
 }
 
+/// Read `excludes` as an array of strings. Empty is valid; a missing or malformed value is not.
+fn excludes_param(params: &Value) -> Result<Vec<String>, String> {
+    let Some(value) = params.get("excludes") else {
+        return Err("excludes is required".into());
+    };
+    let Some(entries) = value.as_array() else {
+        return Err("excludes must be an array of strings".into());
+    };
+    let mut patterns = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(pattern) = entry.as_str() else {
+            return Err(format!("excludes[{index}] must be a string"));
+        };
+        patterns.push(pattern.to_string());
+    }
+    Ok(patterns)
+}
+
+/// Recompile the raw excludes and compare a controller-supplied matcher digest.
+///
+/// Returns `Ok(None)` when the controller is a legacy one and sent no digest. A malformed value is
+/// `INVALID_REQUEST`; a valid but different digest is `POLICY_MISMATCH`. Both are decided before a
+/// journal exists.
+fn check_matcher_digest(params: &Value, policy: &Policy) -> Result<Option<String>, String> {
+    let Some(value) = params.get("matcherDigest") else {
+        return Ok(None);
+    };
+    let Some(provided) = value.as_str() else {
+        return Err("INVALID_REQUEST matcherDigest must be sha256:<hex>".into());
+    };
+    if !crate::model::is_digest(provided) {
+        return Err("INVALID_REQUEST matcherDigest must be sha256:<hex>".into());
+    }
+    let (_, actual) = crate::model::compile_matcher_digest(&policy.excludes)
+        .map_err(|error| format!("INVALID_REQUEST {error}"))?;
+    if actual != provided {
+        return Err(format!(
+            "POLICY_MISMATCH matcher digest {provided} does not match the compiled excludes {actual}"
+        ));
+    }
+    Ok(Some(provided.to_string()))
+}
+
 fn error_response(id: &Value, message: &str) -> String {
     let mut parts = message.splitn(2, ' ');
     let candidate = parts.next().unwrap_or("INTERNAL");
@@ -2675,6 +2834,7 @@ fn error_response(id: &Value, message: &str) -> String {
         "MANIFEST_MISMATCH",
         "STORE_CORRUPT",
         "WORKSPACE_MANAGED",
+        "POLICY_MISMATCH",
     ];
     if known.contains(&candidate) {
         rpc::error(
@@ -2822,6 +2982,55 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":3,"method":"workspace.status","params":{}}"#,
         );
         assert_eq!(response["error"]["code"], "NOT_INITIALIZED");
+    }
+
+    #[test]
+    fn policy_rpc_compiles_and_classifies_with_the_same_ast() {
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let compiled = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"policy.compile","params":{
+                "excludes":["build/**","/dist","*.log"]}}),
+        );
+        let digest = compiled["result"]["matcherDigest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(crate::model::is_digest(&digest), "{compiled}");
+        let classified = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"k","method":"policy.classify","params":{
+            "excludes":["build/**","/dist","*.log"],
+            "matcherDigest":digest,
+            "entries":[
+                {"path":"build","isDir":true},
+                {"path":"build/x","isDir":false},
+                {"path":"src/dist","isDir":true},
+                {"path":"","isDir":false},
+                {"path":"資料/ログ.log","isDir":false}
+            ]}}),
+        );
+        assert_eq!(
+            classified["result"]["excluded"],
+            json!([true, true, false, false, true])
+        );
+        let mismatch = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"policy.classify","params":{
+                "excludes":["*.log"],
+                "matcherDigest":digest,
+                "entries":[]}}),
+        );
+        assert_eq!(mismatch["error"]["code"], "POLICY_MISMATCH");
+        assert_eq!(
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"i","method":"policy.compile","params":{
+                    "excludes":[".."]}}),
+            )["error"]["code"],
+            "INVALID_REQUEST"
+        );
     }
 
     #[test]

@@ -172,7 +172,8 @@ impl CompiledPolicy {
     }
 }
 
-fn matches_with_ancestors(patterns: &[Pattern], path: &str, is_dir: bool) -> bool {
+/// Public entry point for the controller's portable evaluator and the classify oracle.
+pub fn matches_with_ancestors(patterns: &[Pattern], path: &str, is_dir: bool) -> bool {
     let parts: Vec<&str> = path
         .split('/')
         .filter(|segment| !segment.is_empty())
@@ -190,18 +191,96 @@ fn matches_with_ancestors(patterns: &[Pattern], path: &str, is_dir: bool) -> boo
     false
 }
 
-#[derive(Debug, Clone)]
-enum Segment {
+/// Wire form of one compiled path segment.
+///
+/// `{"kind":"any-depth"}` matches zero or more path segments; `{"kind":"glob","glob":"name"}`
+/// matches exactly one segment through `glob_match`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "glob", rename_all = "kebab-case")]
+pub enum Segment {
     AnyDepth,
     Glob(String),
 }
 
-#[derive(Debug, Clone)]
-struct Pattern {
-    anchored: bool,
-    dir_only: bool,
-    has_slash: bool,
-    segments: Vec<Segment>,
+/// Wire form of one compiled exclude pattern.
+///
+/// Serde emits the fields in declaration order; that order is the canonical encoding used by
+/// [`matcher_digest`]. Do not reorder the fields without bumping [`MATCHER_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pattern {
+    pub anchored: bool,
+    pub dir_only: bool,
+    pub has_slash: bool,
+    pub segments: Vec<Segment>,
+}
+
+/// Versioned envelope returned by `policy.compile` and hashed by `matcher_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatcherAst {
+    pub version: u64,
+    pub patterns: Vec<Pattern>,
+}
+
+pub const MATCHER_VERSION: u64 = 1;
+pub const MAX_MATCHER_PATTERNS: usize = 4096;
+pub const MAX_MATCHER_SEGMENTS: usize = 64;
+pub const MAX_MATCHER_PATTERN_BYTES: usize = 4096;
+pub const MAX_MATCHER_ENTRIES: usize = 10_000;
+pub const MAX_MATCHER_PATH_BYTES: usize = 4096;
+
+/// Compile patterns for the invariant path. The bounds are protocol limits, not matcher limits.
+pub fn compile_matcher(patterns: &[String]) -> Result<MatcherAst, String> {
+    if patterns.len() > MAX_MATCHER_PATTERNS {
+        return Err(format!(
+            "policy has {} patterns; the limit is {MAX_MATCHER_PATTERNS}",
+            patterns.len()
+        ));
+    }
+    for pattern in patterns {
+        if pattern.len() > MAX_MATCHER_PATTERN_BYTES {
+            return Err(format!(
+                "pattern is {} bytes; the limit is {MAX_MATCHER_PATTERN_BYTES}",
+                pattern.len()
+            ));
+        }
+        if pattern.split('/').count() > MAX_MATCHER_SEGMENTS {
+            return Err(format!(
+                "pattern {pattern:?} has more than {MAX_MATCHER_SEGMENTS} segments"
+            ));
+        }
+    }
+    Ok(MatcherAst {
+        version: MATCHER_VERSION,
+        patterns: compile_all(patterns)?,
+    })
+}
+
+/// SHA-256 over the canonical JSON of a matcher envelope (`serde_json::to_vec`).
+///
+/// The envelope is `{"version":1,"patterns":[...]}`. Pattern fields serialize in declaration
+/// order (`anchored`, `dirOnly`, `hasSlash`, `segments`), and each segment serializes as
+/// `{"kind":"any-depth"}` or `{"kind":"glob","glob":"..."}`. Serde produces no whitespace.
+pub fn matcher_digest(ast: &MatcherAst) -> String {
+    let bytes = serde_json::to_vec(ast).expect("matcher AST serialization cannot fail");
+    format!("sha256:{}", sha256_hex(&bytes))
+}
+
+/// Compile and hash in one step; used by the agent and by the controller-facing RPC.
+pub fn compile_matcher_digest(patterns: &[String]) -> Result<(MatcherAst, String), String> {
+    let ast = compile_matcher(patterns)?;
+    let digest = matcher_digest(&ast);
+    Ok((ast, digest))
+}
+
+/// Hash patterns without the RPC bounds. Journal policies written by a legacy controller keep
+/// their previous behavior; only the new wire path enforces the protocol limits.
+pub fn matcher_digest_for(patterns: &[String]) -> Result<String, String> {
+    let ast = MatcherAst {
+        version: MATCHER_VERSION,
+        patterns: compile_all(patterns)?,
+    };
+    Ok(matcher_digest(&ast))
 }
 
 fn compile_all(patterns: &[String]) -> Result<Vec<Pattern>, String> {
@@ -214,6 +293,9 @@ fn compile_all(patterns: &[String]) -> Result<Vec<Pattern>, String> {
 }
 
 fn compile_pattern(pattern: &str) -> Option<Pattern> {
+    if pattern.contains('\0') {
+        return None;
+    }
     let anchored = pattern.starts_with('/');
     let dir_only = pattern.ends_with('/');
     let body = pattern.trim_start_matches('/').trim_end_matches('/');
@@ -409,5 +491,66 @@ mod tests {
         assert!(policy.is_preserved("target", true));
         assert!(policy.is_preserved("target/debug/app", false));
         assert!(!policy.is_preserved("src/app", false));
+    }
+
+    #[test]
+    fn matcher_ast_has_a_stable_canonical_encoding() {
+        let (ast, digest) = compile_matcher_digest(&["build/**".into(), "/dist".into()]).unwrap();
+        let json = serde_json::to_string(&ast).unwrap();
+        assert_eq!(
+            json,
+            r#"{"version":1,"patterns":[{"anchored":false,"dirOnly":false,"hasSlash":true,"segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]},{"anchored":true,"dirOnly":false,"hasSlash":false,"segments":[{"kind":"glob","glob":"dist"}]}]}"#
+        );
+        assert_eq!(digest, format!("sha256:{}", sha256_hex(json.as_bytes())));
+        assert_eq!(matcher_digest(&ast), digest);
+    }
+
+    #[test]
+    fn compile_matcher_enforces_protocol_bounds() {
+        assert!(compile_matcher(&vec!["a".to_string(); MAX_MATCHER_PATTERNS]).is_ok());
+        assert!(compile_matcher(&vec!["a".to_string(); MAX_MATCHER_PATTERNS + 1]).is_err());
+        assert!(compile_matcher(&["x".repeat(MAX_MATCHER_PATTERN_BYTES)]).is_ok());
+        assert!(compile_matcher(&["x".repeat(MAX_MATCHER_PATTERN_BYTES + 1)]).is_err());
+        let long = vec!["a".to_string(); MAX_MATCHER_SEGMENTS].join("/");
+        assert!(compile_matcher(&[long]).is_ok());
+        let too_long = vec!["a".to_string(); MAX_MATCHER_SEGMENTS + 1].join("/");
+        assert!(compile_matcher(&[too_long]).is_err());
+        assert!(compile_matcher(&["".into()]).is_err());
+        assert!(compile_matcher(&["a/../b".into()]).is_err());
+    }
+
+    #[test]
+    fn matcher_fixture_agrees_with_the_normative_examples() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../protocol/fixtures/matcher.json"
+        );
+        let fixture: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(path).unwrap_or_else(|error| panic!("read {path}: {error}")),
+        )
+        .expect("matcher fixture is valid JSON");
+        let cases = fixture["cases"].as_array().expect("cases array");
+        for case in cases {
+            let name = case["name"].as_str().unwrap_or("unnamed");
+            let patterns: Vec<String> = case["patterns"]
+                .as_array()
+                .expect("patterns array")
+                .iter()
+                .map(|value| value.as_str().expect("pattern string").to_string())
+                .collect();
+            let compiled =
+                compile_matcher(&patterns).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let entries = case["paths"].as_array().expect("paths array");
+            for entry in entries {
+                let path = entry["path"].as_str().expect("path string");
+                let is_dir = entry["isDir"].as_bool().expect("isDir bool");
+                let excluded = entry["excluded"].as_bool().expect("excluded bool");
+                assert_eq!(
+                    matches_with_ancestors(&compiled.patterns, path, is_dir),
+                    excluded,
+                    "{name}: {path} isDir={is_dir}"
+                );
+            }
+        }
     }
 }

@@ -95,6 +95,8 @@ Identifiers are strings.
 | `stream.credit` | C→A | grant N bytes of output credit |
 | `transfer.put` | C→A | upload one file below a workspace root |
 | `transfer.get` | C→A | stream one file below a workspace root |
+| `policy.compile` | C→A | compile excludes into the versioned matcher AST |
+| `policy.classify` | C→A | classify paths with a compiled matcher (differential oracle) |
 | `doctor` | C→A | environment facts and limits |
 
 A response carries exactly one of `result` or `error`.
@@ -105,19 +107,21 @@ The first control message MUST be `session.initialize`:
 
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
-  "protocol":{"major":1,"minor":2},
+  "protocol":{"major":1,"minor":3},
   "client":{"name":"fleet","version":"0.2.0","instance":"8d1f…"},
-  "capabilities":["workspace.sync@1","workspace.replicas@1","exec@1","artifact@1"]
+  "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@1",
+                  "exec@1","artifact@1"]
 }}
 ```
 
 The result:
 
 ```json
-{"protocol":{"major":1,"minor":2},
+{"protocol":{"major":1,"minor":3},
  "agent":{"version":"0.12.0","build":"2026-11-23","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
-                 "workspace.replicas":1,"exec":1,"artifact":1,"transfer":1},
+                 "workspace.replicas":1,"workspace.policy":1,
+                 "exec":1,"artifact":1,"transfer":1},
  "limits":{"maxFrame":16777216,"maxChunk":1048576,"maxControl":1048576,"maxStreams":32,
            "maxManifestEntries":500000,"defaultLeaseMs":300000,
            "defaultMaxReplicas":4,"maxReplicasCap":16,"defaultReplicaIdleHours":168}}
@@ -126,10 +130,13 @@ The result:
 Rules:
 
 - A major mismatch or a controller minor below 1 is `UNSUPPORTED_PROTOCOL`; the agent closes after
-  the error response, before any workspace operation. The agent reports minor 2 and accepts any
+  the error response, before any workspace operation. The agent reports minor 3 and accepts any
   1.x controller with minor at least 1, so a 1.1 controller keeps working against the replica-pool
   agent. Mixed versions therefore cannot stage a journal and fail later.
-- A capability the client requires but the agent lacks is `UNSUPPORTED_CAPABILITY`.
+- A capability the client requires but the agent lacks is `UNSUPPORTED_CAPABILITY`. A 0.12 agent
+  rejects `workspace.policy@1`, so a controller that wants the invariant matcher MAY probe with it
+  and reconnect with the legacy required set on `UNSUPPORTED_CAPABILITY`; the deprecated
+  controller-side matcher is then used for that session and no invariant is claimed.
 - `installationId` is stable per agent installation (a file in the state directory). It identifies
   the node, not the connection.
 - The agent MUST refuse every other method before a successful handshake with `NOT_INITIALIZED`.
@@ -378,10 +385,57 @@ Policy per transaction:
 - A file that is both excluded and preserved is simply untouched.
 - Paths under `.git` are ordinary entries; no special casing.
 
+#### 7.3.1 Compiled matcher
+
+The agent is the single compiler of exclude patterns. A controller that advertises
+`workspace.policy@1` MUST compile through `policy.compile`, evaluate the returned AST, and send the
+digest with every transaction. The controller's portable evaluator is a direct port of
+`matches_with_ancestors`/`match_segments`/`glob_match`; it never parses patterns and never uses a
+regular expression.
+
+`policy.compile {excludes: string[]}` → `{ast, matcherDigest}`. It is agent-level: it needs no
+workspace and no handshake beyond the session.
+
+The AST is a versioned envelope. `MATCHER_VERSION` is 1.
+
+```json
+{"version":1,
+ "patterns":[
+   {"anchored":false,"dirOnly":false,"hasSlash":true,
+    "segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]}]}
+```
+
+`matcherDigest` is `sha256:` followed by SHA-256 over the canonical JSON of that envelope, encoded
+by Serde with fields in declaration order: `version`, `patterns`; then `anchored`, `dirOnly`,
+`hasSlash`, `segments`; a segment is `{"kind":"any-depth"}` or
+`{"kind":"glob","glob":"…"}`. Key order on the JSON-RPC wire is not semantic; only the declared
+order is hashed. The order and the segment form are part of version 1: changing either starts a new
+matcher version.
+
+Bounds, enforced with `INVALID_REQUEST`: at most 4096 patterns, 64 segments per pattern, and 4096
+UTF-8 bytes per pattern. An empty pattern, a NUL, or a `..` segment is invalid.
+
+`policy.classify {excludes, matcherDigest, entries:[{path,isDir}]}` → `{excluded: boolean[]}`. The
+agent recompiles `excludes`, compares `matcherDigest`, and classifies each path with the same
+evaluator. It is the differential oracle for tests and `doctor`. A valid but different digest is
+`POLICY_MISMATCH`; at most 10 000 entries and 4096 UTF-8 bytes per path, otherwise
+`INVALID_REQUEST`. An empty path classifies as not excluded.
+
+A transaction whose `sync.begin`/`sync.previewBegin` carries `matcherDigest` has committed to that
+AST. The agent recompiles the raw `policy.excludes` before creating a journal and refuses a
+different digest as `POLICY_MISMATCH`. Entries streamed through `sync.entries` (or
+`sync.previewEntries`) are then already filtered: an excluded entry is `INVALID_REQUEST`, never a
+silent filter. Store-seeded `known` manifests and legacy transactions without a digest keep the
+filtering step. A controller that lacks `workspace.policy` uses the deprecated controller-side
+matcher: that path has no sweep and no invariant claim, and its `build/**` result differs from the
+agent's for the directory `build` itself.
+
 ### 7.4 Transaction
 
-1. `sync.begin {workspaceId?, claimId|leaseId, baseGeneration, policy, desiredManifestDigest?,
-   baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. `baseGeneration` must equal the replica's current
+1. `sync.begin {workspaceId?, claimId|leaseId, baseGeneration, policy, matcherDigest?,
+   desiredManifestDigest?, baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. When
+   `matcherDigest` is present, the agent recompiles `policy.excludes` and refuses another digest as
+   `POLICY_MISMATCH` before writing a journal. `baseGeneration` must equal the replica's current
    generation, else `GENERATION_MISMATCH`. The journal records the owning claim and replica;
    every transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
    identifies the workspace.
@@ -391,8 +445,9 @@ Policy per transaction:
      applied policy, every referenced store blob exists, the current manifest contains no entry
      excluded by this policy, and verification is clean. A missing store blob or an excluded entry
      skips this shortcut so the transaction can upload/repair the store or filter the managed set.
-     No journal and no transaction are created; `txnId` is absent. The result carries `generation`
-     and `manifestDigest`.
+     The policy digest hashes the compiled matcher identities (the excludes and preserve AST
+     digests plus `deleteManaged`), never the raw pattern strings. No journal and no transaction
+     are created; `txnId` is absent. The result carries `generation` and `manifestDigest`.
    - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
      the replica manifest and the manifest is clean under the policy, it may take `noop` even if
      the store is incomplete: the tree already is the desired content. A legacy state without a
@@ -442,7 +497,7 @@ running job; transactions on other replicas proceed in parallel.
 
 #### Read-only preview
 
-`sync.previewBegin {workspaceId, root, replicaId?, policy}` →
+`sync.previewBegin {workspaceId, root, replicaId?, policy, matcherDigest?}` →
 `{txnId, generation, state, root, manifestDigest, replicaId}` loads the selected replica's current
 manifest without opening or creating it. `replicaId` defaults to 0. `sync.previewEntries`,
 `sync.previewPlan` and `sync.previewPage` all compute against that replica. `sync.previewEnd`
@@ -645,6 +700,11 @@ Structured details are additive and ignored by old clients:
 | control frame | 1 MiB | reject |
 | data frame | 1 MiB | reject |
 | manifest entries | 500 000 | reject the transaction |
+| matcher patterns | 4096 | `INVALID_REQUEST` from `policy.compile` |
+| matcher segments/pattern | 64 | `INVALID_REQUEST` from `policy.compile` |
+| matcher pattern bytes | 4096 | `INVALID_REQUEST` from `policy.compile` |
+| classify entries | 10 000 | `INVALID_REQUEST` |
+| classify path bytes | 4096 | `INVALID_REQUEST` |
 | streams per session | 32 | reject |
 | spool per stream | 8 MiB | block or truncate per job policy |
 | lease/claim TTL | 300 000 ms | advisory; the claim lives with its connection |

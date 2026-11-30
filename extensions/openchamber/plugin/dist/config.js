@@ -990,6 +990,11 @@ function requireStringArray(value, where) {
 /**
  * Compile the supported rsync exclude subset.
  *
+ * @deprecated Legacy fallback only. A `workspace.policy` agent compiles the patterns and the
+ * controller evaluates the returned AST (`src/v1/matcher.ts`); the two matchers are not identical
+ * (`build/**` matches the directory `build` only in the agent). Keep this for 0.12 agents; do not
+ * use it for a new sync when `policy.compile` is available.
+ *
  * - `name` matches that basename at any depth;
  * - `name/` matches directories of that name at any depth;
  * - `/name` is anchored to the workspace root;

@@ -13,7 +13,7 @@
             "params": {
               "protocol": {
                 "major": 1,
-                "minor": 2
+                "minor": 3
               },
               "client": {
                 "name": "fleet",
@@ -24,7 +24,8 @@
                 "workspace.sync@1",
                 "exec@1",
                 "artifact@1",
-                "workspace.replicas@1"
+                "workspace.replicas@1",
+                "workspace.policy@1"
               ]
             }
           }
@@ -36,7 +37,7 @@
             "result": {
               "protocol": {
                 "major": 1,
-                "minor": 2
+                "minor": 3
               },
               "agent": {
                 "os": "string",
@@ -48,7 +49,8 @@
                 "workspace.sync": 1,
                 "exec": 1,
                 "artifact": 1,
-                "workspace.replicas": 1
+                "workspace.replicas": 1,
+                "workspace.policy": 1
               },
               "limits": {
                 "maxControl": "number",

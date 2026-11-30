@@ -78,9 +78,10 @@ cannot be combined with `--plan`/`--apply`. `fleet sync --plan`, `fleet status`,
 inspection and `fleet fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
 prints a `plan-token`. The token is `fleet-plan-v2:` over
-`{workspaceId, hostIdentity, root, sorted unique excludes, desiredManifestDigest}`. It binds the
-desired state and the host/root; it intentionally does not bind an agent installation or a
-generation, and it stays valid across replicas and change lists. `fleet sync --apply
+`{workspaceId, hostIdentity, root, sorted unique excludes, matcherDigest, desiredManifestDigest}`.
+`matcherDigest` is the agent's compiled AST digest and is empty only on the deprecated 0.12 path. It
+binds the desired state and the host/root; it intentionally does not bind an agent installation or
+a generation, and it stays valid across replicas and change lists. `fleet sync --apply
 --plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
 before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
 `fleet sync --apply` operator action; normal runs never adopt an existing unmanaged directory and

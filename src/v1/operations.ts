@@ -7,9 +7,12 @@ import { AgentClient } from './client.js';
 import { acquireClaim, supportsReplicaPool } from './claim.js';
 import type { ReplicaClaim } from './claim.js';
 import { AgentError } from './errors.js';
+import { compileMatcherAst, parseMatcherAst } from './matcher.js';
+import type { CompiledMatcher, MatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
 import type { Entry } from './workspace.js';
 import { spawnTransport, sshTransport } from './transport.js';
+import type { AgentTransport } from './transport.js';
 
 export interface Host {
   readonly ssh: string;
@@ -29,17 +32,46 @@ const MAX_ENTRY_BYTES = 700 * 1024;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DEFAULT_EXEC_WAIT_MS = 24 * 60 * 60 * 1000;
 
+const LEGACY_CAPABILITIES = ['workspace.sync@1', 'exec@1', 'artifact@1'] as const;
+const MATCHER_CAPABILITY = 'workspace.policy@1';
+
+/**
+ * A 0.12 agent closes the session when it is asked to require an unknown capability. Probe with
+ * `workspace.policy@1`; on `UNSUPPORTED_CAPABILITY` reconnect with the legacy required set and use
+ * the deprecated TS matcher. A new agent advertises `workspace.policy` and keeps the first client.
+ */
+async function connectWithPolicyProbe(transport: () => AgentTransport): Promise<AgentClient> {
+  try {
+    return await AgentClient.connect(transport(), {
+      capabilities: [...LEGACY_CAPABILITIES, MATCHER_CAPABILITY],
+    });
+  } catch (error) {
+    if (!(error instanceof AgentError)
+      || error.code !== 'UNSUPPORTED_CAPABILITY'
+      || !error.message.includes('workspace.policy')) {
+      throw error;
+    }
+    return AgentClient.connect(transport(), {
+      capabilities: [...LEGACY_CAPABILITIES],
+    });
+  }
+}
+
 export async function connectSsh(host: Host, options: ConnectOptions = {}): Promise<AgentClient> {
-  return AgentClient.connect(sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath), {
-    capabilities: ['workspace.sync@1', 'exec@1', 'artifact@1'],
-  });
+  return connectWithPolicyProbe(
+    () => sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath),
+  );
 }
 
 /** Test/in-process transport: run the agent binary directly. */
 export function connectProcess(command: string, args: readonly string[] = ['stdio']): Promise<AgentClient> {
-  return AgentClient.connect(spawnTransport(command, args), {
-    capabilities: ['workspace.sync@1', 'exec@1', 'artifact@1'],
-  });
+  return connectWithPolicyProbe(() => spawnTransport(command, args));
+}
+
+/** The agent compiles exclusions; older agents only speak the deprecated raw-pattern path. */
+export function supportsMatcherPolicy(client: AgentClient | null | undefined): boolean {
+  const capabilities = client?.info?.capabilities ?? {};
+  return capabilities['workspace.policy'] === 1 || capabilities['workspace.policy@1'] === 1;
 }
 
 function requireCapability(client: AgentClient, name: string): void {
@@ -231,12 +263,15 @@ export function syncPlanToken(input: {
   root: string;
   excludes: readonly string[];
   desiredManifestDigest: string;
+  /** Agent-compiled exclude AST digest; empty on the deprecated legacy path. */
+  matcherDigest?: string;
 }): string {
   const value = JSON.stringify({
     workspaceId: input.workspaceId,
     hostIdentity: input.hostIdentity ?? '',
     root: input.root,
     excludes: [...new Set(input.excludes)].sort(),
+    matcherDigest: input.matcherDigest ?? '',
     desiredManifestDigest: input.desiredManifestDigest,
   });
   return `fleet-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
@@ -417,6 +452,13 @@ async function previewReplicaId(
   }
 }
 
+/**
+ * Synchronize a source tree to a replica.
+ *
+ * `matcher` is the deprecated 0.12 fallback: only an agent without `workspace.policy` uses it. A
+ * new agent compiles the excludes through `policy.compile`, the scan evaluates the returned AST
+ * (`src/v1/matcher.ts`), and the ignored argument stays for source compatibility.
+ */
 export async function syncWorkspace(
   client: AgentClient,
   matcher: { matches(relPath: string, isDir: boolean): boolean },
@@ -429,8 +471,24 @@ export async function syncWorkspace(
     throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
   }
   throwIfAborted(options.signal);
+  // On a `workspace.policy` agent the agent is the only compiler: ask it for the AST, then scan
+  // with the portable port of its evaluator. The passed matcher is the deprecated 0.12 fallback.
+  let activeMatcher = matcher;
+  let matcherDigest: string | undefined;
+  if (supportsMatcherPolicy(client)) {
+    const compiled = (await client.request('policy.compile', {
+      excludes: options.excludes,
+    })) as { ast?: unknown; matcherDigest?: unknown };
+    const ast = parseMatcherAst(compiled.ast);
+    if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
+      throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
+    }
+    const agentMatcher: CompiledMatcher = { ast, matcherDigest: compiled.matcherDigest };
+    activeMatcher = compileMatcherAst(agentMatcher.ast);
+    matcherDigest = agentMatcher.matcherDigest;
+  }
   await report(options.onProgress, { phase: 'scanning' });
-  const scanned = await scanWorkspace(options.source, matcher);
+  const scanned = await scanWorkspace(options.source, activeMatcher);
   throwIfAborted(options.signal);
   await report(options.onProgress, { phase: 'scanning', entries: scanned.entries.length });
   const blobs = new Map<string, { file: string; size: number }>();
@@ -446,6 +504,7 @@ export async function syncWorkspace(
     ...(options.hostIdentity === undefined ? {} : { hostIdentity: options.hostIdentity }),
     root: options.root,
     excludes: options.excludes,
+    ...(matcherDigest === undefined ? {} : { matcherDigest }),
     desiredManifestDigest,
   });
 
@@ -466,6 +525,7 @@ export async function syncWorkspace(
         workspaceId: options.workspaceId,
         root: options.root,
         policy,
+        ...(matcherDigest === undefined ? {} : { matcherDigest }),
         ...(replicaId === undefined ? {} : { replicaId }),
       })) as {
         txnId: string;
@@ -589,6 +649,7 @@ export async function syncWorkspace(
       ...beginClaimParams(activeClaim),
       baseGeneration: activeClaim.generation,
       policy: { excludes: options.excludes, preserve: [], deleteManaged: true },
+      ...(matcherDigest === undefined ? {} : { matcherDigest }),
       ...(activeClaim.legacy ? {} : { desiredManifestDigest }),
     }) as Promise<{ txnId?: string; mode?: string; generation?: number; manifestDigest?: string }>;
     const begin = await beginPromise;

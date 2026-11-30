@@ -99,14 +99,14 @@ export class AgentClient {
     let result: AgentInfo;
     try {
       result = (await provisional.request('session.initialize', {
-        protocol: { major: 1, minor: 1 },
+        protocol: { major: 1, minor: 3 },
         client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
         capabilities: options.capabilities ?? [],
       }, options.timeoutMs ?? 15_000)) as AgentInfo;
     } catch (error) {
+      const detail = provisional.stderrSummary();
+      provisional.close();
       if (error instanceof AgentError && error.code === 'INVALID_FRAME') {
-        const detail = provisional.stderrSummary();
-        provisional.close();
         if (detail !== '') {
           throw new AgentError('INVALID_FRAME', `agent connection failed: ${detail}`, error.retryable, error.details);
         }

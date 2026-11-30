@@ -144,6 +144,11 @@
       "code": "WORKSPACE_MANAGED",
       "retryable": false,
       "meaning": "workspace already has managed state and cannot be registered as unmanaged"
+    },
+    {
+      "code": "POLICY_MISMATCH",
+      "retryable": false,
+      "meaning": "the supplied matcherDigest does not name the matcher compiled from the raw excludes"
     }
   ]
 }
