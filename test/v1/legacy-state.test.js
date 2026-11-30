@@ -27,6 +27,19 @@ after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 const matcher = compileExcludes([]);
 
+/// Delete `policyDigest` without a JSON round-trip.
+///
+/// `state.json` carries nanosecond identities (`rootIdentity.birthNs`) above
+/// `Number.MAX_SAFE_INTEGER`; `JSON.parse`/`stringify` would round them and turn the next root
+/// check into a spurious `ROOT_MISMATCH`. The legacy state this test simulates only lacks the
+/// field, so remove it textually and keep every other byte.
+function stripPolicyDigest(stateFile) {
+  const text = fs.readFileSync(stateFile, 'utf8');
+  const next = text.replace(/,\s*"policyDigest":\s*(?:"sha256:[0-9a-f]+"|null)/, '');
+  assert.notEqual(next, text, 'the state recorded a policyDigest');
+  fs.writeFileSync(stateFile, next);
+}
+
 function sourceTree(name, files) {
   const dir = path.join(base, 'sources', name);
   fs.mkdirSync(dir, { recursive: true });
@@ -185,10 +198,8 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
       fs.rmSync(path.join(stateDir, 'blobs'), { recursive: true, force: true });
       fs.rmSync(path.join(stateDir, 'manifests'), { recursive: true, force: true });
       const stateFile = path.join(stateDir, 'state.json');
-      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      delete state.policyDigest;
-      fs.writeFileSync(stateFile, JSON.stringify(state));
-      const generation = state.generation;
+      const generation = JSON.parse(fs.readFileSync(stateFile, 'utf8')).generation;
+      stripPolicyDigest(stateFile);
       const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
       const result = await runWorkspace(client, config, hostFor(root), {
         argv: ['cat', 'keep.txt'], sync: 'never', owner: 'session:digest-never',
@@ -218,9 +229,7 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
       fs.rmSync(path.join(stateDir, 'blobs'), { recursive: true, force: true });
       fs.rmSync(path.join(stateDir, 'manifests'), { recursive: true, force: true });
       const stateFile = path.join(stateDir, 'state.json');
-      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      delete state.policyDigest;
-      fs.writeFileSync(stateFile, JSON.stringify(state));
+      stripPolicyDigest(stateFile);
       fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
       const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
       await assert.rejects(runWorkspace(client, config, hostFor(root), {

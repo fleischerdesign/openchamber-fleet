@@ -87,6 +87,7 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
         .map(|metadata| workspace::RootIdentity {
             dev: metadata.dev(),
             ino: metadata.ino(),
+            birth_ns: crate::stat::birth_ns(&metadata),
         });
     let Some(expected) = value.root_identity else {
         // A legacy state without an identity cannot be compared. A root that is not a readable
@@ -102,21 +103,23 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
         });
     };
     match current {
-        Some(actual) if actual == expected => None,
+        Some(actual) if expected.matches(&actual) => None,
         Some(actual) => Some(Retention::with_data(
             "ROOT_MISMATCH",
             format!(
-                "the root inode at {} changed; expected dev {} ino {}, found dev {} ino {}",
+                "the root inode at {} changed; expected dev {} ino {} birthNs {:?}, found dev {} ino {} birthNs {:?}",
                 root.display(),
                 expected.dev,
                 expected.ino,
+                expected.birth_ns,
                 actual.dev,
-                actual.ino
+                actual.ino,
+                actual.birth_ns
             ),
             json!({
                 "root": root.to_string_lossy(),
-                "expected": {"dev": expected.dev, "ino": expected.ino},
-                "actual": {"dev": actual.dev, "ino": actual.ino},
+                "expected": {"dev": expected.dev, "ino": expected.ino, "birthNs": expected.birth_ns},
+                "actual": {"dev": actual.dev, "ino": actual.ino, "birthNs": actual.birth_ns},
             }),
         )),
         None => Some(Retention::with_data(
@@ -127,7 +130,7 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
             ),
             json!({
                 "root": root.to_string_lossy(),
-                "expected": {"dev": expected.dev, "ino": expected.ino},
+                "expected": {"dev": expected.dev, "ino": expected.ino, "birthNs": expected.birth_ns},
             }),
         )),
     }
@@ -2437,6 +2440,66 @@ mod tests {
         );
         assert!(!root1.exists(), "a retained replica is never recreated");
         drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_derived_root_with_a_reused_inode_and_a_new_birth_time_is_retained() {
+        use std::os::unix::fs::MetadataExt;
+        let base = temp("claim-root-reuse");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
+        let recorded = fs::symlink_metadata(&root1).unwrap();
+        if recorded.created().is_err() {
+            eprintln!("skipping birth-time assertion: the filesystem reports no birth time");
+            return;
+        }
+        // Replace the root with a different directory that reuses the recorded inode number.
+        fs::remove_dir(&root1).unwrap();
+        let mut reused = false;
+        for _ in 0..256 {
+            fs::create_dir(&root1).unwrap();
+            if fs::symlink_metadata(&root1).unwrap().ino() == recorded.ino() {
+                reused = true;
+                break;
+            }
+            fs::remove_dir(&root1).unwrap();
+        }
+        if !reused {
+            fs::create_dir(&root1).unwrap();
+            eprintln!("skipping inode-reuse assertion: the filesystem did not reuse the inode");
+            return;
+        }
+        assert_eq!(
+            workspace::current_root_identity(&root1).unwrap().ino,
+            recorded.ino(),
+            "the replacement has the recorded inode number"
+        );
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+
+        let mut prefer = request("victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(
+            error.code, "RECOVERY_REQUIRED",
+            "a reused inode with a new birth time is a replaced root"
+        );
+        assert_eq!(
+            error.data.as_ref().unwrap()["cause"]["code"],
+            "ROOT_MISMATCH",
+            "the birth time catches the replacement"
+        );
+        assert!(
+            state1.join("state.json").exists(),
+            "the retained state is never wiped"
+        );
+        assert!(root1.is_dir(), "the retained root is never deleted");
         drop(zero);
     }
 

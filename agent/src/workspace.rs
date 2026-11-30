@@ -38,6 +38,19 @@ impl Default for Origin {
 pub struct RootIdentity {
     pub dev: u64,
     pub ino: u64,
+    /// Birth time of the root directory; absent when the filesystem does not report one.
+    #[serde(default, rename = "birthNs")]
+    pub birth_ns: Option<i64>,
+}
+
+impl RootIdentity {
+    /// Whether the current root is still the recorded one. A recorded birth time must be present
+    /// and equal; an unrecorded one is not checked. See [`crate::stat::birth_matches`].
+    pub fn matches(&self, current: &Self) -> bool {
+        self.dev == current.dev
+            && self.ino == current.ino
+            && crate::stat::birth_matches(self.birth_ns, current.birth_ns)
+    }
 }
 
 /// A durable consent to remove or overwrite foreign paths under one compiled matcher.
@@ -69,6 +82,7 @@ pub fn current_root_identity(root: &Path) -> Option<RootIdentity> {
         .map(|metadata| RootIdentity {
             dev: metadata.dev(),
             ino: metadata.ino(),
+            birth_ns: crate::stat::birth_ns(&metadata),
         })
 }
 
@@ -91,7 +105,7 @@ pub struct WorkspaceState {
     /// The policy that produced the current manifest.
     #[serde(default)]
     pub policy: Option<AppliedPolicy>,
-    /// The root `(dev, ino)` recorded at adoption and at every commit. A mismatch is fatal.
+    /// The root identity recorded at adoption and at every commit. A mismatch is fatal.
     #[serde(default, rename = "rootIdentity")]
     pub root_identity: Option<RootIdentity>,
 }

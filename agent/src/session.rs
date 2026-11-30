@@ -1610,7 +1610,7 @@ impl Session {
                     .skip(offset)
                     .take(limit)
                     .map(|entry| {
-                        json!({"path": entry.path, "type": entry.kind, "action": entry.action})
+                        json!({"path": entry.path, "type": entry.identity.kind, "action": entry.action})
                     })
                     .collect::<Vec<_>>(),
                 preview.record.ownership.len(),
@@ -1725,7 +1725,7 @@ impl Session {
                     .skip(offset)
                     .take(limit)
                     .map(|entry| {
-                        json!({"path": entry.path, "type": entry.kind, "action": entry.action})
+                        json!({"path": entry.path, "type": entry.identity.kind, "action": entry.action})
                     })
                     .collect::<Vec<_>>(),
                 record.ownership.len(),

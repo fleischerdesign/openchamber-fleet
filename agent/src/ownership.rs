@@ -2,8 +2,9 @@
 //!
 //! A path is managed when its byte-exact relative path is in the previous committed manifest or in
 //! the desired manifest. Inodes are never used to decide ownership: a recycled inode, a rename or
-//! a hardlink must not turn a foreign path into a managed one. A recorded `(dev, ino)` is only a
-//! time-of-check/time-of-use guard for a planned delete.
+//! a hardlink must not turn a foreign path into a managed one. A recorded object identity
+//! (`type`, `dev`, `ino`, `birthNs`, `size`, `mtimeNs`) is only a time-of-check/time-of-use guard
+//! for a planned delete or overwrite.
 //!
 //! An adopted replica owns the paths in its previous manifest plus paths that do not exist. Any
 //! other existing, non-excluded path is foreign and needs a durable grant. A created replica owns
@@ -28,6 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{CompiledPolicy, Entry, Manifest, Policy};
 use crate::probe::{self, FsProbe};
+use crate::stat::ObjectIdentity;
 use crate::workspace::{AppliedPolicy, Origin};
 
 /// A scan failure. Most are I/O; an entry that cannot be represented in a manifest is
@@ -68,21 +70,11 @@ impl ScanError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipEntry {
     pub path: String,
-    #[serde(rename = "type")]
-    pub kind: String,
+    #[serde(flatten)]
+    pub identity: ObjectIdentity,
     /// `delete` for a foreign path that disappears, `overwrite` for an existing path the new
     /// manifest writes.
     pub action: String,
-    /// Identity observed while planning. It guards the delete against a path replaced by another
-    /// process after the plan; it is not an ownership key.
-    #[serde(default)]
-    pub dev: u64,
-    #[serde(default)]
-    pub ino: u64,
-    /// Nanosecond change time of the planned object. Files and symlinks include it in their
-    /// identity guard; directories compare only `(dev, ino)` because a child write bumps ctime.
-    #[serde(default, rename = "ctimeNs")]
-    pub ctime_ns: i64,
 }
 
 /// A desired path whose disk type differs from the desired type. It is applied by the same delete
@@ -122,7 +114,7 @@ pub fn digest(entries: &[OwnershipEntry]) -> String {
     for entry in sorted {
         hasher.update(entry.action.as_bytes());
         hasher.update(b"\0");
-        hasher.update(entry.kind.as_bytes());
+        hasher.update(entry.identity.kind.as_bytes());
         hasher.update(b"\0");
         hasher.update(entry.path.as_bytes());
         hasher.update(b"\n");
@@ -474,7 +466,6 @@ fn walk(
                 retained,
                 retains_content,
                 &metadata,
-                kind,
                 is_dir,
             )?
         } else {
@@ -495,7 +486,6 @@ fn walk(
                 retained,
                 retains_content,
                 &metadata,
-                kind,
                 is_dir,
                 &disk_names,
             )?
@@ -526,7 +516,6 @@ fn walk_managed(
     retained: &mut Vec<RetainedEntry>,
     retains_content: &mut HashSet<String>,
     metadata: &fs::Metadata,
-    kind: &'static str,
     is_dir: bool,
 ) -> Result<bool, ScanError> {
     let desired = desired_by_path.get(relative).copied();
@@ -542,11 +531,8 @@ fn walk_managed(
             );
             entries.push(OwnershipEntry {
                 path: relative.to_string(),
-                kind: kind.into(),
+                identity: ObjectIdentity::of(metadata),
                 action: "overwrite".into(),
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                ctime_ns: crate::stat::ctime_ns(metadata),
             });
             if input.origin == Origin::Adopted || escalation {
                 *required = true;
@@ -635,7 +621,6 @@ fn walk_foreign(
     retained: &mut Vec<RetainedEntry>,
     retains_content: &mut HashSet<String>,
     metadata: &fs::Metadata,
-    kind: &'static str,
     is_dir: bool,
     disk_names: &HashSet<std::ffi::OsString>,
 ) -> Result<bool, ScanError> {
@@ -651,11 +636,8 @@ fn walk_foreign(
         if desired_only {
             entries.push(OwnershipEntry {
                 path: sibling.clone(),
-                kind: kind.into(),
+                identity: ObjectIdentity::of(metadata),
                 action: "overwrite".into(),
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                ctime_ns: crate::stat::ctime_ns(metadata),
             });
             if input.origin == Origin::Adopted {
                 *required = true;
@@ -724,11 +706,8 @@ fn walk_foreign(
     }
     entries.push(OwnershipEntry {
         path: relative.to_string(),
-        kind: kind.into(),
+        identity: ObjectIdentity::of(metadata),
         action: "delete".into(),
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-        ctime_ns: crate::stat::ctime_ns(metadata),
     });
     // A sweep delete is not an exclusion removal: there is no path the new manifest writes.
     // A created replica owns it; an adopted replica needs a grant.
@@ -897,11 +876,15 @@ mod tests {
     fn entry(path: &str, kind: &str, action: &str) -> OwnershipEntry {
         OwnershipEntry {
             path: path.into(),
-            kind: kind.into(),
+            identity: ObjectIdentity {
+                kind: kind.into(),
+                dev: 0,
+                ino: 0,
+                birth_ns: None,
+                size: 0,
+                mtime_ns: 0,
+            },
             action: action.into(),
-            dev: 0,
-            ino: 0,
-            ctime_ns: 0,
         }
     }
 
