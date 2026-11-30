@@ -95,9 +95,11 @@ agent". A contended replica is skipped, not queued.
   returning the same error while stale. Derived replicas heal under the new claim: discard a journal
   before `applying`, resume an `applying` journal forward, wipe a never-committed materialization.
   The stat cache is derived data: a corrupt or stale cache is kept (with untracked files) and
-  rebuilt by verification, never a reason to wipe a committed replica. A corrupt authoritative
-  `state.json`/`manifest.json` or an unresumable journal still wipes a derived replica; replica 0
-  reports `STORE_CORRUPT` when selection reaches it.
+  rebuilt by verification, never a reason to wipe a committed replica. Unloadable authoritative
+  `state.json`/`manifest.json`, a stored root that differs from the replica root, an unresumable
+  journal, and a root missing or replaced since its recorded `rootIdentity` are retained, never
+  wiped; selection moves past them. Replica 0 reports `STORE_CORRUPT` when selection reaches an
+  unloadable state.
 - Eviction runs only at claim time, not from a background timer. It renames the root to
   `<root>.fleet/trash/<id>-<timestamp>` before deleting. A claim checks state/root `(dev, ino)` and
   optional `state.json` content under the registry lock, skips a vanished candidate, re-enumerates
