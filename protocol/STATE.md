@@ -58,7 +58,9 @@ desired path        page type differs from disk -> transition (delete pass), nev
   them is `adopted` with no grant and no policy. `rootIdentity` is `{dev, ino, birthNs?}` and is
   compared by `dev`, `ino` and the birth time: a recorded birth time must be present and equal, an
   unrecorded one is not checked. `st_dev` may change across a reboot on btrfs, LVM or device-mapper;
-  that is reported as `ROOT_MISMATCH` and never wipes the state, the journal or the root.
+  that is reported as `ROOT_MISMATCH` and never wipes the state, the journal or the root. `birthNs`
+  is a nanosecond epoch value above JavaScript's safe integer range; a tool that reads `state.json`
+  must not round-trip it through a JS number.
 - A grant is durable per compiled matcher digest and valid only while the root identity matches.
   It is written with the generation in one state write.
 - `adopt=true` consents to M0. The first sync removes M0 minus M_new as owned paths. Anything that

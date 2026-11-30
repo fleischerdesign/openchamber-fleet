@@ -412,7 +412,9 @@ unlink or rename of one hardlink changes the ctime of the other link, and a dire
 changes whenever a child changes. Two identities match when type, `dev` and `ino` are equal, a
 recorded birth time is present and equal on the current object (a missing current value fails
 closed) while an unrecorded one is not checked, and — for a non-directory — `size` and `mtimeNs`
-are also equal. On a case-
+are also equal. This is an object identity, not a content hash: an in-place rewrite that preserves
+`(dev, ino, birthNs, size, mtimeNs)` is not a replacement; content changes are found by drift
+verification, not by `pre`. On a case-
 or normalization-folding destination, a disk name that folds to a managed sibling is an alias, is
 the same entry, and is never deleted; a parent directory implied by a managed path counts as a
 managed sibling. Alias detection is a read-only per-pair check, independent of the root probe: a
