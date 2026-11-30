@@ -218,9 +218,12 @@ Selection order:
 2. a free replica whose `lastOwner == owner` (session affinity, warm build cache);
 3. a free replica whose manifest digest equals `desiredManifestDigest`;
 4. the most recently used free replica;
-5. create a new replica below `maxReplicas` (evicting idle derived replicas first when at the cap;
-   skipped when `createDerived:false`);
+5. create a new replica below `maxReplicas` (skipped when `createDerived:false`);
 6. `REPLICA_POOL_EXHAUSTED` with `data:{holders:[{replicaId,owner,operationId,since}],maxReplicas}`.
+
+Before selection, the claim runs one best-effort bounded idle sweep: derived replicas only, claim
+lock non-blocking, `lastUsedAt` re-read under that lock, no waiting; a sweep failure does not fail
+the claim.
 
 `createDerived:false` restricts selection to replicas that already exist. A never-synced managed
 workspace still has replica 0, so an execution may use its adopted/empty root; a derived replica is
@@ -256,9 +259,13 @@ never creates a root, state directory or manifest. `maxReplicas` is the current 
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
 
-Eviction removes only free derived replicas (`id >= 1`) that Fleet created and that are idle longer
-than the policy. The root is renamed to `<root>.fleet/trash/<id>-<timestamp>` before deletion, so a
-claimer never observes a half-deleted replica.
+Eviction is opportunistic at claim time, not a background timer. It removes only free derived
+replicas (`id >= 1`) that Fleet created and that are idle longer than the policy; idle is measured
+from `lastUsedAt`, refreshed at release while the claim lock is still held. Held replicas are
+skipped; replica 0 is never a candidate. The root is renamed to
+`<root>.fleet/trash/<id>-<timestamp>` before deletion, so a claimer never observes a half-deleted
+replica; the replica tree, including untracked files, is removed. A sweep failure is logged and does
+not fail the claim. Replicas above a lowered cap are evicted on exhaustion by the same sweep.
 
 ### 6.3.1 Store
 
@@ -510,7 +517,9 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The legacy `workspace.lease` is
   unchanged and always claims replica 0, so it also returns `RECOVERY_REQUIRED` while stale. A
   derived replica heals under its new claim: discard a journal before `applying`, resume an
-  `applying` journal forward, wipe a never-committed materialization. If healing fails, the derived
+  `applying` journal forward, wipe a never-committed materialization. A missing, stale or corrupt
+  stat cache is derived data and is kept for verification to rebuild, including untracked files.
+  If an authoritative state/manifest is unloadable or a journal cannot be resumed, the derived
   replica is wiped and starts empty.
 
 ### 7.7.1 Drift verification

@@ -50,8 +50,11 @@ The registry must define at least one host. Unknown keys are an error. File mode
 `maxReplicas` and `replicaIdleHours` are the defaults every controller claim carries to
 `replica.claim`; a legacy `fleet.json` may set them on a host entry too. `maxReplicas` is a hard
 bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` is the default
-eviction age; a caller may override it per claim (`idleMs`). Reusing an existing registry alias in a
-legacy file keeps the registry's policy unless the legacy entry names its own value.
+eviction age; a caller may override it per claim (`idleMs`). Eviction is opportunistic at claim
+time, never a background timer: idle counts from release, held replicas and replica 0 are skipped,
+and an evicted replica tree (including untracked files) is removed. Replicas above a lowered cap are
+evicted on exhaustion by the same claim-time sweep. Reusing an existing registry
+alias in a legacy file keeps the registry's policy unless the legacy entry names its own value.
 
 ## Project configuration
 
@@ -266,7 +269,7 @@ An excluded path stays out of **every** remote replica, even when it exists in t
 That is deliberate: a pattern such as `.env`, `*.pem` or a local secrets directory keeps the file
 off the node. An excluded entry is removed from the transaction's managed manifest before planning,
 so it is never written or deleted; a local value already present on a replica survives (including
-during a `sync:"never"` background materialization). A command must therefore not depend on an
+during background or foreground `sync:"never"`). A command must therefore not depend on an
 excluded file being present in the replica; the omission is policy, not a sync gap. Include the
 value through the host's `env` or a declared secret when the command genuinely needs it.
 

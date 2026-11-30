@@ -88,6 +88,7 @@ Derived healing under a fresh claim:
 | journal before `applying` | discard the journal, keep the committed generation |
 | journal `applying` | resume forward; on failure wipe and start empty |
 | committed state, no journal | use the replica as-is |
+| corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
 Crash windows:
 
@@ -113,8 +114,10 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
 - A contended replica is skipped, never waited for.
-- Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (idle
-  eviction at the cap; only when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`.
+- Selection: `prefer` → `lastOwner` affinity → manifest digest → most recently used → create (only
+  when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`. Before selection one
+  best-effort idle sweep runs; it never waits, skips replica 0 and held replicas, and refreshes
+  `lastUsedAt` at release.
   `createDerived:false` never creates an empty derived fallback.
 - Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
   to replica 0, or no usable alternative after selection/creation/eviction returns

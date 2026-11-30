@@ -61,6 +61,9 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Never materialization exclude filtering | CTL-36 | `test/v1/pin-lifecycle.test.js` |
 | Deepest-first delete ordering | CTL-37 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
 | Drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
+| Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
+| Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
@@ -108,7 +111,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
 | Stale c0 skipped by pool; explicit/no-alternative recovery; legacy lease unchanged | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
-| Eviction of idle derived replicas only | POOL-05 | `agent/src/pool.rs` tests |
+| Claim-time eviction of idle derived replicas only; held/0 survive; untracked removed | POOL-05 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
 | Legacy lease maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
 | Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |
 | Pool policy persistence | POOL-08 | `agent/src/pool.rs` test |

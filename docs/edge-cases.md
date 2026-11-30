@@ -105,6 +105,9 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-36 | A `sync:"never"` materialization filters currently excluded entries out of the managed manifest and never writes or deletes them; the run manifest is the pin minus excludes | `test/v1/pin-lifecycle.test.js` |
 | CTL-37 | Deletes run deepest-first, so a managed parent directory whose last child is removed disappears | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` tests |
 | CTL-38 | A failed protocol-1 drain write is retried on the next observation instead of being marked done | `test/unit/supervised.test.js` |
+| CTL-39 | A supplied `syncPolicy` materializes on every pool claim, including the pinned replica and foreground `sync:"never"`; an empty legacy digest skips materialization without sending an empty expected digest | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
+| CTL-40 | A corrupt or stale stat cache never wipes a derived replica or its untracked files; authoritative state/manifest/journal corruption still wipes | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| POOL-12 | Idle eviction is opportunistic at claim time, never a timer; the sweep is bounded, non-blocking, best-effort, and skips held replicas and replica 0 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
 
 ## Context, transfers and read-only operations
 
@@ -176,7 +179,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | POOL-04 | A stale replica 0 is skipped by pool claims; a derived replica is created or reused, and a stale derived replica heals on claim | `pool::tests::stale_replica_zero_requires_recovery_but_derived_replica_heals` |
 | POOL-10 | Explicit `prefer:0` and `maxReplicas:1` return `RECOVERY_REQUIRED` with `replicaId:0` while c0 is stale, never a substitute | same test |
 | POOL-11 | Legacy `workspace.lease` still claims replica 0 and returns `RECOVERY_REQUIRED` while it is stale | same test, `test/v1/failure.test.js` |
-| POOL-05 | Eviction removes only free, idle, Fleet-created replicas `k>=1` | `pool::tests::eviction_only_removes_idle_derived_replicas` |
+| POOL-05 | Claim-time eviction removes only free, idle, Fleet-created replicas `k>=1`; replica 0 and held replicas survive; release refreshes idleness; untracked files go with the tree | `pool::tests::claim_start_sweep_evicts_an_idle_derived_replica`, `test/v1/pool.test.js` |
 | POOL-06 | `workspace.lease` maps to replica 0 on `lease.lock` and returns a claimId | `pool::tests::legacy_claim_maps_to_replica_zero`, `session::tests::replica_pool_wire_modes_and_legacy_lease` |
 | POOL-07 | `replica.list` is read-only and reports FREE/HELD/SYNCING/STALE | `pool::tests::list_is_read_only_and_reports_syncing_stale` |
 | POOL-08 | Pool policy (`maxReplicas`, idle) round-trips through `pool.json` | `pool::tests::materialized_pool_policy_round_trips` |

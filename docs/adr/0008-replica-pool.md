@@ -77,9 +77,12 @@ agent". A contended replica is skipped, not queued.
 - A claim is `flock(LOCK_EX | LOCK_NB)` on the replica's claim file, bound to the connection.
   Contention selects another free replica, creates one, or returns `REPLICA_POOL_EXHAUSTED` with
   the holders. It never waits.
+- Before selection, every claim runs one bounded, best-effort idle sweep. It takes each derived
+  replica's claim lock non-blocking, re-reads `lastUsedAt` under that lock, and never waits; a sweep
+  failure is logged and does not fail the claim. Idle time counts from release (`lastUsedAt` is
+  refreshed while the claim lock is still held). Replica 0 and held replicas are skipped.
 - Selection order: `prefer`; `lastOwner == owner` affinity; matching manifest digest; most recently
-  used; create below the cap (evicting idle derived replicas first); failure. A stale replica 0 is
-  removed from the candidate list.
+  used; create below the cap; failure. A stale replica 0 is removed from the candidate list.
 - `lastOwner`, `lastUsedAt`, `operationId` and `claim.json` are advisory; the flock is authority.
 - A claim covers sync and exec together; there is no handoff and no second lease. Release is
   idempotent and refused while the claim owns a transaction or a running job.
@@ -90,10 +93,16 @@ agent". A contended replica is skipped, not queued.
   alternative after selection/creation/eviction returns `RECOVERY_REQUIRED` with
   `data:{replicaId:0}`. The legacy `workspace.lease` is unchanged and still claims replica 0,
   returning the same error while stale. Derived replicas heal under the new claim: discard a journal
-  before `applying`, resume an `applying` journal forward, wipe a never-committed materialization;
-  a failed heal wipes and starts empty.
-- Eviction renames the root to `<root>.fleet/trash/<id>-<timestamp>` before deleting, so no claimer
-  observes a half-deleted replica. Only free, idle, Fleet-created replicas `k>=1` are candidates.
+  before `applying`, resume an `applying` journal forward, wipe a never-committed materialization.
+  The stat cache is derived data: a corrupt or stale cache is kept (with untracked files) and
+  rebuilt by verification, never a reason to wipe a committed replica. A corrupt authoritative
+  `state.json`/`manifest.json` or an unresumable journal still wipes.
+- Eviction runs only at claim time, not from a background timer. It renames the root to
+  `<root>.fleet/trash/<id>-<timestamp>` before deleting, so no claimer observes a half-deleted
+  replica. Only free, idle, Fleet-created replicas `k>=1` are candidates; a just-released replica is
+  protected by the release-time `lastUsedAt`, and a held replica is never touched. Eviction removes
+  the replica tree including untracked files. Replicas above a lowered cap are evicted on exhaustion
+  by the same sweep.
 
 Replica/claim state:
 
@@ -204,8 +213,9 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   specific replica: whichever replica the supervisor claims is materialized under the current
   policy with `deleteManaged:true` and the run's excludes. Excluded entries are removed from the
   materialized manifest before planning and are never written or deleted, so the run manifest is
-  the pin minus excludes and an excluded local value survives; untracked files remain. The job's
-  pin still names the pinned manifest; `ensureReplica` returns the materialized pair and
+  the pin minus excludes and an excluded local value survives; untracked files remain. The policy
+  applies even when the job lands on the pinned replica itself, and foreground `sync:"never"` passes
+  the same policy before exec. The job's pin still names the pinned manifest; `ensureReplica` returns the materialized pair and
   `exec.start` expects that materialized digest, while the exec result and finished job record
   carry it. If the manifest is not published, preparation fails with
   `STORE_CORRUPT` telling the caller to sync once; it never starts an unmaterializable job. A pin
@@ -374,6 +384,13 @@ test remain hard acceptance gates.
   baseline and repairs it. `test/v1/pool.test.js` covers a lowered cap still listing every replica,
   old-agent explicit-replica refusal and a running job's actual replica. `test/unit/plugin.test.js`
   validates foreground/background output shapes; `test/unit/background.test.js` logs failed unpins.
+- Same-replica exclusion and derived heal: `test/v1/pin-lifecycle.test.js` covers a same-replica
+  `never` job and foreground `sync:"never"` with an excluded local file, plus a never-synced empty
+  workspace. `agent/src/pool.rs` and `test/v1/pool.test.js` cover a corrupt stat cache keeping a
+  derived replica's untracked files while a subsequent verify rebuilds the cache.
+- Claim-time eviction: `agent/src/pool.rs` and `test/v1/pool.test.js` cover idle derived eviction at
+  claim start, held-replica survival, replica 0 permanence, release-refreshed idleness and removal
+  of untracked files with an evicted tree.
 - Changed-sync hashing and metadata adoption: `test/v1/legacy-state.test.js` runs a changed sync
   after old-agent state with no baseline, after a stale generation bump, and with a same-size
   rewrite; `agent/src/sync.rs` covers corrupt stat rebuild, corrupt manifest refusal, equal-content
