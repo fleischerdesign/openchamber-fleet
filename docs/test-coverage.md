@@ -56,6 +56,11 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Protocol-1 drain handover | CTL-31 | `test/unit/supervised.test.js` |
 | Running job actual replica and output schemas | CTL-32 | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
 | Old-agent explicit replica, unpin logging, lowered-cap visibility, read guarantees | CTL-33 | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs` |
+| Commit hashing without a baseline, corrupt stat rebuild, corrupt authoritative files | CTL-34 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
+| Metadata-only adoption and generation/manifest pair | CTL-35 | `test/v1/pin-lifecycle.test.js`, `agent/src/sync.rs` |
+| Never materialization exclude filtering | CTL-36 | `test/v1/pin-lifecycle.test.js` |
+| Deepest-first delete ordering | CTL-37 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
+| Drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |

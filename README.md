@@ -74,7 +74,10 @@ fleet download report.json --host workstation --dest ./report.json --scratch
 variant when the replica is intentionally current. `--scratch` selects a private per-session remote
 space without a source tree or manifest. Uploads go only into scratch; downloads can read scratch or
 one named replica (`--replica N`/`replicaId`); with several replicas and no id the read is refused
-with `REPLICA_REQUIRED` instead of guessing replica 0. The agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
+with `REPLICA_REQUIRED` instead of guessing replica 0. A background `sync:"never"` job pins a
+committed snapshot and materializes its managed set under the current excludes on the claimed
+replica; excluded local files stay local. A metadata-only source-mtime difference adopts the pinned
+manifest at the same generation, so a snapshot is identified by `(generation, manifestDigest)`. The agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
 `fleet_upload`, `fleet_download`, `fleet_hosts`, `fleet_status`, `fleet_jobs`, `fleet_job_status`,
 `fleet_job_cancel`, `fleet_recover` and `fleet_gc`.
 

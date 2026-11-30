@@ -100,6 +100,11 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-31 | A live protocol-1 supervisor is asked to drain once, runs no new jobs, and its jobs are never interrupted; protocol 2 is unchanged | `test/unit/supervised.test.js` |
 | CTL-32 | A running background job exposes the actual replica from `exec.start`, not the preparation replica; output schemas match background/foreground results | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
 | CTL-33 | An old agent rejects an explicit non-zero replica; a failed best-effort unpin is logged; a lowered `maxReplicas` still lists existing replicas; reads make no multi-file snapshot promise | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs`, `docs/adr/0008-replica-pool.md` |
+| CTL-34 | A changed sync without a trusted stat baseline hashes unchanged managed files and repairs same-size rewrites before capture; a corrupt stat cache rebuilds, while corrupt state/manifest/journal stays `STORE_CORRUPT` | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` tests |
+| CTL-35 | Equal content/mode/link with different source mtimes is an empty plan that adopts the desired manifest at the same generation without rewriting files; real content/mode/type/link changes bump the generation | `test/v1/pin-lifecycle.test.js`, `agent/src/sync.rs` tests |
+| CTL-36 | A `sync:"never"` materialization filters currently excluded entries out of the managed manifest and never writes or deletes them; the run manifest is the pin minus excludes | `test/v1/pin-lifecycle.test.js` |
+| CTL-37 | Deletes run deepest-first, so a managed parent directory whose last child is removed disappears | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` tests |
+| CTL-38 | A failed protocol-1 drain write is retried on the next observation instead of being marked done | `test/unit/supervised.test.js` |
 
 ## Context, transfers and read-only operations
 

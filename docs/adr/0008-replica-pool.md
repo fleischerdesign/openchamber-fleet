@@ -117,9 +117,12 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
 - Verification is O(managed paths) of `lstat` calls and never hashes on the normal trusted path. A
   trusted baseline detects changes via ino/size/mtime/ctime. A missing or stale baseline is
   re-verified by content hash against the committed manifest and its drift is repaired from the
-  store before a new baseline is written; this is the only path that hashes whole files. Corrupt
-  JSON stays `STORE_CORRUPT`. A missing blob is `BLOB_MISSING`/`STORE_CORRUPT`, never silently
-  accepted.
+  store before a new baseline is written; this is the only path that hashes whole files. Every
+  commit with changes runs this verification over the whole desired tree before publishing, so a
+  changed commit cannot bless an unchanged same-size rewrite either. A corrupt
+  stat cache is derived-data corruption and rebuilds exactly like a missing one. Corrupt
+  `state.json`, `manifest.json` or `journal.json` is `STORE_CORRUPT`. A missing blob is
+  `BLOB_MISSING`/`STORE_CORRUPT`, never silently accepted.
 - `replica.claim` verifies only when `verify:true`; the point of use (`exec.start` / noop
   `sync.begin`) verifies so a sync that follows does not pay twice.
 - The agent never copies controller mtimes. File replacements move mtime forward per replica, even
@@ -198,9 +201,13 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   apply path. A plan or an old agent pins nothing. A `sync:"never"` job is different: there is no
   source scan or upload. Preparation reads the current replica list, chooses owner affinity then MRU,
   and pins that committed snapshot without a claim or any mutation. The snapshot is a tree, not a
-  specific replica: whichever replica the supervisor claims is materialized with
-  `deleteManaged:true` and the workspace excludes, so its managed set becomes exactly the pinned
-  manifest (untracked files remain). If the manifest is not published, preparation fails with
+  specific replica: whichever replica the supervisor claims is materialized under the current
+  policy with `deleteManaged:true` and the run's excludes. Excluded entries are removed from the
+  materialized manifest before planning and are never written or deleted, so the run manifest is
+  the pin minus excludes and an excluded local value survives; untracked files remain. The job's
+  pin still names the pinned manifest; `ensureReplica` returns the materialized pair and
+  `exec.start` expects that materialized digest, while the exec result and finished job record
+  carry it. If the manifest is not published, preparation fails with
   `STORE_CORRUPT` telling the caller to sync once; it never starts an unmaterializable job. A pin
   failure fails preparation and no job starts.
   The pin TTL is `min(7d, max(24h, effectiveTimeout + 1h))`, where an absent timeout means the
@@ -214,10 +221,22 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `failed` with `endedAt` and the agent message (including `holders`). Other errors fail at once.
   Cancellation during backoff becomes `cancelled` and unpins; shutdown marks pending jobs
   `interrupted` and unpins. `requeueCount` and `lastAttemptAt` are additive record fields.
+- **Metadata-only adoption.** `same_entry` compares directories by mode, symlinks by mode and link
+  target, files with digests by digest and mode, and legacy files without digests by size, mtime and
+  mode. Source mtimes therefore do not create a file change. An empty plan verifies the tree,
+  repairs real drift from the store, then publishes the desired manifest and refreshes the stat
+  cache at the same generation without rewriting matching files. The generation counts applied
+  content changes; a metadata-only manifest adoption changes the manifest digest but not the
+  generation. Snapshot consumers compare the pair `(generation, manifestDigest)`; a caller holding
+  the old manifest fails its precondition. A real content, mode, type or link difference is a
+  non-empty plan and bumps the generation normally.
 - **Materialization.** A replica file is filled from the store blob through `FICLONE` on Linux when
   the filesystem supports it, otherwise a byte copy. The temp-file, mode, `sync_all`, mtime
   watermark, rename and parent fsync sequence is unchanged. A replica never hardlinks a store blob,
-  and changing the replica leaves the blob intact.
+  and changing the replica leaves the blob intact. Deletes run deepest-first so a managed directory
+  whose last child is removed disappears instead of remaining empty. A pin whose directory/
+  non-directory type conflicts with the target still fails `UNSUPPORTED_METADATA`; there is no
+  recursive replacement.
 - **Replica addressing.** A read names a replica. `ExecResult`/`RunResult`, job records and tool/CLI
   output carry `replicaId`; `fleet_download`, `fleet_fetch` and the CLI accept `--replica`. A pool
   agent resolves an explicit id, otherwise the only replica; `replica.list` shows every existing
@@ -355,6 +374,13 @@ test remain hard acceptance gates.
   baseline and repairs it. `test/v1/pool.test.js` covers a lowered cap still listing every replica,
   old-agent explicit-replica refusal and a running job's actual replica. `test/unit/plugin.test.js`
   validates foreground/background output shapes; `test/unit/background.test.js` logs failed unpins.
+- Changed-sync hashing and metadata adoption: `test/v1/legacy-state.test.js` runs a changed sync
+  after old-agent state with no baseline, after a stale generation bump, and with a same-size
+  rewrite; `agent/src/sync.rs` covers corrupt stat rebuild, corrupt manifest refusal, equal-content
+  mtime adoption, symlink target updates, directory mtime no-ops, legacy-entry comparison and
+  deepest-first directory deletion. `test/v1/pin-lifecycle.test.js` covers a real supervisor's
+  metadata-only adoption and excluded-path materialization; `test/unit/supervised.test.js` covers a
+  retried failed drain write.
 - Transport diagnostics: `test/unit/client.test.js` fails initialize with stderr and asserts the
   sanitized text in `INVALID_FRAME`.
 - Manual/phase-2 gate: two connections claim different replicas of one workspace and sync/exec

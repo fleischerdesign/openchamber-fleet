@@ -100,7 +100,7 @@ Crash windows:
 | state/manifest written, before journal clear | resume forward (idempotent) |
 | journal cleared | committed; a later verify uses the recorded stat cache |
 | stat cache belongs to another generation | discard, compare against the manifest and hash regular files, repair, recapture |
-| stat cache JSON corrupt | `STORE_CORRUPT` (do not guess) |
+| stat cache JSON corrupt | derived data: hash-verify against the manifest, repair, rebuild |
 
 ## Claim
 
@@ -169,12 +169,17 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
   path, so a legacy/adopted tree completes the store without a content change. The controller
   uploads `needed` even when `changes` is empty.
 - `commit` requires the owning claim and the exact `planDigest`; a mismatch is `PLAN_MISMATCH` and
-  leaves the transaction open for inspection. An empty-change commit verifies before `APPLYING`;
-  a verification failure clears the journal instead of wedging the replica.
+  leaves the transaction open for inspection. A commit with changes verifies the whole desired tree
+  before publishing (stat for unchanged paths with a trusted cache; content hash without one) and
+  repairs drift. An empty-change commit adopts a metadata-only desired manifest at the same
+  generation after verification, refreshes the stat cache, and does not rewrite matching files.
+  A verification failure clears the journal instead of wedging the replica.
 - `ABORTED` removes the journal; content-addressed blobs already received are retained for a later
   transaction (GC handles them).
 - A commit publishes the store manifest, then writes `manifest.json`, `stat.json` and `state.json`,
-  then clears the journal. A crash before the clear is an idempotent forward recovery.
+  then clears the journal. A crash before the clear is an idempotent forward recovery. Delete
+  actions run deepest-first so an empty managed directory is removed; directory/non-directory
+  conflicts remain `UNSUPPORTED_METADATA` (no recursive replacement).
 
 Crash windows:
 

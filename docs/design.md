@@ -127,13 +127,17 @@ in-memory preview for `mode=plan`.
 - Drift verification lstats managed paths against `stat.json` before a no-op sync or an exec under a
   claim and repairs from the store. It never hashes file content on the normal trusted path; that
   path uses ino/size/mtime/ctime. A missing path is recorded as missing; a missing or stale baseline
-  is re-verified by content hash against the manifest, repaired, and only then recaptured. Corrupt
-  cache JSON stays `STORE_CORRUPT`.
+  is re-verified by content hash against the manifest, repaired, and only then recaptured. A
+  corrupt stat cache is derived-data corruption and rebuilds the same way; corrupt state, manifest
+  or journal files are `STORE_CORRUPT`.
 - `sync.plan` adds every desired file blob missing from the store to `needed`, even for unchanged
   paths. The controller uploads `needed` even when `changes` is empty. That is how an adopted or
   old-agent workspace completes the store, and why a no-op `sync.begin` requires every blob to be
-  present before taking its shortcut. An empty-change commit verifies before `applying`; a failed
-  verification clears the journal instead of wedging replica 0.
+  present before taking its shortcut. A commit with changes verifies the whole desired tree before
+  publishing: a trusted cache uses stat for unchanged paths, no trusted cache hashes them, and
+  drift is repaired from the store. An empty plan adopts a metadata-only desired manifest at the
+  same generation without rewriting matching files; the generation counts content changes, while
+  the manifest digest changes. Consumers compare `(generation, manifestDigest)`.
 - `sync.previewBegin` accepts an optional `replicaId` (default 0) and previews that replica's
   committed manifest. A missing derived replica is `REPLICA_UNKNOWN`; a stale journal is
   `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest. Preview is read-only
@@ -198,7 +202,9 @@ Pool exhaustion is never retried; the error carries `details.holders`. Old agent
   snapshot across calls.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
-  hardlinks the store blob.
+  hardlinks the store blob. Deletes are deepest-first, so an empty managed directory is removed;
+  a directory/non-directory conflict with the pin remains `UNSUPPORTED_METADATA` (no recursive
+  replacement).
 - argv only; no shell mode.
 - New session, process-group termination, optional timeout, optional cgroup later.
 - stdout/stderr are credit-controlled streams with a bounded spool.
@@ -226,7 +232,11 @@ prepared manifest is unprotected after the claim is gone. A plan returns before 
 pins nothing; an old agent keeps the unpinned path. A `sync:"never"` background job instead does no
 source scan or upload: it reads the current replica list (owner affinity, then MRU), pins that
 committed snapshot without a claim or mutation, and the supervisor materializes it with
-`deleteManaged:true` on whichever replica it claims. An unpublished legacy manifest fails
+`deleteManaged:true` under the current policy on whichever replica it claims. Entries excluded by
+that policy are filtered out of the materialized manifest and never written or deleted; the run
+manifest is the pin minus excludes, and excluded local values survive. The pin names the pinned
+manifest; materialization returns the filtered pair, `exec.start` expects the filtered digest, and
+the exec result/job record carry it. An unpublished legacy manifest fails
 preparation with `STORE_CORRUPT` telling the caller to sync once. The pin TTL is
 `min(7d, max(24h, effectiveTimeout + 1h))`, so a supervisor crash is covered until expiry. A pin
 failure fails preparation instead of starting an unprotected job. If the supervisor is unavailable

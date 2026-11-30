@@ -355,7 +355,9 @@ Policy per transaction:
  "casePolicy":"reject-collisions"}
 ```
 
-- `excludes` are applied to the incoming manifest and to deletion decisions.
+- `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
+  repair and publication. An excluded desired entry is removed from the transaction's managed
+  manifest, never written and never deleted; a local file at that path is left untouched.
 - `preserve` paths are never deleted and never cleaned, even if absent from the manifest.
 - A file that is both excluded and preserved is simply untouched.
 - Paths under `.git` are ordinary entries; no special casing.
@@ -370,10 +372,11 @@ Policy per transaction:
 
    Modes:
    - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
-     applied policy, every referenced store blob exists, and verification is clean. A missing store
-     blob skips this shortcut so the transaction can upload and repair the store. No journal and no
-     transaction are created; `txnId` is absent. The result carries `generation` and
-     `manifestDigest`.
+     applied policy, every referenced store blob exists, the current manifest contains no entry
+     excluded by this policy, and verification is clean. A missing store blob or an excluded entry
+     skips this shortcut so the transaction can upload/repair the store or filter the managed set.
+     No journal and no transaction are created; `txnId` is absent. The result carries `generation`
+     and `manifestDigest`.
    - `known`: the desired digest names a published store manifest. The transaction is seeded with
      that manifest's entries and `txnId` is returned. The controller MUST skip `sync.entries` and
      use the normal `sync.plan`/`sync.commit` path; no second apply engine exists. Sending entries
@@ -395,10 +398,14 @@ Policy per transaction:
 4. For every needed blob: `blob.put {txnId, digest, size, claimId?}` → `{streamId}`; DATA frames;
    the agent verifies the digest and size and stores it in the workspace's content-addressed store.
    A mismatch is `BLOB_CORRUPT`; the transaction is aborted.
-5. `sync.commit {txnId, claimId|leaseId, planDigest}` → `{generation, manifestDigest}`. A no-op
-   plan keeps the generation unchanged and preserves the previously committed manifest; the
-   response reports the replica's actual digest. (An empty plan can hide metadata-only
-   differences, so the agent never adopts a manifest it did not apply.)
+5. `sync.commit {txnId, claimId|leaseId, planDigest}` → `{generation, manifestDigest}`. An empty
+   plan verifies the managed tree against the desired manifest (stat with a trusted cache, content
+   hash without one), repairs real drift from the store, and then publishes the desired manifest
+   and refreshes the stat cache at the same generation without rewriting matching files. This is
+   metadata-only adoption (for example source mtimes); the generation counts content changes and
+   stays unchanged, while the manifest digest changes. Consumers compare the pair
+   `(generation, manifestDigest)`. A real content, mode, type or link difference is a non-empty
+   plan and bumps the generation.
 6. `sync.abort {txnId, claimId|leaseId}` discards a journal that has not started applying and
    leaves the previous generation intact. An applying transaction needs `sync.recover`.
    A commit whose plan has no changes verifies and repairs the tree before writing the `applying`
@@ -457,6 +464,10 @@ specification therefore promises:
 - a recovery pass completes an interrupted apply forward before any new mutation; abort is only
   available before apply starts.
 
+A directory/non-directory type conflict between a pinned manifest and the target tree is
+`UNSUPPORTED_METADATA`; the agent never recursively replaces a real directory. Deletion actions are
+applied deepest-first so a managed directory whose last child is removed also disappears.
+
 On success the agent:
 
 1. applies the changes (temp file, fsync, rename, directory fsync);
@@ -512,7 +523,8 @@ managed path is recorded as missing. A missing or stale baseline is compared aga
 manifest (missing paths, types, sizes, modes and link targets) and every regular file is hashed
 against its entry digest; real drift is repaired from the store, and only then is a new baseline
 written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
-Corrupt cache JSON is `STORE_CORRUPT`. `claim`
+A corrupt stat cache is derived-data corruption and rebuilds exactly like a missing one; corrupt
+`state.json`, `manifest.json` or `journal.json` remains `STORE_CORRUPT`. `claim`
 verifies only when `verify:true`; the point of use always verifies so a sync that follows does not
 pay twice.
 

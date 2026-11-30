@@ -264,9 +264,11 @@ is refused instead of producing a configuration the tools reject on the next rea
 
 An excluded path stays out of **every** remote replica, even when it exists in the local checkout.
 That is deliberate: a pattern such as `.env`, `*.pem` or a local secrets directory keeps the file
-off the node. A command must therefore not depend on an excluded file being present in the replica;
-the omission is policy, not a sync gap. Include the value through the host's `env` or a declared
-secret when the command genuinely needs it.
+off the node. An excluded entry is removed from the transaction's managed manifest before planning,
+so it is never written or deleted; a local value already present on a replica survives (including
+during a `sync:"never"` background materialization). A command must therefore not depend on an
+excluded file being present in the replica; the omission is policy, not a sync gap. Include the
+value through the host's `env` or a declared secret when the command genuinely needs it.
 
 ## Replica root
 
