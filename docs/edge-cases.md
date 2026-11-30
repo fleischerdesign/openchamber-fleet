@@ -32,7 +32,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 |---|---|---|
 | SYNC-01 | Add, update and delete are computed against the committed manifest | `sync::tests::plan_commit_and_idempotent_replan` |
 | SYNC-02 | A second plan with the same tree is empty | same test |
-| SYNC-03 | `preserve` paths survive deletion | `sync::tests::deleted_entries_are_removed_but_preserved_paths_survive` |
+| SYNC-03 | An excluded path survives a delete pass and is never entered | `sync::tests::the_sweep_does_not_enter_an_excluded_directory` |
 | SYNC-04 | Excludes match the documented subset, including ancestors | `model::tests::exclude_patterns_match_like_rsync_subset` |
 | SYNC-05 | Paths with `..`, absolute paths and empty segments are refused | `model::tests::unsafe_paths_are_rejected` |
 | SYNC-06 | A blob is verified against its digest before commit | `sync::tests` (planned corrupt case) |
@@ -78,7 +78,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-08 | The plan token binds desired state, survives a different replica and is invalidated by source/policy changes | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | CTL-09 | `sync.begin` noop/known/entries modes skip work correctly | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | CTL-10 | Unmanaged scratch executes without a claim; managed exec still needs one | `test/v1/pool.test.js` |
-| CTL-11 | An old agent keeps the legacy lease sync+exec path | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| CTL-11 | A 0.12 agent is refused at handshake; a removed `contract`/`leaseId` field is `INVALID_REQUEST` | `test/v1/migration.test.js`, `test/v1/clean-break.test.js` |
 | CTL-12 | Pool exhaustion is not retried and exposes `details.holders` | `test/v1/pool.test.js` |
 | CTL-13 | Background preparation uses one claim in the order commit → pin → release; a pin failure prevents the job | `test/unit/background.test.js` |
 | CTL-14 | The manifest pin survives a supervisor crash until its TTL and is released after start, start failure, queued cancellation, shutdown and the retry deadline | `test/unit/supervisor.test.js`, `test/unit/background.test.js` |
@@ -114,7 +114,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | POOL-13 | Leftover eviction trash is reclaimed by later sweeps; a failed state rename undoes the root rename, the sweep returns success, and other candidates are left intact for a later sweep | `pool::tests::a_failed_state_rename_undoes_the_root_rename_and_keeps_other_candidates`, `pool::tests::a_sweep_reclaims_leftover_trash` |
 | CTL-43 | A damaged but existing replica stays a candidate: a corrupt derived state or missing, non-directory or symlinked root is wiped and claimed, and a missing replica 0 root stays claimable for `prefer:0`, `maxReplicas:1` and `createDerived:false`; when selection reaches a corrupt replica 0, the claim returns `STORE_CORRUPT` and does not continue to the next candidate | `agent/src/pool.rs` tests |
 | CTL-44 | `verifyOnly` drift with a missing store blob is `STORE_CORRUPT` (with or without a stat baseline); with the blob present the tree is repaired and executes at the same generation | `test/v1/legacy-state.test.js` |
-| CTL-45 | A v0.12.0 agent rejects the `workspace.policy@1` probe, reconnects with the legacy capabilities, and keeps the replica-pool `claimId` path (apply, noop, artifact fetch and changed-content exec) while `workspace.policy` stays absent, a default claim and no sweep | `test/v1/previous-release.test.js` with `FLEET_AGENT_PREV_BIN` |
+| CTL-45 | A 0.13 controller refuses a v0.12 agent after one connection with `UNSUPPORTED_PROTOCOL`; a 0.13 agent refuses a v0.12 journal with `STATE_TOO_OLD` and touches nothing | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | POOL-14 | Idle time counts from the last recorded claim or release; an agent killed before recording its release leaves the claim time, so eviction can come sooner than a full idle period after the job ended; a dropped SSH connection ends in EOF and records the release normally | `agent/src/pool.rs` release/idle code path |
 
 ## Context, transfers and read-only operations
@@ -204,7 +204,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SYNC-22 | Apply never copies controller mtimes and a repaired file's mtime stays above the previous watermark | `pool::tests::repair_keeps_mtime_monotonic` |
 | SYNC-23 | `sync.previewBegin.replicaId` previews the selected replica's committed manifest; missing derived replica is `REPLICA_UNKNOWN`; preview writes nothing | `session::tests::preview_can_target_a_derived_replica` |
 | WS-15 | `workspace.open {unmanaged:true}` creates only a private root with no state/manifest/journal; transfer and claim-less exec work there; managed open is `WORKSPACE_UNMANAGED`; unmanaged open of a managed workspace is `WORKSPACE_MANAGED` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
-| EXEC-10 | `exec.start` under a claim checks the manifest and verifies the replica; legacy lease keeps old behavior | `session::tests::replica_pool_wire_modes_and_legacy_lease` |
+| EXEC-10 | `exec.start` under a claim checks the manifest and verifies the replica; verify/repair is filtered by the claim's excludes | `session::tests`, `test/v1/strategy-d.test.js` |
 | XFR-08 | `artifact.open`/`transfer.get` resolve an optional `replicaId`; an unknown id is `REPLICA_UNKNOWN` | `session::tests::replica_pool_wire_modes_and_legacy_lease` (artifact), shared root resolver for transfer |
 
 ## Ownership and the invariant
@@ -213,21 +213,22 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 |---|---|---|
 | INV-01 | `adopt=true` consents to M0; a pre-existing file not in the source is an owned delete on the first sync, while a path created after M0 is foreign and `OWNERSHIP_REQUIRED` | `agent/src/sync.rs` tests, `test/v1/invariant.test.js` |
 | INV-02 | A grant carries the matcher and the canonical foreign digest, is written with the generation, survives a later sync under the same matcher, and covers later foreign paths | `agent/src/sync.rs` tests, `test/v1/invariant.test.js` |
-| INV-03 | A created replica owns its non-excluded area and sweeps foreign paths without a grant; excluded, preserved and mount paths remain | `agent/src/sync.rs` tests |
+| INV-03 | A created replica owns its non-excluded area and sweeps foreign paths without a grant; excluded and mount paths remain | `agent/src/sync.rs` tests |
 | INV-04 | Removing an exclusion that would overwrite an existing path needs a grant on every origin; a missing stored policy with a changed or absent digest is conservative | `agent/src/sync.rs` tests |
 | INV-05 | A legacy state without the ownership fields is adopted with no grant, no policy and no root identity | `agent/src/sync.rs` tests |
 | INV-06 | Classification is by byte-exact path: a recycled inode, a hardlink and a rename never make a foreign path managed; a hardlink is only unlinked | `agent/src/sync.rs` tests |
 | INV-07 | A missing, corrupt or stale stat cache does not change ownership classification | `agent/src/sync.rs` tests |
-| INV-08 | A disk name that folds to a managed sibling is an alias and is never deleted; a directory alias is entered under the managed spelling and its children are compared with the managed names | `agent/src/sync.rs` tests |
+| INV-08 | Alias detection is a read-only per-pair inode check independent of the probe: a directory alias is entered under the managed spelling and never deleted; a desired-only sibling with no exact disk entry is an overwrite needing a grant; a foreign `foo` and a new `Foo` on a folding filesystem is not a silent alias | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
 | INV-09 | Two new names that fold to one entry are `NAME_COLLISION` before a journal; an exact filesystem keeps `Foo` and `foo`; a preview treats uncached names as exact and its collision is a hint, while the claim-time probe is authoritative | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/v1/protocol.test.js` |
 | INV-10 | File→directory, directory→file and file↔symlink transitions complete without `UNSUPPORTED_METADATA` and clear the journal | `agent/src/sync.rs` tests |
-| INV-11 | A pure sweep keeps the generation and runs deepest first; a replaced delete target is skipped as `changed`; a replaced ownership overwrite is `PLAN_MISMATCH`; resume is idempotent; the sweep never enters an excluded directory and retains/reports a mount or a directory with retained content | `agent/src/sync.rs` tests |
-| INV-12 | Only an invariant claim sweeps: at plan/commit, at a no-op, and at an exec before the invariant was established under that claim. `claim` and `lease` never sweep or require a grant; after a first exec, a later exec verifies/repairs and keeps the first command's output. An adopt preview scans an unmanaged root read-only | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
-| INV-13 | A root identity mismatch is `ROOT_MISMATCH` before applying for every contract and never wipes state | `agent/src/sync.rs` tests |
+| INV-11 | A pure sweep keeps the generation and runs deepest first; a replaced delete target is skipped as `changed`; a replaced ownership overwrite is recoverable `PLAN_MISMATCH` after `applying`; resume is idempotent and uses the journal grant; the sweep never enters an excluded directory and retains/reports a mount or a directory with retained content | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
+| INV-12 | Every claim sweeps at plan/commit, at a no-op, and at an exec before the invariant was established under that claim; after a first exec a later exec verifies/repairs (filtered by the claim's excludes) and keeps the first command's output. An adopt preview scans an unmanaged root read-only | `agent/src/session.rs` tests, `test/v1/invariant.test.js`, `test/v1/strategy-d.test.js` |
+| INV-13 | A root identity mismatch is `ROOT_MISMATCH` before applying or repairing and never wipes state | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
 | INV-14 | `fleet workspaces own` lists the paths, does not grant without `--yes`, and grants exactly the listed set with it | `test/unit/cli.test.js` |
-| INV-15 | A non-UTF-8 name or special file outside an excluded/preserved subtree is `UNSUPPORTED_METADATA` with `path` and `reason`; an excluded subtree is not entered; a destination that rewrites names without folding is refused as `non-preserving` before the plan | `agent/src/sync.rs` tests |
+| INV-15 | A non-UTF-8 name or special file outside an excluded subtree is `UNSUPPORTED_METADATA` with `path` and `reason`; an excluded subtree is not entered; a destination that rewrites names without folding is refused as `non-preserving` before the plan; a type conflict is refused as `type-conflict` with `retained` | `agent/src/sync.rs` tests, `test/v1/strategy-d.test.js` |
 | INV-16 | Names fold with full NFD and full default case folding: `é` NFC/NFD, `ß`/`ss` and Greek sigma pairs classify correctly, and an exact filesystem never folds | `agent/src/probe.rs` tests |
-| INV-17 | A raw legacy lease flow (`workspace.lease`, `sync.begin` without `matcherDigest`, empty entries, plan, commit, then a new untracked file) succeeds and keeps the file; generation does not change | `agent/src/session.rs` test, `test/v1/invariant.test.js` |
+| INV-17 | A 0.12 journal is `STATE_TOO_OLD` and untouched; a 0.13 controller refuses a 0.12 agent after one connection; removed fields (`contract`, `leaseId`, `preserve`, `deleteManaged`) are `INVALID_REQUEST` | `test/v1/migration.test.js`, `test/v1/clean-break.test.js` |
+| INV-18 | A managed directory replaced by a user file is repaired; a managed file replaced by a directory is swept and restored in sync and exec; a crash at any fault point recovers to the same generation and manifest | `test/v1/strategy-d.test.js` |
 
 ## Recovery, failure, performance
 

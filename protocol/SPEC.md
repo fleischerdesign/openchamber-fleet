@@ -65,8 +65,8 @@ Identifiers are strings.
 | `session.shutdown` | C→A | graceful close |
 | `workspace.open` | C→A | register or read a replica root (`readOnly` never provisions) |
 | `workspace.status` | C→A | generation, lock, recovery state |
-| `workspace.lease` | C→A | acquire the legacy replica-0 lease (a claim of replica 0) |
-| `workspace.release` | C→A | release a legacy lease/claim |
+| `workspace.lease` | C→A | acquire the admin/recovery lock for one orphan journal |
+| `workspace.release` | C→A | release a claim or recovery lock |
 | `replica.claim` | C→A | claim one replica of the workspace pool |
 | `replica.release` | C→A | release a replica claim (idempotent) |
 | `replica.list` | C→A | read-only replica pool and store statistics |
@@ -129,18 +129,15 @@ The result:
 
 Rules:
 
-- A major mismatch or a controller minor below 1 is `UNSUPPORTED_PROTOCOL`; the agent closes after
-  the error response, before any workspace operation. The agent reports minor 3 and accepts any
-  1.x controller with minor at least 1, so a 1.1 controller keeps working against the replica-pool
-  agent. Mixed versions therefore cannot stage a journal and fail later.
-- A capability the client requires but the agent lacks is `UNSUPPORTED_CAPABILITY`. A 0.12 agent
-  rejects `workspace.policy@1`, so a controller that wants the invariant matcher MAY probe with it
-  and reconnect with the legacy required set on `UNSUPPORTED_CAPABILITY`; the deprecated
-  controller-side matcher is then used for that session and no invariant is claimed.
-- `workspace.invariant@1` is advertised but is not part of a required handshake list. A controller
-  reads `client.info.capabilities` after the handshake and chooses the claim contract: `invariant`
-  when the capability is present, `claim` (or the legacy lease) otherwise. This keeps the 0.12
-  probe on `workspace.policy` and lets a 0.12 controller keep its exact wire shape.
+- Protocol 1.3 is a clean break. A major mismatch, or a controller minor below 3, is
+  `UNSUPPORTED_PROTOCOL`; the agent closes after the error response, before any workspace
+  operation. A 1.2 or older controller is refused: there is no fallback, no reconnect, no legacy
+  matcher and no `claim`/`invariant`/`lease` contract switch.
+- The controller requires `workspace.replicas@1`, `workspace.policy@1` and
+  `workspace.invariant@1` at handshake. A 1.3 agent provides all three; a pre-1.3 agent refuses the
+  required list, and the controller reports `UNSUPPORTED_PROTOCOL` after exactly one connection.
+- Controller and agent are upgraded together. A rolling upgrade is not supported; a mismatch fails
+  clearly instead of staging a journal under two contracts.
 - `installationId` is stable per agent installation (a file in the state directory). It identifies
   the node, not the connection.
 - The agent MUST refuse every other method before a successful handshake with `NOT_INITIALIZED`.
@@ -204,10 +201,10 @@ is free. A held journal is a live transaction, never an invitation to run `fleet
 A workspace owns a pool of independent replicas. Each replica has its own root, manifest, generation,
 journal and exclusive claim:
 
-- **Replica 0** is the configured/adopted root and keeps the legacy state files
-  `<stateRoot>/<workspaceId>/{state.json,manifest.json,journal.json,lease.lock,lease.json,stat.json}`.
-  It is never evicted. Its claim lock is the legacy `lease.lock`, so an old controller and a new
-  controller contend on the same primitive.
+- **Replica 0** is the configured/adopted root and keeps its state files
+  `<stateRoot>/<workspaceId>/{state.json,manifest.json,journal.json,lease.lock,stat.json}`.
+  It is never evicted. Its claim lock is `lease.lock`, so a replica claim and the recovery lock
+  contend on the same primitive.
 - **Derived replicas** are `<root>.fleet/replicas/<id>` with state below
   `<stateRoot>/<workspaceId>/replicas/<id>/` (`state.json`, `manifest.json`, `journal.json`,
   `claim.lock`, `claim.json`, `stat.json`, `meta.json`). `<root>.fleet` MUST NOT be a symlink, and a
@@ -220,26 +217,21 @@ journal and exclusive claim:
   files only; excluded canonical paths are not copied.
 
 `replica.claim {workspaceId, operationId, owner?, prefer?, desiredManifestDigest?, maxReplicas?,
-idleMs?, verify?, createDerived?, contract?, matcherDigest?, excludes?}` → `{claimId, replicaId,
-root, generation, manifestDigest, created, verified, contract?, matcherDigest?}`. `createDerived`
-defaults to `true`.
+idleMs?, verify?, createDerived?, matcherDigest, excludes}` → `{claimId, replicaId, root,
+generation, manifestDigest, created, verified, matcherDigest}`. `createDerived` defaults to `true`.
 
-`contract` is `claim` (the default when omitted), `invariant`, or `lease` only through
-`workspace.lease`; `replica.claim` refuses `lease` with `INVALID_REQUEST`. A 0.12 controller sends
-no contract and keeps the previous behavior. The `invariant` contract requires `matcherDigest` and
-the raw `excludes` behind it; the agent compiles them, refuses a different digest as
-`POLICY_MISMATCH`, and stores the policy with the claim. The stored policy is what an `exec.start`
-sweep uses, because a digest alone cannot reconstruct the excluded subtrees. `sync.begin` under an
-invariant claim must repeat the same `matcherDigest`, and may not send a non-empty `preserve` or
-`deleteManaged:false` (`INVALID_REQUEST`).
+Protocol 1.3 has one claim contract. `matcherDigest` and the raw `excludes` behind it are required;
+the agent compiles them, refuses a different digest as `POLICY_MISMATCH`, and stores the policy with
+the claim. The stored policy is what an `exec.start` sweep uses, because a digest alone cannot
+reconstruct the excluded subtrees. `sync.begin` must repeat the same `matcherDigest` and excludes
+and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `contract` parameter and
+no `callback`/fallback claim.
 
-Only the `invariant` contract sweeps. A `claim` and the legacy `lease` never classify foreign paths
-and never require an ownership grant: their transactions have an empty ownership set, their plans
-report `foreign:0`, `ownershipRequired:false` and the empty digest, and their commits apply only the
-managed changes. An invariant sync classifies and sweeps at plan/commit, at a no-op `sync.begin`,
-and at `exec.start` only while no invariant has yet been established under that claim. Once a
-commit, no-op or exec-start establish has succeeded under the claim, a later `exec.start` verifies
-and repairs but never sweeps, so a second command cannot delete the first command's output.
+Every claim classifies and sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only
+while no invariant has yet been established under that claim. Once a commit, no-op or exec-start
+establish has succeeded under the claim, a later `exec.start` verifies and repairs but never
+sweeps, so a second command cannot delete the first command's output; verify and repair never touch
+an excluded path.
 
 Selection order:
 
@@ -343,17 +335,17 @@ explicit id, or the only replica; more than one without an id is controller-side
 `REPLICA_REQUIRED` with the replica list. A read never gates on replica 0 being `READY` when a
 named healthy replica exists.
 
-### 6.3.2 Legacy lease compatibility
+### 6.3.2 Recovery lock
 
-`workspace.lease {workspaceId, operationId, ttlMs, recovery?}` → `{leaseId, claimId, replicaId:0,
-generation, expiresAt}`. It is a claim of replica 0 on the same `lease.lock`; `leaseId` and
-`claimId` carry the same value. `workspace.release` releases it. The old behavior is preserved:
-`operationId` is correlation metadata, `ttlMs`/`expiresAt` are advisory, a second attempt while
-held returns `WORKSPACE_BUSY`, and a recovery lease is accepted only while a journal exists.
+`workspace.lease {workspaceId, operationId, ttlMs, recovery:true, txnId}` → `{leaseId, claimId,
+replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `sync.recover` and
+`sync.abort` on an orphan journal. It is not a sync or execution credential.
 
-`workspace.sync` keeps working on replica 0. All `sync.*` and `exec.start` calls from an old
-controller continue to use the legacy lease; a 1.1 controller therefore observes no change in
-behavior.
+- `recovery` must be `true` and `txnId` must name the journal; otherwise `INVALID_REQUEST`.
+- It claims replica 0 on `lease.lock`, returns `WORKSPACE_BUSY` while another process holds it, and
+  `RECOVERY_REQUIRED` when replica 0 has no journal.
+- `workspace.release` releases it. A 1.3 controller never uses it for a sync: `sync.begin` and
+  `exec.start` require a `replica.claim` claim id and refuse `leaseId`.
 
 ## 7. Synchronization
 
@@ -393,23 +385,28 @@ hardlink MUST NOT turn a foreign path into a managed one. Inode `(dev, ino)` is 
 time-of-check/time-of-use guard on a planned delete or overwrite and the root identity. On a case-
 or normalization-folding destination, a disk name that folds to a managed sibling is an alias, is
 the same entry, and is never deleted; a parent directory implied by a managed path counts as a
-managed sibling. A directory alias is entered with the managed spelling as its logical prefix, so
-its children are matched against the managed names; an alias of a managed file is simply kept.
+managed sibling. Alias detection is a read-only per-pair check, independent of the root probe: a
+disk name `N` is an alias of managed sibling `M` when `M ≠ N`, `M` is not listed by `readdir` of
+the parent, and `lstat(parent/M)` has the same `(dev, ino)` as `N`. Candidates come from a coarse
+fold, so a preview and a claimed plan compute the same foreign set on any filesystem. A directory
+alias is entered with the managed spelling as its logical prefix, so its children are matched
+against the managed names; an alias of a managed file is simply kept. When the sibling is
+desired-only and there is no exact disk entry, the scan emits an `overwrite` with the disk identity,
+so an adopted replica needs a grant; a foreign `foo` with the source adding `Foo` on a folding
+filesystem is that overwrite, never a silent alias.
 
-Policy per transaction:
+Policy per transaction (protocol 1.3, excludes only):
 
 ```json
-{"excludes":["target/","node_modules/"],
- "preserve":["target/"],
- "deleteManaged":true}
+{"excludes":["target/","node_modules/"]}
 ```
 
 - `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
-  repair and publication. An excluded desired entry is removed from the transaction's managed
-  manifest, never written and never deleted; a local file at that path is left untouched. The
-  sweep never enters an excluded directory.
-- `preserve` paths are never deleted and never cleaned, even if absent from the manifest.
-- A file that is both excluded and preserved is simply untouched.
+  repair and publication. An excluded desired entry is never written; a local file at that path is
+  left untouched and is never repaired or captured at a point of use. The sweep never enters an
+  excluded directory.
+- `preserve` and `deleteManaged` were removed with the clean break. A request that carries them is
+  `INVALID_REQUEST`; a pre-0.13 state file that still contains them is ignored when it loads.
 - Paths under `.git` are ordinary entries; no special casing.
 
 #### 7.3.1 Replica origin and ownership state
@@ -419,7 +416,7 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
 ```json
 {"origin":"created|adopted",
  "ownership":{"matcherDigest":"sha256:…","foreignDigest":"sha256:…","grantedAt":1764000000000},
- "policy":{"excludes":["target/"],"preserve":[],"deleteManaged":true,"matcherDigest":"sha256:…"},
+ "policy":{"excludes":["target/"],"matcherDigest":"sha256:…"},
  "rootIdentity":{"dev":2049,"ino":123456}}
 ```
 
@@ -429,16 +426,20 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
 - `ownership` is a durable consent, valid only while its `matcherDigest` matches the current
   compiled matcher and `rootIdentity` matches the current root. It is written in the same
   `state.json` write as the generation. Missing or stale state is `null`.
-- `policy` is the policy that produced the current manifest; it detects an exclusion that was
-  removed and now exposes an existing path to an overwrite.
-- `rootIdentity` is recorded at adoption and at every commit. A mismatch is fatal before applying.
+- `policy` is the excludes policy that produced the current manifest; it detects an exclusion that
+  was removed and now exposes an existing path to an overwrite.
+- State compatibility is data-only: a state file without `origin`, `ownership`, `policy` or
+  `rootIdentity` loads as `adopted` with no grant and no policy. The next commit records the root
+  identity. No journal migration is performed.
+- `rootIdentity` is recorded at adoption and at every commit. A mismatch is fatal before applying
+  or repairing, and is never wiped.
 
 Ownership semantics:
 
 - `created`: Fleet owns the whole non-excluded area. Foreign paths may be swept without a grant.
 - `adopted`: Fleet owns paths in the previous manifest plus paths that did not exist. An existing
-  path that is not in the previous manifest, not in the new manifest, not excluded or preserved and
-  not an alias is foreign and needs a grant.
+  path that is not in the previous manifest, not in the new manifest, not excluded and not an
+  alias is foreign and needs a grant.
 - `adopt=true` consents to M0, the full scan at adoption. The first sync deletes M0 minus M_new as
   owned paths without a grant. Paths that appear after M0 need a grant.
 - Removing an exclusion that would overwrite an existing path needs a grant on every origin, and
@@ -456,20 +457,23 @@ over (`overwrite`), sorted by the byte order of path. Its canonical digest is SH
 `type` is `file`, `dir`, `symlink` or `other`.
 
 Only a path the apply can actually remove is scheduled. A non-excluded foreign directory is
-deletable exactly when it is not in M_new and no excluded, preserved, aliased, mounted or still
-managed path remains below it. A foreign directory with retained content is reported as retained
+deletable exactly when it is not in M_new and no excluded, aliased, mounted or still managed path
+remains below it. A foreign directory with retained content is reported as retained
 with reason `content` and is not a delete; a fully deletable directory remains a delete and is
 removed with its children, deepest first. Retained entries are reported in `sweepSkipped` and never
 abort the commit.
 
 The ownership scan refuses loudly, with `UNSUPPORTED_METADATA` and `data:{path, reason}`, when a
 non-UTF-8 name (`reason:"non-utf8"`) or a special file such as a FIFO, socket or device
-(`reason:"special-file"`) sits outside an excluded or preserved subtree; the agent never silently
-keeps or deletes such an entry and never enters an excluded or preserved directory. When the
+(`reason:"special-file"`) sits outside an excluded subtree; the agent never silently keeps or
+deletes such an entry and never enters an excluded directory. When the
 filesystem probe reports that names are not preserved and the filesystem does not fold case or
 normalization either, the invariant cannot be established: the plan is refused with
-`UNSUPPORTED_METADATA` `data:{reason:"non-preserving"}`. These refusals apply only to a sweeping
-transaction; a `claim` or `lease` does not scan.
+`UNSUPPORTED_METADATA` `data:{reason:"non-preserving"}`. The scan also refuses a type conflict
+before the journal reaches `applying`, with `data:{path, reason:"type-conflict", retained:[…]}`:
+a proper ancestor of a desired path is a non-directory or symlink not in the delete set; a desired
+non-directory sits on a real directory with retained content below; or a type change sits on a
+mount point. A managed path whose disk type differs is a transition, not a refusal.
 
 #### 7.3.2 Filesystem name probe
 
@@ -530,33 +534,29 @@ evaluator. It is the differential oracle for tests and `doctor`. A valid but dif
 A transaction whose `sync.begin`/`sync.previewBegin` carries `matcherDigest` has committed to that
 AST. The agent recompiles the raw `policy.excludes` before creating a journal and refuses a
 different digest as `POLICY_MISMATCH`. Entries streamed through `sync.entries` (or
-`sync.previewEntries`) are then already filtered: an excluded entry is `INVALID_REQUEST`, never a
-silent filter. Store-seeded `known` manifests and legacy transactions without a digest keep the
-filtering step. A controller that lacks `workspace.policy` uses the deprecated controller-side
-matcher: that path has no sweep and no invariant claim, and its `build/**` result differs from the
-agent's for the directory `build` itself.
+`sync.previewEntries`) and store-seeded `known` entries are held to the same matcher: an excluded
+entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side matcher path.
 
 ### 7.4 Transaction
 
-1. `sync.begin {workspaceId?, claimId|leaseId, baseGeneration, policy, matcherDigest?,
-   desiredManifestDigest?, baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. When
-   `matcherDigest` is present, the agent recompiles `policy.excludes` and refuses another digest as
-   `POLICY_MISMATCH` before writing a journal. `baseGeneration` must equal the replica's current
-   generation, else `GENERATION_MISMATCH`. The journal records the owning claim and replica, and
-   whether the transaction sweeps (only an `invariant` claim does); every transaction operation
-   refuses another claim. `workspaceId` may be omitted when `claimId` identifies the workspace.
+1. `sync.begin {workspaceId?, claimId, baseGeneration, policy, matcherDigest,
+   desiredManifestDigest?, baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. `claimId` is
+   required and `leaseId` is `INVALID_REQUEST`; a recovery lock cannot begin a transaction. The
+   agent recompiles `policy.excludes`, requires `matcherDigest` to equal both the compiled digest
+   and the claim's matcher, and refuses a mismatch as `POLICY_MISMATCH` before writing a journal.
+   `baseGeneration` must equal the replica's current generation, else `GENERATION_MISMATCH`. The
+   journal records schema 2, the owning claim and replica, the matcher and the policy; every
+   transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
+   identifies the workspace.
 
    Modes:
    - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
      applied policy, every referenced store blob exists, the current manifest contains no entry
-     excluded by this policy, and verification is clean. Under an invariant claim the ownership set
-     must also be empty; otherwise the agent takes the `known` transaction path so the sweep is
-     planned and can ask for a grant. A `claim` or `lease` never has an ownership set, so the
-     condition is empty by construction. A missing store blob or an excluded entry skips this
-     shortcut so the transaction can upload/repair the store or filter the managed set. The policy
-     digest hashes the compiled matcher identities (the excludes and preserve AST digests plus
-     `deleteManaged`), never the raw pattern strings. No journal and no transaction are created;
-     `txnId` is absent. The result carries `generation` and `manifestDigest`.
+     excluded by this policy, the ownership set is empty, and verification is clean. A missing
+     store blob or an excluded entry skips this shortcut so the transaction can upload/repair the
+     store or filter the managed set. The policy digest hashes the compiled excludes matcher
+     identity, never the raw pattern strings. No journal and no transaction are created; `txnId`
+     is absent. The result carries `generation` and `manifestDigest`.
    - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
      the replica manifest and the manifest is clean under the policy, it may take `noop` even if
      the store is incomplete: the tree already is the desired content. A legacy state without a
@@ -571,37 +571,38 @@ agent's for the directory `build` itself.
    - `entries`: the agent does not have the desired manifest; the controller streams entries as
      below.
 
-   An old controller sends neither `claimId` nor `desiredManifestDigest`; it always receives a
-   transaction and the old `entries` behavior (`mode` is additive and may be ignored).
+   There is no old-controller shape in protocol 1.3: a missing `claimId` or `matcherDigest` is
+   `INVALID_REQUEST`.
 2. `sync.entries {txnId, entries, more, claimId?}` — zero or more pages of at most 5000 entries.
-   `claimId` is accepted as an alias for the owning claim and is checked when present.
+   `claimId` is checked when present; `leaseId` is `INVALID_REQUEST`. Streamed and store-seeded
+   entries are held to the same compiled matcher: an excluded entry is `INVALID_REQUEST`, never a
+   silent filter.
 3. `sync.plan {txnId, claimId?}` → `{planDigest, changes:<count>, needed:<count>, foreign:<count>,
    ownershipRequired:<bool>, foreignDigest}`. The agent computes the diff against the replica's
    last committed manifest. `needed` includes every file entry in the desired manifest whose blob
    is absent from the store, including unchanged entries: this is how an adopted or legacy tree
    completes its store. A controller MUST upload `needed` even when `changes` is zero. The
-   `planDigest` covers `changes` and the ownership set. Lists are paged (a 200k-file plan would not
+   `planDigest` covers `changes` and the ownership set. The scan also derives `transitions`: a
+   desired path whose disk type differs. Transitions are applied by the same delete pass, are not
+   part of `changes` or the foreign digest, and never bump the generation. Lists are paged (a 200k-file plan would not
    fit in a bounded control frame): `sync.planPage {txnId,
    kind:"changes"|"needed"|"foreign", offset, limit}` → `{items, more}` with `limit` capped at
    5000. `foreign` items are `{path,type,action}` sorted by path bytes. The foreign list is not
    part of `changes`: a pure sweep is not a content change. A `claim` or `lease` transaction has
-   no ownership set: the plan reports `foreign:0`, `ownershipRequired:false` and the digest of the
-   empty list, and never rejects a pair of names that fold.
+   same contract as every other transaction; there is no plain or lease transaction.
 4. For every needed blob: `blob.put {txnId, digest, size, claimId?}` → `{streamId}`; DATA frames;
    the agent verifies the digest and size and stores it in the workspace's content-addressed store.
    A mismatch is `BLOB_CORRUPT`; the transaction is aborted.
-5. `sync.commit {txnId, claimId|leaseId, planDigest, ownership?}` → `{generation,
+5. `sync.commit {txnId, claimId, planDigest, ownership?}` → `{generation,
    manifestDigest, sweepSkipped:[{path,reason}]}`. `ownership` is
-   `{matcherDigest, foreignDigest}`. Under an invariant claim the agent recomputes the ownership
-   set, verifies the digest and matcher, and writes `state.ownership` in the same `state.json`
-   write as the generation. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`;
-   the transaction stays `planned` and the full list is available through
-   `sync.planPage kind:"foreign"`. A `claim` or `lease` recomputes nothing, accepts no grant and
-   never emits `OWNERSHIP_REQUIRED`. A replaced path keeps the same path/type/action set, so the
-   plan digest still matches. For a `delete` entry, a per-entry identity guard reports the
-   replacement as `sweepSkipped` instead of deleting it; for an ownership `overwrite`, a path
-   replaced after the plan fails the commit with `PLAN_MISMATCH` instead of writing over the
-   replacement. An empty plan verifies the managed tree against the desired manifest (stat with a
+   `{matcherDigest, foreignDigest}`. The agent recomputes the ownership set and the transitions,
+   verifies the digest and matcher, and rechecks every planned overwrite identity before writing
+   the `applying` record; any difference is `PLAN_MISMATCH` while the journal is still `planned`
+   and abortable. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`; the
+   transaction stays `planned` and the full list is available through
+   `sync.planPage kind:"foreign"`. A replaced overwrite target is refused, never overwritten.
+   Resume never resolves a grant, recomputes the foreign set or raises `OWNERSHIP_REQUIRED`: it
+   uses the grant already in the journal. An empty plan verifies the managed tree against the desired manifest (stat with a
    trusted cache, content hash without one), repairs real drift from the store, sweeps the planned
    foreign paths, and then publishes the desired manifest and refreshes the stat cache at the same
    generation without rewriting matching files. This is metadata-only adoption (for example source
@@ -661,8 +662,8 @@ The agent MUST:
 - reject a path if any component is `.` or `..`; refuse `NAME_COLLISION` when two desired names in
   one directory fold together on the probed destination filesystem (§7.3.2);
 - reject hardlinks in a manifest (v1 does not model them), non-UTF-8 names and special files
-  (FIFO, socket, device): the ownership scan refuses such an entry outside an excluded or
-  preserved subtree with `UNSUPPORTED_METADATA` instead of keeping or deleting it;
+  (FIFO, socket, device): the ownership scan refuses such an entry outside an excluded subtree
+  with `UNSUPPORTED_METADATA` instead of keeping or deleting it;
 - refuse with `UNSUPPORTED_METADATA` when the destination does not preserve the bytes of a name and
   does not fold case or normalization, because the managed set cannot be established;
 - preserve the executable bit; all other mode bits are set to `0644`/`0755` for files and `0755` for
@@ -724,20 +725,26 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 - `sync.inspect {workspaceId}` → `{state:"RECOVERY"|"SYNCING"|"READY", txnId?, phase?, planDigest?,
   startedAt?}`. A journal whose claim is free is `RECOVERY`; a held journal is `SYNCING`; no
   journal is `READY`.
-- `sync.abort {txnId, claimId|leaseId}` clears a transaction that has not started applying.
+- `sync.abort {txnId, claimId|leaseId}` clears a transaction that has not started applying. A
+  recovery lock acquired with `recovery:true` is accepted for an orphan journal and bound to its
+  `txnId`.
 - `sync.recover {txnId, claimId|leaseId}` completes an apply that was interrupted; the apply is
-  idempotent. A legacy lease acquired with `recovery: true` is allowed only while replica 0 has a
-  journal, and is bound to its `txnId`.
+  idempotent and uses the journal's grant. A recovery lock is allowed only while replica 0 has a
+  journal and is bound to its `txnId`.
+- A pre-0.13 journal (no `schema:2` or no `matcherDigest`) is `STATE_TOO_OLD` on open/recover. It is
+  never resumed, wiped or deleted; finish or abort it with 0.12, or remove the workspace state and
+  re-adopt deliberately.
 - Replica 0 with a stale journal is skipped by pool claims; derived replicas remain usable.
   `prefer:0`, a pool limited to replica 0, or no usable alternative after selection/creation/
-  eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The legacy `workspace.lease` is
-  unchanged and always claims replica 0, so it also returns `RECOVERY_REQUIRED` while stale. A
-  derived replica heals under its new claim: discard a journal before `applying`, resume an
-  `applying` journal forward, wipe a never-committed materialization. A missing, stale or corrupt
+  eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The recovery lock also claims
+  replica 0 and is accepted only while its journal exists. A derived replica heals under its new
+  claim: discard a current-schema journal before `applying`, resume an `applying` journal forward,
+  wipe a never-committed materialization. A missing, stale or corrupt
   stat cache is derived data and is kept for verification to rebuild. If an authoritative
-  state/manifest is unloadable or a journal cannot be resumed, the derived replica is wiped and
-  starts empty. A root identity mismatch is not damage: the claim/commit path returns
-  `ROOT_MISMATCH` and never wipes the state.
+  state/manifest is unloadable or a current-schema journal cannot be resumed, the derived replica
+  is wiped and starts empty. A root identity mismatch, a pre-0.13 journal and a blocked mandatory
+  removal are not damage: the claim/commit path returns `ROOT_MISMATCH`, `STATE_TOO_OLD` or a
+  recoverable `PLAN_MISMATCH` and never wipes the state or the journal.
 
 ### 7.7.1 Drift verification
 
@@ -756,7 +763,7 @@ pay twice.
 
 ## 8. Execution
 
-`exec.start {workspaceId, claimId|leaseId, expectedManifestDigest?, expectedGeneration?, argv,
+`exec.start {workspaceId, claimId, expectedManifestDigest?, expectedGeneration?, argv,
 cwd?, env?, timeoutMs?, output?}`
 
 - `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
@@ -764,8 +771,9 @@ cwd?, env?, timeoutMs?, output?}`
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
   `expectedGeneration` when given (`GENERATION_MISMATCH`), and a clean drift verification (unless a
   sync committed under that claim already). A missing claim on a managed workspace is refused.
-- The legacy `leaseId` path keeps the previous behavior: it is a claim of replica 0, checks the
-  journal and `expectedGeneration`, and does not add a manifest precondition.
+- `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim applies
+  the claim's excludes to the committed manifest before verify/repair and capture, so an excluded
+  host edit is never repaired.
 - An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
   claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
   manifest. This is the only exception; a managed workspace always requires one.
@@ -873,12 +881,11 @@ without folding. All of these are non-retryable.
 
 Conformance is executable. The agent suite is `cargo test --manifest-path agent/Cargo.toml`; the
 controller suite is `npm test` with `FLEET_AGENT_BIN` pointing at the built agent binary. Together
-they cover framing, handshake, workspaces, the legacy lease, claims and the replica pool, store
-publish/GC, sync modes, recovery/liveness, ownership classification and grants, the filesystem
-probe, the sweep and type transitions, execution and artifacts against the real agent (see
-`docs/test-coverage.md`). A 1.1 controller MUST keep passing against the replica-pool agent, and a
-previous-release agent MUST keep passing against the current controller; that compatibility is
-itself a gate, not a best effort.
+they cover framing, handshake, workspaces, claims and the replica pool, store publish/GC, sync
+modes, recovery/liveness, ownership classification and grants, the filesystem probe, the sweep and
+type transitions, execution and artifacts against the real agent (see `docs/test-coverage.md`).
+Compatibility is the opposite gate: a 0.12 agent MUST be refused with `UNSUPPORTED_PROTOCOL` after
+one connection, and a 0.12 journal MUST be refused with `STATE_TOO_OLD` without being touched.
 
 `protocol/fixtures/handshake.json` is a readable example of the frame sequence; it is not yet
 consumed by a data-driven runner. A language-agnostic fixture runner is future work, not a claim.

@@ -1,9 +1,9 @@
 # Test coverage
 
 The ledger for [`edge-cases.md`](edge-cases.md). Rust tests run with `cargo test`; the controller
-tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent. The
-released-agent gates skip with a message when their variable is unset: `FLEET_AGENT_OLD_BIN`
-names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous release (v0.12.x).
+tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent. The clean-break
+migration suite skips when `FLEET_AGENT_PREV_BIN` names a v0.12.x agent; it proves the refusals,
+not compatibility.
 
 ## Covered
 
@@ -13,9 +13,8 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | Handshake, version, pre-init | PROTO-03, PROTO-04 | `agent/src/session.rs` tests |
 | JSON-RPC envelopes | — | `agent/src/rpc.rs` tests |
 | Manifest digest, path validation | SYNC-05 | `agent/src/model.rs` tests |
-| Exclude/preserve matcher | SYNC-04 | `agent/src/model.rs` tests |
+| Exclude matcher (excludes only) | SYNC-04 | `agent/src/model.rs` tests |
 | Plan, commit, idempotence | SYNC-01, SYNC-02 | `agent/src/sync.rs` tests |
-| Preserve on delete | SYNC-03 | `agent/src/sync.rs` tests |
 | Two controllers, lease release on death | WS-03 | `test/v1/failure.test.js` |
 | Recovery after a dead controller | FAIL-01 | `test/v1/failure.test.js` |
 | Crash during apply, forward recovery | SYNC-08 | `test/v1/failure.test.js` |
@@ -46,7 +45,7 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | GC duration parsing, dry-run default, CLI flags, pool summary and status shape | CTL-19 | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
 | Replica addressing, ambiguous read, stale replica 0, old agent | CTL-20 | `test/v1/pool.test.js` |
 | Never-idle derived creation, background never pin/publication | CTL-21 | `test/v1/pool.test.js`, `test/v1/pin-lifecycle.test.js`, `test/v1/legacy-state.test.js` |
-| Baseline recovery, store completion, adopt and old-agent upgrade | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
+| Baseline recovery, store completion, adopt and old state-data load | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
 | Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` |
 | Scratch state migration and CLI scratch fetch | CTL-24 | `test/v1/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
 | Supervisor protocol-1 lock/discovery coexistence | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
@@ -75,8 +74,8 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | verifyOnly drift with a missing blob is STORE_CORRUPT; with the blob it repairs | CTL-44 | `test/v1/legacy-state.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
-| Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
-| Previous-release (v0.12) agent: probe fallback, pool claim, noop, fetch, changed content, default claim and no sweep | CTL-45 | `test/v1/previous-release.test.js` with `FLEET_AGENT_PREV_BIN` |
+| Clean-break refusal of removed agent fields | CTL-11 | `test/v1/migration.test.js`, `test/v1/clean-break.test.js` |
+| v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/v1/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
@@ -116,7 +115,7 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | A non-empty unmanaged directory is `OWNERSHIP_REQUIRED`, not a recursive replacement | SYNC-18 | `agent/src/sync.rs` tests |
 | Adopt M0 consent and post-adopt foreign paths | INV-01 | `agent/src/sync.rs` tests, `test/v1/invariant.test.js` |
 | Durable per-matcher grant, canonical digest and fixture | INV-02 | `agent/src/sync.rs`, `agent/src/ownership.rs` tests, `test/unit/operations.test.js` |
-| Created-root sweep and excluded/preserved/mount retention | INV-03, INV-11 | `agent/src/sync.rs` tests |
+| Created-root sweep and excluded/mount retention | INV-03, INV-11 | `agent/src/sync.rs` tests |
 | Policy-removal overwrite and conservative missing policy | INV-04 | `agent/src/sync.rs` tests |
 | Legacy state defaults to adopted | INV-05 | `agent/src/sync.rs` tests |
 | Path-based classification: recycled inode, hardlink, rename | INV-06 | `agent/src/sync.rs` tests |
@@ -137,9 +136,9 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | Ownership is rechecked before the remote start | HOST-11 | `src/v1/operations.ts`, `src/supervisor/core.ts` |
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
-| Stale c0 skipped by pool; explicit/no-alternative recovery; legacy lease unchanged | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
+| Stale c0 skipped by pool; explicit/no-alternative recovery; recovery lock | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
 | Claim-time eviction of idle derived replicas only; held/0 survive; untracked removed | POOL-05 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
-| Legacy lease maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
+| Recovery lock maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
 | Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |
 | Pool policy persistence | POOL-08 | `agent/src/pool.rs` test |
 | Manifest publish/load/corrupt fallback | STORE-01 | `agent/src/store.rs` tests |
@@ -152,7 +151,9 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
-| Old controller against the replica-pool agent | compatibility gate | `test/v1/*.test.js` with `FLEET_AGENT_BIN` |
+| Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
+| Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/v1/clean-break.test.js` |
+| Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-18 | `test/v1/strategy-d.test.js`, `agent/src/sync.rs` tests |
 
 ## Planned (the failure suite)
 
@@ -166,10 +167,11 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 138 passed.
+- `cd agent && nix develop .. -c cargo test`: 150 passed.
 - `NODE_ENV=development FLEET_AGENT_BIN=agent/target/debug/fleet-agent node --test
-  'test/**/*.test.js'`: 324 tests, 315 passed, 9 skipped (the old-agent gates).
-- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 326 tests, 317 passed, 9 skipped.
+  'test/**/*.test.js'`: 335 tests, 334 passed, 1 skipped (the migration suite without a v0.12
+  binary).
+- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 335 tests, 335 passed, 0 skipped.
 
 ## Rule
 

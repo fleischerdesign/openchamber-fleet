@@ -47,10 +47,12 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 ```
 created root        whole non-excluded area is owned
 adopted root        previous manifest + missing paths are owned
-foreign disk path   not in M_prev or M_new, not excluded/preserved, not an alias
+foreign disk path   not in M_prev or M_new, not excluded, not an alias
                     created origin  -> sweep without a grant
                     adopted origin  -> OWNERSHIP_REQUIRED -> grant -> sweep
+desired path        page type differs from disk -> transition (delete pass), never a grant
 ```
+
 
 - `state.json` carries `origin`, `ownership`, `policy` and `rootIdentity`; a legacy state without
   them is `adopted` with no grant and no policy.
@@ -62,39 +64,58 @@ foreign disk path   not in M_prev or M_new, not excluded/preserved, not an alias
   missing `state.policy` with a changed or absent policy digest is conservative until one commit
   stores the policy.
 - The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
-- Only an `invariant` transaction classifies and sweeps. A `claim` (the default, including a 0.12
-  controller) and the legacy `lease` keep an empty ownership set: plan/commit report no foreign
-  paths, never require a grant and apply only managed changes. An invariant sync sweeps at
-  plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was first
-  established under that claim; after that the claim is marked `ever_synced` and later execs
-  verify/repair only, so a second command keeps the first command's output.
-- Classification never uses an inode for ownership. A disk name that folds to a managed sibling on
-  the probed filesystem is an alias and is kept (a parent directory implied by a managed path
-  counts as a sibling); a directory alias is entered under the managed spelling so its children
-  match the managed names.
+- Every protocol 1.3 transaction classifies and sweeps; there is no plain or lease contract. A sync
+  sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was
+  first established under that claim; after that the claim is marked `ever_synced` and later execs
+  verify/repair only, so a second command keeps the first command's output. Verify/repair and
+  capture use the committed manifest filtered by the claim's excludes.
+- The scan derives `transitions`: a desired path whose disk type differs. They are applied by the
+  same delete pass as managed deletes and ownership entries, are not part of `changes` or the
+  foreign digest, and never bump the generation.
+- Type-transition refusals happen in the scan before `applying`, and are rechecked in `commit`
+  before the applying record. `UNSUPPORTED_METADATA` with `reason:"type-conflict"` covers a
+  non-directory or symlink ancestor not in the delete set, a desired non-directory over a real
+  directory with retained content, and a type change on a mount point.
+- Classification never uses an inode for ownership. Alias detection is a read-only per-pair
+  check, independent of the root probe: disk name `N` is an alias of managed sibling `M` when
+  `M ≠ N`, `M` is not listed by `readdir` of the parent, and `lstat(parent/M)` has the same
+  `(dev, ino)` as `N`; candidates come from a coarse fold. A directory alias is entered under the
+  managed spelling so its children match the managed names and is never deleted. A desired-only
+  sibling with no exact disk entry becomes an `overwrite` with the disk identity, so an adopted
+  replica needs a grant.
 - A non-excluded foreign directory is deleted only when no retained content remains below it. A
-  parent with excluded, preserved, aliased, mounted or still-managed content is reported as
-  retained with reason `content` and is not a delete. A non-UTF-8 name or special file outside an
-  excluded/preserved subtree is `UNSUPPORTED_METADATA` (`non-utf8`/`special-file`); a destination
-  that rewrites names without folding is `UNSUPPORTED_METADATA` (`non-preserving`). Neither is
-  silently kept or deleted.
+  parent with excluded, aliased, mounted or still-managed content is reported as retained with
+  reason `content` and is not a delete. A non-UTF-8 name or special file outside an excluded
+  subtree is `UNSUPPORTED_METADATA` (`non-utf8`/`special-file`); a destination that rewrites names
+  without folding is `UNSUPPORTED_METADATA` (`non-preserving`). Neither is silently kept or deleted.
 - Names fold with full NFD, full default case folding and NFD again, using only the insensitivities
   the probe reported. The fold is at least as coarse as the common filesystems.
 - A pure sweep does not bump the generation. A manifest change does.
-- Sweep conflicts are reported, not fatal: `changed`, `enotempty`, `eacces`, `mount`, `content`. A
-  mount point and a directory with retained content are retained. The sweep never enters an
-  excluded directory. A replaced ownership `overwrite` is different: the commit fails with
-  `PLAN_MISMATCH` and does not write over the replacement.
+- Optional sweep conflicts are reported, not fatal: `changed`, `enotempty`, `eacces`, `mount`,
+  `content`. A mount point and a directory with retained content are retained. The sweep never
+  enters an excluded directory. A mandatory entry (a transition or an ownership `overwrite`) that
+  is blocked after `applying` keeps the journal and returns `PLAN_MISMATCH` with
+  `data:{path,reason,recoverable:true}`; a third party's file is never overwritten, and moving the
+  path away makes the next recover succeed.
+- Resume is an idempotent convergence pass derived from disk: a delete is done when the path cannot
+  be found without following links, a transition is done when the disk type equals the desired
+  type, and an overwrite proceeds only for the planned identity or when the disk already equals the
+  desired entry. Resume never resolves a grant, recomputes the foreign digest or raises
+  `OWNERSHIP_REQUIRED`. The generation is `base + 1` when `changes` is non-empty and unchanged
+  otherwise; transitions and drift never bump it.
 
 Crash windows:
 
 | Crash after | On resume |
 |---|---|
 | grant checked, before the `applying` record | journal `planned`; commit can be retried or aborted |
-| part of the delete pass | journal `applying`; resume repeats the planned deletes (missing paths are done) |
-| a sweep target was replaced by another process | identity differs: a delete entry is skipped as `changed` and reported; an overwrite fails the commit as `PLAN_MISMATCH` |
+| part of the delete pass | journal `applying`; resume repeats the planned deletes (a path whose ancestor became non-directory or a symlink is done) |
+| a sweep delete target was replaced by another process | identity differs: the delete is skipped as `changed` and reported |
+| an overwrite or transition target was replaced | recoverable `PLAN_MISMATCH`; the journal is kept and the third party's file is untouched |
+| directories created, before writes | resume rewrites only the delete set and planned/transition writes |
 | state written, before journal clear | resume repeats the idempotent finish |
 | root replaced | `ROOT_MISMATCH`; state and journal are not wiped |
+| pre-0.13 journal | `STATE_TOO_OLD`; nothing is resumed, wiped or deleted |
 
 ## Preview
 
@@ -172,14 +193,15 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
-- Contract: `claim` is the default a 0.12 controller gets when it sends none; `lease` is the
-  legacy `workspace.lease` on replica 0; `invariant` binds the claim to one compiled matcher and the
-  raw excludes behind it. An invariant claim's `sync.begin` must repeat the matcher and may not add
-  `preserve` paths or disable `deleteManaged`. Only an invariant claim sweeps: at plan/commit, at a
-  no-op `sync.begin`, and at `exec.start` when no invariant was established under the claim yet
-  (`ever_synced` is false). A plain claim and the legacy lease keep verify/repair and never require
-  a grant. If an invariant was established and a command then clears `synced`, a later exec
-  verifies/repairs without sweeping; `ever_synced` is never cleared by an exec or abort.
+- Protocol 1.3 has one claim contract. `replica.claim` requires the compiled `matcherDigest` and
+  the raw `excludes`; the claim is bound to both and stores the policy. A claim sweeps at
+  plan/commit, at a no-op `sync.begin`, and at `exec.start` when no invariant was established under
+  the claim yet (`ever_synced` is false). If an invariant was established and a command then clears
+  `synced`, a later exec verifies/repairs without sweeping; `ever_synced` is never cleared by an
+  exec or abort. There is no `contract` parameter and no fallback claim.
+- `workspace.lease` is not a sync credential. It is the admin/recovery lock used by `sync.recover`
+  and `sync.abort` on an orphan journal, requires `recovery:true` and its `txnId`, and claims
+  replica 0 on `lease.lock`.
 - Candidate enumeration captures state `(dev, ino)` (required), optional root `(dev, ino)`
   (absent when the root is missing), and optional content `(generation, state.json manifestDigest)`
   (absent when an existing `state.json` cannot be read or parsed; a derived replica without one
@@ -203,8 +225,8 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   to replica 0, or no usable alternative after selection/creation/eviction returns
   `RECOVERY_REQUIRED` with `data:{replicaId:0}`. `workspace.lease` still claims replica 0 and
   returns the same error while it is stale.
-- Replica 0 uses `lease.lock`, so `workspace.lease` and `replica.claim` contend on the same
-  primitive. `workspace.lease` maps to replica 0.
+- Replica 0 uses `lease.lock`, so the recovery lock and `replica.claim` contend on the same
+  primitive. The recovery lock maps to replica 0.
 - A claim covers sync and exec. Release is refused while the claim owns a transaction or a running
   job; connection death releases it through the kernel.
 
@@ -246,31 +268,34 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
                                           crash / error ──▶ journal remains
 ```
 
-- `BEGIN` records the journal header with `baseGeneration`, owning claim, replica and whether the
-  transaction sweeps (only an invariant claim) **before** any file is touched. A transaction on one
+- `BEGIN` records schema 2, `baseGeneration`, the owning claim, replica, compiled matcher and
+  policy **before** any file is touched. A journal without schema 2 or without `matcherDigest` is
+  `STATE_TOO_OLD` on open/recover and is never resumed, wiped or deleted. A transaction on one
   replica never blocks a transaction on another.
-- Modes: `noop` returns without a journal when the store has every referenced blob and
-  verification is clean; `verifyOnly` may take the same noop path without a complete store when
-  the current tree is the desired policy-filtered content. `known` seeds entries from the store and
-  skips `sync.entries`; `entries` streams as before.
+- Modes: `noop` returns without a journal when the store has every referenced blob, verification
+  is clean and the ownership set is empty; otherwise the transaction path plans the sweep.
+  `verifyOnly` may take the same noop path without a complete store when the current tree is the
+  desired policy-filtered content. `known` seeds entries from the store and skips `sync.entries`;
+  `entries` streams as before. Streamed and seeded entries are held to the same matcher.
 - `sync.plan.needed` includes every desired file blob missing from the store, even for an unchanged
   path, so a legacy/adopted tree completes the store without a content change. The controller
   uploads `needed` even when `changes` is empty.
 - `commit` requires the owning claim and the exact `planDigest`; a mismatch is `PLAN_MISMATCH` and
   leaves the transaction open for inspection. The plan digest covers the changes and the ownership
-  set. Under an invariant claim the agent recomputes the ownership set before `applying` and
-  validates a grant (a durable one for the same matcher, or the request's digest); a missing or
-  stale grant is `OWNERSHIP_REQUIRED` and leaves the transaction `planned`. A `claim` or `lease`
-  has an empty ownership set and no grant. The root identity is checked for every contract. A
-  commit with changes verifies the whole desired tree before publishing (stat for unchanged paths
-  with a trusted cache; content hash without one) and repairs drift. An empty-change commit adopts
-  a metadata-only desired manifest at the same generation after verification, refreshes the stat
-  cache, runs the planned sweep, and does not rewrite matching files. A verification failure clears
-  the journal instead of wedging the replica.
-- The apply order is one delete pass first (managed deletes, sweep entries and type-changing
-  updates, deepest first), then directories parents-first, then files and symlinks. A file that
-  becomes a directory, a directory that becomes a file, and a file/symlink swap therefore all
-  complete without `UNSUPPORTED_METADATA` or a lost journal.
+  set. The agent recomputes the ownership set and transitions before `applying`, rechecks every
+  planned overwrite identity, and validates a grant (a durable one for the same matcher, or the
+  request's digest); a missing or stale grant is `OWNERSHIP_REQUIRED` and leaves the transaction
+  `planned`. The root identity is checked. A commit with changes verifies the whole desired tree
+  before publishing (stat for unchanged paths with a trusted cache; content hash without one) and
+  repairs drift. An empty-change commit adopts a metadata-only desired manifest at the same
+  generation after verification, refreshes the stat cache, applies transitions and the planned
+  sweep, and does not rewrite matching files. A verification failure clears the planned journal;
+  a blocked mandatory removal keeps it.
+- The apply order is one delete set (managed deletes, transitions and ownership entries, deepest
+  first), then directories parents-first, then files and symlinks. A file that becomes a directory,
+  a directory that becomes a file, and a file/symlink swap therefore all complete without a lost
+  journal. A delete whose ancestor became a non-directory or a symlink is already done and is never
+  followed.
 - `ABORTED` removes the journal; content-addressed blobs already received are retained for a later
   transaction (GC handles them).
 - A commit publishes the store manifest, then writes `manifest.json`, `stat.json` and `state.json`,
@@ -288,18 +313,19 @@ Crash windows:
 | commit record, before manifest/state write | journal `applying` | finish: publish, write state, verify, READY |
 | stat/state write, before journal clear | journal `applying` | finish again (idempotent) |
 
-## Lease (legacy)
+## Recovery lock
 
 ```
-FREE ──workspace.lease──▶ HELD(replica 0) ──workspace.release/connection lost──▶ FREE
+FREE ──workspace.lease+recovery+txnId──▶ HELD(replica 0) ──release/connection lost──▶ FREE
 ```
 
 - `leaseId` and `claimId` are the same value; `operationId` is correlation metadata.
-- `ttlMs`/`expiresAt` are advisory. The kernel lock and connection own the lease.
-- A second acquisition reports `WORKSPACE_BUSY` and the holder. A recovery lease is explicit,
-  accepted only while replica 0 has a journal, and bound to its `txnId`.
-- An old controller sees the previous behavior; only the internal owner changed from a workspace
-  lease to a replica-0 claim.
+- `ttlMs`/`expiresAt` are advisory. The kernel lock and connection own the lock.
+- The request must carry `recovery:true` and the orphan journal's `txnId`; otherwise
+  `INVALID_REQUEST`. A second acquisition reports `WORKSPACE_BUSY` and the holder.
+- The lock authorizes only `sync.recover`/`sync.abort` for that journal. It is not a sync path:
+  `sync.begin` and `exec.start` refuse `leaseId`, and `workspace.lease` without `recovery:true` is
+  `INVALID_REQUEST`.
 
 ## Job
 

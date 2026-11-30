@@ -1,0 +1,65 @@
+# ADR-0009: protocol 1.3 clean break
+
+**Status:** accepted
+
+## Context
+
+0.12 carried several sync behaviors behind one wire minor: the legacy `workspace.lease`, a
+`claim` contract that verified but never classified, and an `invariant` contract that swept. The
+controller chose among them by probing capabilities and reconnecting. That compatibility surface
+caused two classes of failure:
+
+- the fallback paths were not equivalent, so a 0.12 controller could take a destructive path the
+  invariant was designed to prevent (a foreign file replaced by a managed directory without a
+  grant);
+- every new correctness rule had to be duplicated or branched for the plain and lease contracts,
+  and old journals encoded assumptions the new engine no longer holds.
+
+The product has one sync semantics: the source is authoritative, foreign paths need consent, the
+tree converges on resume and crashes are recovered forward. There is no user need for a second
+contract.
+
+## Decision
+
+Protocol 1.3 is a clean break.
+
+- Controller and agent are upgraded together. A controller minor below 3 is `UNSUPPORTED_PROTOCOL`
+  after exactly one connection; a pre-1.3 agent is refused at handshake. There is no probe, no
+  reconnect, no controller-side matcher and no contract switch.
+- `replica.claim` always requires the compiled matcher and the raw excludes; every transaction
+  classifies ownership, enforces the grant and sweeps. `sync.begin` and `exec.start` require a
+  claim id; `leaseId` is refused.
+- `workspace.lease` survives only as the admin/recovery lock used by `sync.recover`/`sync.abort`
+  on one orphan journal.
+- The policy is excludes only. `preserve` and `deleteManaged` are removed from the wire and from
+  the engine. A pre-0.13 state file that still contains them is ignored when it loads.
+- `state.json` compatibility is data-only: a file without `origin`/`ownership` loads as adopted,
+  and the next commit records the root identity. There is no conversion step.
+- Journal compatibility is refused. A journal without `schema:2` or without `matcherDigest` is
+  `STATE_TOO_OLD` on open/recover. It is never resumed, wiped or deleted. The agent reports the
+  workspace and the recovery hint: finish or abort with 0.12 before upgrading, or remove the
+  workspace state and re-adopt the root deliberately.
+- Derived replicas follow the same rule: a pre-0.13 journal, a root mismatch and a blocked
+  mandatory removal are errors, not damaged state, and are never wiped.
+
+## One-way upgrade
+
+1. Stop fleet work on the host.
+2. With 0.12, finish or abort every journal (`fleet recover`), or remove the workspace state and
+   re-adopt if the tree is expendable.
+3. Upgrade controller and agent together.
+4. Start work. Existing adopted trees keep their managed set; paths that appear later need a grant
+   as before.
+
+`fleet init` is the only configuration migration path. There is no runtime `fleet.json`
+compatibility mode in 1.3; the config migration is a separate follow-up.
+
+## Consequences
+
+- A mixed 0.12/0.13 pair fails immediately and visibly instead of staging a journal under two
+  contracts.
+- Old state data remains usable; old journals require an explicit 0.12 recovery or removal.
+- There is one apply engine and one set of tests. The migration suite proves the refusals and the
+  data-only state load; it does not assert compatibility.
+- A future breaking change must take the same shape: a minor bump, an explicit refusal, and a
+  documented one-way path.

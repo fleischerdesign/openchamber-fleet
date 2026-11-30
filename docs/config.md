@@ -180,7 +180,7 @@ a private remote directory per session, not a replica:
 
 It has no source tree and no normal sync lifecycle. On a replica-pool agent it is registered with
 `workspace.open {unmanaged:true}`, so it has no state directory, manifest or journal; an old agent
-keeps the previous managed empty-workspace registration. If an old controller created managed state
+keeps the previous managed empty-workspace registration. If a pre-0.13 agent created managed state
 for the same `scratch-` id and root, the first unmanaged open converts it once by renaming the state
 directory to `<id>.managed-legacy` and removing its `state.json` marker. A non-scratch id is never
 converted. Upload a file into scratch, run a command there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
@@ -270,13 +270,11 @@ transaction and stored with the replica, so the next `exec`/`status` judges it a
 was synced with. Nothing is guessed from the project type; a plan names generated output it is about
 to replicate, and the caller decides.
 
-An agent that advertises `workspace.policy` is the single compiler: the controller asks it for the
-AST (`policy.compile`), scans with a direct port of the agent's evaluator, and binds the plan token
-(`fleet-plan-v2`, including `matcherDigest`) to that AST. The agent recompiles the raw excludes at
-`sync.begin` and refuses a different digest as `POLICY_MISMATCH` before any journal. A 0.12 agent
-that lacks the capability keeps the older controller-side matcher; that path is deprecated, has no
-sweep and no invariant claim, and differs for a pattern such as `build/**` on the directory `build`
-itself.
+The agent is the single compiler: the controller asks it for the AST (`policy.compile`), scans
+with a direct port of the agent's evaluator, and binds the plan token (`fleet-plan-v2`, including
+`matcherDigest`) to that AST. The agent recompiles the raw excludes at `sync.begin` and refuses a
+different digest as `POLICY_MISMATCH` before any journal. There is no controller-side matcher in
+protocol 1.3.
 
 Patterns are compiled before `fleet init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
@@ -306,12 +304,12 @@ any replica.
 deletes or overwrites them. `fleet_sync` has a `grantOwnership` flag, and `fleet workspaces own`
 plans, lists and then grants with `--yes`. The grant is durable per compiled matcher: later foreign
 paths under the same excludes are covered, while a different exclusion set needs a new consent. A
-policy change whose ownership set is empty needs no grant. Only the invariant contract consults
-this: a plain claim or a legacy lease never sweeps and never asks for a grant. Excluded, preserved
-and mount paths are never swept, and a directory that still holds retained content is reported as
-retained instead of being scheduled for deletion. A delete path that changes between the plan and
-the commit is reported as `sweepSkipped`; an ownership overwrite that was replaced fails the commit
-with `PLAN_MISMATCH` instead of writing over the replacement.
+policy change whose ownership set is empty needs no grant. Every 1.3 sync consults this; there is
+no plain claim or lease sync path. Excluded and mount paths are never swept, and a directory that
+still holds retained content is reported as retained instead of being scheduled for deletion. A
+delete path that changes between the plan and the commit is reported as `sweepSkipped`; an
+ownership overwrite that was replaced is a recoverable `PLAN_MISMATCH` instead of writing over the
+replacement.
 
 ## Replica root
 

@@ -161,6 +161,11 @@
       "meaning": "the plan would delete or overwrite foreign paths; inspect the list and grant ownership explicitly"
     },
     {
+      "code": "STATE_TOO_OLD",
+      "retryable": false,
+      "meaning": "the journal or state predates protocol 1.3; finish/abort with 0.12 or remove and re-adopt"
+    },
+    {
       "code": "ROOT_MISMATCH",
       "retryable": false,
       "meaning": "the replica root (dev, ino) differs from the identity recorded in state; the tree was replaced"

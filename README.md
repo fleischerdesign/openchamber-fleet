@@ -174,7 +174,7 @@ there is no per-run switch in the UI.
 
 - One writer: canonical → replica; conflicts cannot occur.
 - A command runs only at the generation the caller expected (`GENERATION_MISMATCH` otherwise).
-- Excluded and preserved paths are never deleted; unmanaged files are never touched.
+- Excluded paths are never deleted or repaired; unmanaged files are never touched.
 - An unreachable node fails; there is no local fallback.
 - A crashed sync leaves the previous generation or `RECOVERY`, never a half-applied tree marked
   current.
@@ -225,8 +225,8 @@ cargo test --manifest-path agent/Cargo.toml
 npm test             # TypeScript tests; set FLEET_AGENT_BIN to the built agent
 ```
 
-The released-agent compatibility gates skip when their variable is unset: `FLEET_AGENT_OLD_BIN`
-names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous release (v0.12.x).
+The migration suite skips when `FLEET_AGENT_PREV_BIN` is unset; it names a v0.12.x agent and proves
+the clean-break refusals, not compatibility. Controller and agent must be upgraded together.
 
 ## License
 
