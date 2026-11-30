@@ -2101,6 +2101,11 @@ mod tests {
         workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
         drop(held);
         assert!(read_meta(&ws, 1).last_used_at.unwrap_or(0) > 0);
+        // Replica 0 was released first. Force a strictly older last use so the MRU choice is
+        // unambiguous even when both releases landed in the same millisecond.
+        let mut zero_meta = read_meta(&ws, 0);
+        zero_meta.last_used_at = Some(1);
+        workspace::write_json_atomic(&meta_path(&ws, 0), &zero_meta).unwrap();
 
         let selected = claim(&ws, &request("owner-3"), idle_policy(3, 1_000)).unwrap();
         assert!(exists(&ws, 1), "release refreshes idleness before eviction");
