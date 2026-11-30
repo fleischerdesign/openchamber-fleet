@@ -501,7 +501,7 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
     }
   });
 
-  test('a plain exec restores a managed path that a new exclude would omit', { timeout: 60_000 }, async () => {
+  test('a plain exec restores a deleted managed file without a sync policy', { timeout: 60_000 }, async () => {
     const workspaceId = 'plain-exec-restore';
     const root = rootFor(workspaceId);
     const source = sourceTree(workspaceId, { 'keep.txt': 'still managed\n' });
@@ -511,9 +511,8 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
         mode: 'apply', workspaceId, source, root, excludes: [],
       });
       fs.rmSync(path.join(root, 'keep.txt'));
-      // The current project policy excludes the path, but a plain exec takes no source or policy.
-      const config = { ...workspaceConfig(workspaceId, source), excludes: ['keep.txt'] };
-      assert.deepEqual(config.excludes, ['keep.txt']);
+      // A plain exec takes no source or policy; it verifies and repairs the last committed
+      // managed manifest, so the deleted managed file is restored from the store.
       const result = await execCommand(client, {
         workspaceId, root, argv: ['cat', 'keep.txt'], owner: 'session:plain-exec',
       });
