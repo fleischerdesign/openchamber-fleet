@@ -4,6 +4,7 @@ import { compileExcludes } from './config.js';
 import type { HostConfig, WorkspaceConfig } from './config.js';
 import { AgentError } from './v1/errors.js';
 import {
+  compileMatcherDigest,
   execCommand,
   openWorkspace,
   openWorkspaceReadOnly,
@@ -21,7 +22,7 @@ import type {
   SyncProgress,
   SyncSummary,
 } from './v1/operations.js';
-import { acquireClaim, supportsReplicaPool } from './v1/claim.js';
+import { acquireClaim, supportsInvariant, supportsReplicaPool } from './v1/claim.js';
 import { scanWorkspace } from './v1/workspace.js';
 import type { ReplicaClaim } from './v1/claim.js';
 import type { AgentClient } from './v1/client.js';
@@ -319,6 +320,9 @@ export async function prepareBackgroundRun(
 
   const excludes = excludesOf(config, options.excludes);
   const desiredManifestDigest = await scanDesiredDigest(config, options);
+  const matcherDigest = supportsInvariant(client)
+    ? await compileMatcherDigest(client, excludes)
+    : undefined;
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -329,6 +333,11 @@ export async function prepareBackgroundRun(
       desiredManifestDigest,
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+      ...(matcherDigest === undefined ? {} : {
+        contract: 'invariant' as const,
+        matcherDigest,
+        excludes,
+      }),
       signal: options.signal,
     });
     const { sync, required } = await syncForRun(client, config, host, options, operations, claim);
@@ -449,6 +458,10 @@ export async function runWorkspace(
   const desiredManifestDigest = requested === 'never'
     ? undefined
     : await scanDesiredDigest(config, options);
+  const excludes = excludesOf(config, options.excludes);
+  const matcherDigest = supportsInvariant(client)
+    ? await compileMatcherDigest(client, excludes)
+    : undefined;
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -460,6 +473,11 @@ export async function runWorkspace(
       ...(requested === 'never' ? { createDerived: false } : {}),
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+      ...(matcherDigest === undefined ? {} : {
+        contract: 'invariant' as const,
+        matcherDigest,
+        excludes,
+      }),
       signal: options.signal,
     });
     let sync: RunSyncSummary | null = null;

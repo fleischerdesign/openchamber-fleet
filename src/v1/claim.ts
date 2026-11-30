@@ -12,6 +12,14 @@ export function supportsReplicaPool(client: AgentClient | null | undefined): boo
   return capabilities['workspace.replicas@1'] === 1 || capabilities['workspace.replicas'] === 1;
 }
 
+/** The agent implements the invariant claim contract and the ownership sweep. */
+export function supportsInvariant(client: AgentClient | null | undefined): boolean {
+  const capabilities = client?.info?.capabilities ?? {};
+  return capabilities['workspace.invariant@1'] === 1 || capabilities['workspace.invariant'] === 1;
+}
+
+export type ClaimContract = 'lease' | 'claim' | 'invariant';
+
 /** Stable affinity key for CLI and other non-plugin callers; operation ids distinguish runs. */
 export function processOwner(prefix = 'cli'): string {
   return `${prefix}@${os.hostname()}`;
@@ -30,6 +38,12 @@ export interface ClaimOptions {
   readonly createDerived?: boolean;
   /** Verify drift during the claim (repair is part of the claim). */
   readonly verify?: boolean;
+  /** `invariant` on a capable agent; absent or `claim` keeps today's behavior. */
+  readonly contract?: Exclude<ClaimContract, 'lease'>;
+  /** Required for `invariant`; the agent stores it for `sync.begin` and the exec sweep. */
+  readonly matcherDigest?: string;
+  /** The raw excludes behind `matcherDigest`, needed for an exec sweep. */
+  readonly excludes?: readonly string[];
   readonly signal?: AbortSignal;
 }
 
@@ -42,6 +56,8 @@ export interface ReplicaClaim {
   readonly created: boolean;
   readonly verified: boolean;
   readonly legacy: boolean;
+  readonly contract: ClaimContract;
+  readonly matcherDigest?: string;
   readonly synced: boolean;
   markSynced(generation: number, manifestDigest: string): void;
   /** Idempotent and never throws: the claim is bound to the connection as well. */
@@ -57,6 +73,8 @@ class Claim implements ReplicaClaim {
   readonly created: boolean;
   readonly verified: boolean;
   readonly legacy: boolean;
+  readonly contract: ClaimContract;
+  readonly matcherDigest?: string;
   synced = false;
   private released = false;
   private releasing: Promise<void> | undefined;
@@ -72,6 +90,8 @@ class Claim implements ReplicaClaim {
       created: boolean;
       verified: boolean;
       legacy: boolean;
+      contract?: ClaimContract;
+      matcherDigest?: string;
     },
   ) {
     this.id = value.id;
@@ -82,6 +102,8 @@ class Claim implements ReplicaClaim {
     this.created = value.created;
     this.verified = value.verified;
     this.legacy = value.legacy;
+    this.contract = value.contract ?? (value.legacy ? 'lease' : 'claim');
+    this.matcherDigest = value.matcherDigest;
   }
 
   markSynced(generation: number, manifestDigest: string): void {
@@ -153,6 +175,7 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
         created: false,
         verified: false,
         legacy: true,
+        contract: 'lease',
       });
       if (options.signal?.aborted) {
         await claim.release();
@@ -161,6 +184,14 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       return claim;
     }
 
+    // A 0.13 controller asks for the invariant contract only when the agent advertises it. A
+    // 0.12 agent therefore keeps the default claim and its exact wire shape.
+    const contract = options.contract === 'invariant' && supportsInvariant(client)
+      ? 'invariant'
+      : 'claim';
+    if (contract === 'invariant' && options.matcherDigest === undefined) {
+      throw new AgentError('INVALID_REQUEST', 'the invariant contract requires matcherDigest');
+    }
     const result = (await client.request('replica.claim', {
       workspaceId: options.workspaceId,
       operationId: operation,
@@ -171,6 +202,8 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
       ...(options.verify === undefined ? {} : { verify: options.verify }),
+      ...(contract === 'invariant' ? { contract, matcherDigest: options.matcherDigest } : {}),
+      ...(contract === 'invariant' && options.excludes !== undefined ? { excludes: options.excludes } : {}),
     })) as {
       claimId: string;
       replicaId: number;
@@ -179,6 +212,8 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       manifestDigest: string;
       created?: boolean;
       verified?: boolean;
+      contract?: ClaimContract;
+      matcherDigest?: string;
     };
     const claim = new Claim(client, {
       id: result.claimId,
@@ -189,6 +224,8 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       created: result.created === true,
       verified: result.verified === true,
       legacy: false,
+      contract: result.contract ?? contract,
+      ...(result.matcherDigest === undefined ? {} : { matcherDigest: result.matcherDigest }),
     });
     if (options.signal?.aborted) {
       await claim.release();

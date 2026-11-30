@@ -53,12 +53,14 @@ lets `flock` choose one.
 | S6 | Bounded eviction | opportunistic at claim time; Fleet-created, free, idle replicas `k>=1` only; release refreshes idleness; replica 0 never evicted |
 | S7 | State from liveness | journal+free = STALE, journal+held = SYNCING; a journal alone is not RECOVERY |
 | S8 | Apply-time mtimes | the agent never copies controller mtimes; mtimes only increase per replica |
-| I4 | Excluded/preserved paths are never deleted | compiled policy at plan and commit |
-| I5 | Unmanaged files are never deleted | managed set from the last committed manifest |
+| I4 | Excluded/preserved paths are never deleted | compiled policy at plan and commit; the sweep never enters an excluded directory |
+| I5 | Foreign files are deleted only with consent | created-root ownership, adopted M0 consent, or a durable per-matcher grant |
 | I6 | A crash leaves the previous generation or a journaled apply | journal written before apply |
 | I7 | Commands do not inherit the caller's environment | `env_clear` + fixed base + declared vars |
 | I8 | Streams are bounded and credit-controlled | 8 MiB spool, credit accounting |
 | I9 | Unknown outcomes are reported, never guessed | `JobState::Unknown`, `OPERATION_UNKNOWN` |
+| I10 | A replica establishes its invariant before a command runs | one verify/repair/sweep path shared by commit, invariant no-op and exec |
+| I11 | Ownership is a name, not an inode | byte-exact managed path; inode only guards a planned delete and the root |
 
 ## 4. Components
 
@@ -70,7 +72,9 @@ lets `flock` choose one.
 - `pool`: replica selection, `flock` claims, healing, eviction, pool policy.
 - `store`: blobs, published manifests, pins, store lock, GC, backfill.
 - `stat`: per-replica stat cache and O(managed paths) drift comparison.
-- `sync`: manifest diff, journal, apply, commit, abort, verification and repair.
+- `sync`: manifest diff, journal, apply, commit, abort, verification, repair and the invariant.
+- `ownership`: byte-exact ownership classification, the canonical foreign digest and the sweep scan.
+- `probe`: the per-`(dev, ino)` filesystem name probe and name folding.
 - `exec`: argv spawn in a new session, process-group termination, buffered streams.
 - `model`: entries, digest, policy matcher, job states.
 
@@ -143,7 +147,21 @@ in-memory preview for `mode=plan`.
 - `sync.previewBegin` accepts an optional `replicaId` (default 0) and previews that replica's
   committed manifest. A missing derived replica is `REPLICA_UNKNOWN`; a stale journal is
   `RECOVERY_REQUIRED`; a held sync does not block the last committed manifest. Preview is read-only
-  and never creates a root, state directory, journal or manifest.
+  and never creates a root, state directory, journal or manifest. `adopt:true` scans an unmanaged
+  root read-only for an adopt plan and returns M0 with `state:"UNMANAGED"`.
+- Ownership is classified by byte-exact managed path. An adopted replica owns its previous
+  manifest and missing paths; a created replica owns its non-excluded area. Anything else that
+  exists is foreign. `sync.plan` returns the foreign set and a canonical digest; an apply commits
+  only with a durable per-matcher grant when the set needs one. The grant is written with the
+  generation, so a crash cannot leave a generation whose ownership is unrecorded.
+- Apply is one delete pass first (managed deletes, sweep entries, type-changing updates; deepest
+  first), then directories, then files and symlinks. A pure sweep keeps the generation; a manifest
+  change bumps it. A per-entry conflict is reported as `sweepSkipped`, and a mount point is
+  retained. The destination is probed once per `(dev, ino)` for case, normalization and byte
+  preservation; a folding pair is `NAME_COLLISION` before a journal, and a folded disk name is an
+  alias of its managed sibling.
+- A recorded root identity that no longer matches the current root is `ROOT_MISMATCH` before apply;
+  the state is kept, because a replaced root is not repair by deletion.
 
 Run flow:
 
@@ -167,22 +185,31 @@ agent claims a different replica and runs the same flow concurrently.
    claims or provisions.
 2. **Approve.** The plan token is
    `fleet-plan-v2:` + SHA-256 of canonical
-   `{workspaceId, hostIdentity, root, excludes: sorted-unique, matcherDigest, desiredManifestDigest}`.
-   `matcherDigest` is the agent-compiled AST digest (empty on the deprecated 0.12 path). It is
-   replica-independent. An apply rescans and compares it before opening or claiming.
+   `{workspaceId, hostIdentity, root, excludes: sorted-unique, matcherDigest, foreignDigest,
+   desiredManifestDigest}`. `matcherDigest` is the agent-compiled AST digest (empty on the
+   deprecated 0.12 path). `foreignDigest` is the plan's ownership set, empty when the agent has no
+   invariant. An apply rescans and compares it; an invariant token also re-previews the ownership
+   set before claiming and refuses a different set after the real plan.
 3. **Claim.** A standalone sync opens the workspace, acquires one claim and releases it in
    `finally`. A run opens once, acquires one claim, and passes the same claim through sync and
-   execution; the claim is released after the job reaches terminal or on any failure.
-4. **Sync.** `sync.begin` sends `claimId` and `desiredManifestDigest`. `noop` returns no transaction,
+   execution; the claim is released after the job reaches terminal or on any failure. A controller
+   that sees `workspace.invariant@1` asks for `contract:"invariant"` with the compiled matcher and
+   its raw excludes; otherwise it sends the default claim or the legacy lease.
+4. **Sync.** `sync.begin` sends `claimId`, `desiredManifestDigest` and, for an invariant claim, the
+   same `matcherDigest`. `noop` returns no transaction only when the ownership set is empty,
    `known` skips entries and plans/commits from the store, and `entries` streams the manifest.
-   `sync.commit` returns the actual manifest digest, which updates the claim.
+   `sync.plan` returns `foreign`, `ownershipRequired` and `foreignDigest`. An apply without a grant
+   stops with `OWNERSHIP_REQUIRED` and the list; `grantOwnership` sends the digest that the plan
+   showed. `sync.commit` returns the actual manifest digest, which updates the claim, plus
+   `sweepSkipped`.
 5. **Exec.** `exec.start` sends the same `claimId`, `expectedManifestDigest` and generation. If the
    claim is not yet marked synced and the expected manifest differs, the controller calls
    `ensureReplica`: `known` plans/commits from the store, `noop` does nothing, and `entries` is
-   `SYNC_REQUIRED` because the controller has no source at that point. The `sync.begin` is
-   `verifyOnly:true` for the no-source path: a clean adopted tree may noop without a complete store,
-   drift with a missing blob is `STORE_CORRUPT`, and a filtered manifest that was never published
-   needs one full sync.
+   `SYNC_REQUIRED` because the controller has no source at that point. Under an invariant claim the
+   agent establishes the invariant (verify, repair, sweep) before an exec that has no preceding
+   sync; a plain claim keeps verify/repair. The `sync.begin` is `verifyOnly:true` for the no-source
+   path: a clean adopted tree may noop without a complete store, drift with a missing blob is
+   `STORE_CORRUPT`, and a filtered manifest that was never published needs one full sync.
 6. **Scratch.** An unmanaged root is opened with `workspace.open {unmanaged:true}` and executed
    without a claim. An old agent keeps the legacy lease path.
 
@@ -292,8 +319,10 @@ Pins, replica manifests, journals and transaction source manifests are reference
 ## 8. Errors and recovery
 
 Stable codes (`protocol/errors.json`) and a `retryable` hint. Mutations are not replayed
-automatically; an unknown outcome is inspected first. The controller's `sync` wraps a transaction in
-`abort` on failure. The agent skips a stale replica 0 for pool claims, so derived replicas remain
+automatically; an unknown outcome is inspected first. `OWNERSHIP_REQUIRED` is an approval gate with
+the sorted foreign list, `NAME_COLLISION` is a destination-name refusal and `ROOT_MISMATCH` is a
+replaced root; all are non-retryable. The controller's `sync` wraps a transaction in `abort` on
+failure. The agent skips a stale replica 0 for pool claims, so derived replicas remain
 usable; an explicit `prefer:0`, a pool limited to replica 0, or no usable alternative returns
 `RECOVERY_REQUIRED`, while a live journal on a held replica is `SYNCING`, never a recovery
 instruction. The legacy lease still claims replica 0 and reports recovery; derived replicas heal
@@ -314,7 +343,10 @@ capabilities, added with their own modules and tools.
 
 Phase 1 froze the agent-side store, replica pool, claims and protocol additions. Phase 2 added the
 controller claim lifecycle, desired-state plan tokens, background pin/materialize/requeue, host pool
-policy, GC/status tooling, scratch transfers and SSH transport diagnostics. The failure-injection
-suite and the live fleet/OpenChamber proof remain the gate. The protocol deliberately makes those
+policy, GC/status tooling, scratch transfers and SSH transport diagnostics. The invariant core adds
+ownership state, the durable per-matcher grant, the filesystem probe, the shared establish-invariant
+path and the supported type transitions. Later slices cover store-derived replica removal, metrics,
+replica eviction tooling, per-workspace locks and supervisor admission. The failure-injection suite
+and the live fleet/OpenChamber proof remain the gate. The protocol deliberately makes those
 tests possible: every phase boundary is observable, every state is reported, and every unknown is
 named.

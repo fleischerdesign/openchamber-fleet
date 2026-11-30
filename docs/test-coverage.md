@@ -76,7 +76,7 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
 | Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
-| Previous-release (v0.12) agent: probe fallback, pool claim, noop, fetch, changed content | CTL-45 | `test/v1/previous-release.test.js` with `FLEET_AGENT_PREV_BIN` |
+| Previous-release (v0.12) agent: probe fallback, pool claim, noop, fetch, changed content, default claim and no sweep | CTL-45 | `test/v1/previous-release.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/v1/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
@@ -110,10 +110,24 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | Manifest larger than one control frame | SYNC-15 | `test/v1/protocol.test.js` |
 | Approved first apply provisions and commits | SYNC-16 | `test/v1/protocol.test.js` |
 | Generated lease ids cannot collide | WS-13 | `test/v1/protocol.test.js` |
-| Directory-to-non-directory transition is refused | SYNC-17 | `agent/src/sync.rs` tests |
+| File/directory/symlink transitions complete through one delete pass | SYNC-17 | `agent/src/sync.rs` tests |
 | CLI rejects --sync/positionals/duplicates | CLI-02 | `test/unit/cli.test.js` |
 | --apply=false never falls back to auto | CLI-03 | `test/unit/cli.test.js` |
-| Real unmanaged directory is never replaced | SYNC-18 | `agent/src/sync.rs` tests |
+| A non-empty unmanaged directory is `OWNERSHIP_REQUIRED`, not a recursive replacement | SYNC-18 | `agent/src/sync.rs` tests |
+| Adopt M0 consent and post-adopt foreign paths | INV-01 | `agent/src/sync.rs` tests, `test/v1/invariant.test.js` |
+| Durable per-matcher grant, canonical digest and fixture | INV-02 | `agent/src/sync.rs`, `agent/src/ownership.rs` tests, `test/unit/operations.test.js` |
+| Created-root sweep and excluded/preserved/mount retention | INV-03, INV-11 | `agent/src/sync.rs` tests |
+| Policy-removal overwrite and conservative missing policy | INV-04 | `agent/src/sync.rs` tests |
+| Legacy state defaults to adopted | INV-05 | `agent/src/sync.rs` tests |
+| Path-based classification: recycled inode, hardlink, rename | INV-06 | `agent/src/sync.rs` tests |
+| Stat-cache independence of ownership classification | INV-07 | `agent/src/sync.rs` tests |
+| Folded alias is never deleted | INV-08 | `agent/src/sync.rs` tests |
+| Name probe, `NAME_COLLISION`, exact `Foo`/`foo` | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs` tests |
+| File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
+| Pure sweep, replaced target, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
+| Invariant claim, foreign noop, exec sweep, default claim, adopt preview | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
+| Root identity mismatch | INV-13 | `agent/src/sync.rs` tests |
+| `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
 | One lease cannot start two jobs | EXEC-09 | `test/v1/protocol.test.js` |
 | Lock loss stops supervisor claims | HOST-10 | `test/unit/supervisor.test.js` |
 | Boolean false is an opt-out, not consent | CLI-04 | `test/unit/cli.test.js` |
@@ -146,6 +160,13 @@ names a pre-pool 0.11.x agent and `FLEET_AGENT_PREV_BIN` names the previous rele
 | EXEC-05, EXEC-08 | Environment isolation test, crash-unknown |
 | ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
+
+## Current counts
+
+- `cd agent && nix develop .. -c cargo test`: 138 passed.
+- `NODE_ENV=development FLEET_AGENT_BIN=agent/target/debug/fleet-agent node --test
+  'test/**/*.test.js'`: 324 tests, 315 passed, 9 skipped (the old-agent gates).
+- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 326 tests, 317 passed, 9 skipped.
 
 ## Rule
 

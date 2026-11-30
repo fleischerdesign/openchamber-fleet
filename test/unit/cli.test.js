@@ -220,3 +220,63 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
     assert.equal(fs.readFileSync(path.join(destination, 'input.txt'), 'utf8'), 'scratch through the CLI\n');
   });
 });
+
+describe('CLI workspaces own through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('lists the foreign paths and grants only with --yes', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'own-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, remoteRoot, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
+    fs.writeFileSync(path.join(remoteRoot, 'existing.txt'), 'existing\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'own-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+
+    const adopt = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'local', '--apply', '--adopt', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(adopt.status, 0, adopt.stderr);
+    fs.writeFileSync(path.join(remoteRoot, 'late.txt'), 'late\n');
+
+    const dry = spawnSync(process.execPath, [
+      cli, 'workspaces', 'own', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /foreign 1 path/);
+    assert.match(dry.stdout, /late\.txt/);
+    assert.match(dry.stdout, /not granted/);
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'late.txt')), true, 'a dry run must not grant or delete');
+
+    const granted = spawnSync(process.execPath, [
+      cli, 'workspaces', 'own', '--host', 'local', '--yes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(granted.status, 0, granted.stderr);
+    assert.match(granted.stdout, /late\.txt/);
+    assert.match(granted.stdout, /granted/);
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'late.txt')), false);
+
+    const clean = spawnSync(process.execPath, [
+      cli, 'workspaces', 'own', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.match(clean.stdout, /foreign 0 path/);
+    assert.match(clean.stdout, /no grant required/);
+  });
+});

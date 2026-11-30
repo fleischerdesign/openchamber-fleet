@@ -215,6 +215,11 @@ function syncOutput(config, host, mode, result) {
         changes: result.changes.length,
         changesTruncated: result.changes.length > items.length,
         needed: result.needed.length,
+        foreign: result.foreign.length,
+        foreignDigest: result.foreignDigest ?? null,
+        ownershipRequired: result.ownershipRequired,
+        foreignItems: result.foreign.slice(0, 200),
+        sweepSkipped: result.sweepSkipped ?? [],
         items,
     };
 }
@@ -493,13 +498,14 @@ export default {
             });
             tools.add({
                 name: 'fleet_sync',
-                description: 'Plan or apply workspace replication to a configured Fleet host. Use mode=plan before apply when changes need review.',
+                description: 'Plan or apply workspace replication to a configured Fleet host. Use mode=plan before apply when changes need review. grantOwnership consents to the foreign paths the plan lists.',
                 options: { codemode: false },
                 input: schema({
                     host: string,
                     mode: { type: 'string', enum: ['plan', 'apply'] },
                     excludes: stringArray,
                     planToken: string,
+                    grantOwnership: boolean,
                 }, ['host', 'mode']),
                 output: output({
                     workspace: string,
@@ -515,8 +521,13 @@ export default {
                     changes: { type: 'number' },
                     changesTruncated: boolean,
                     needed: { type: 'number' },
+                    foreign: { type: 'number' },
+                    foreignDigest: { type: ['string', 'null'] },
+                    ownershipRequired: boolean,
+                    foreignItems: { type: 'array', items: schema({ path: string, type: string, action: string }, ['path', 'type', 'action']) },
+                    sweepSkipped: { type: 'array', items: schema({ path: string, reason: string }, ['path', 'reason']) },
                     items: { type: 'array', items: schema({ action: string, path: string }, ['action', 'path']) },
-                }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'items']),
+                }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'foreign', 'ownershipRequired', 'foreignItems', 'items']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
                     const host = hostOf(config, input, 'workspace');
@@ -525,6 +536,12 @@ export default {
                     }
                     if (input.planToken !== undefined && (typeof input.planToken !== 'string' || input.planToken.length === 0)) {
                         throw new AgentError('INVALID_REQUEST', 'planToken must be a non-empty string');
+                    }
+                    if (input.grantOwnership !== undefined && typeof input.grantOwnership !== 'boolean') {
+                        throw new AgentError('INVALID_REQUEST', 'grantOwnership must be a boolean');
+                    }
+                    if (input.mode === 'plan' && input.grantOwnership === true) {
+                        throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
                     }
                     const mode = input.mode;
                     const extra = Array.isArray(input.excludes) ? input.excludes.map(String) : [];
@@ -539,6 +556,7 @@ export default {
                             mode,
                             excludes,
                             planToken: typeof input.planToken === 'string' ? input.planToken : null,
+                            grantOwnership: input.grantOwnership === true,
                         });
                         await assertPermission(ctx, context, 'fleet.sync', [descriptor], {
                             workspace: workspaceLabel(config),
@@ -558,6 +576,7 @@ export default {
                         owner: ownerOf(context),
                         ...hostPolicy(host),
                         ...(typeof input.planToken === 'string' ? { planToken: input.planToken } : {}),
+                        ...(input.grantOwnership === true ? { grantOwnership: true } : {}),
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     }), { closeOnAbort: false });

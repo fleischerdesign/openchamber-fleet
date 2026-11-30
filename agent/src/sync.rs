@@ -882,6 +882,71 @@ fn verify_for_commit(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvariantMode {
+    /// A commit: apply the planned changes and sweep, then verify the whole desired tree.
+    Commit,
+    /// A point of use without a manifest change: verify/repair, then sweep the planned entries.
+    VerifyOnly,
+}
+
+pub struct InvariantInput<'a> {
+    pub desired: &'a Manifest,
+    pub changes: &'a [Change],
+    pub policy: &'a crate::model::CompiledPolicy,
+    pub ownership: &'a [OwnershipEntry],
+    pub retained: &'a [RetainedEntry],
+    pub mtime_watermark: &'a mut i64,
+    pub mode: InvariantMode,
+}
+
+/// The one establish-invariant path: verify, repair and sweep.
+///
+/// A commit applies its planned changes through the delete/directory/write order and then verifies
+/// the whole desired tree. A point of use has no planned change: it verifies and repairs the
+/// managed tree first, then removes the planned foreign entries. A verification failure on the
+/// commit path clears the journal; exec and no-op callers have none.
+pub fn establish_invariant(
+    replica: &mut Replica,
+    input: InvariantInput<'_>,
+) -> Result<Vec<SweepSkip>, SyncError> {
+    match input.mode {
+        InvariantMode::VerifyOnly => {
+            verify_and_repair(replica)?;
+            sweep_entries(replica, input.ownership, input.retained)
+        }
+        InvariantMode::Commit if input.changes.is_empty() => {
+            if let Err(error) =
+                verify_for_commit(replica, input.desired, &[], input.mtime_watermark)
+                    .map_err(SyncError::from)
+            {
+                let _lock = workspace::registry_lock()?;
+                workspace::clear_journal(&replica.state)?;
+                return Err(error);
+            }
+            sweep_entries(replica, input.ownership, input.retained)
+        }
+        InvariantMode::Commit => {
+            let skipped = apply(
+                replica,
+                input.desired,
+                input.changes,
+                input.policy,
+                input.mtime_watermark,
+                input.ownership,
+                input.retained,
+            )
+            .map_err(SyncError::from)?;
+            store::validate_manifest_blobs(&replica.store, input.desired)?;
+            // A command may have changed unchanged managed paths since the last commit. Verify
+            // every desired path (hashing unchanged files when no trusted baseline exists) and
+            // repair before publishing or capturing, so a commit never blesses drift.
+            verify_for_commit(replica, input.desired, input.changes, input.mtime_watermark)?;
+            Ok(skipped)
+        }
+    }
+}
+
 /// Execute the sweep of a pure verification pass (an empty plan). Only planned entries are
 /// touched, a missing path is already done, and a per-entry conflict is reported instead of
 /// aborting the pass.
@@ -998,36 +1063,18 @@ fn finish(
         record.base_generation.saturating_add(1)
     };
     let mut mtime_watermark = mtime_watermark(replica);
-    let skipped = if record.changes.is_empty() {
-        // An empty plan can still carry a metadata-only manifest difference (for example source
-        // mtimes) and a pure sweep. Verify and repair the managed tree first, then remove the
-        // foreign paths the plan recorded; the generation does not change because no manifest
-        // content changed.
-        if let Err(error) =
-            verify_for_commit(replica, &desired, &[], &mut mtime_watermark).map_err(SyncError::from)
-        {
-            let _lock = workspace::registry_lock()?;
-            workspace::clear_journal(&replica.state)?;
-            return Err(error);
-        }
-        sweep_entries(replica, &record.ownership, &record.retained)?
-    } else {
-        let skipped = apply(
-            replica,
-            &desired,
-            &record.changes,
-            &policy,
-            &mut mtime_watermark,
-            &record.ownership,
-            &record.retained,
-        )?;
-        store::validate_manifest_blobs(&replica.store, &desired)?;
-        // A command may have changed unchanged managed paths since the last commit. Verify every
-        // desired path (hashing unchanged files when no trusted baseline exists) and repair before
-        // publishing or capturing, so a sync commit never blesses drift.
-        verify_for_commit(replica, &desired, &record.changes, &mut mtime_watermark)?;
-        skipped
-    };
+    let skipped = establish_invariant(
+        replica,
+        InvariantInput {
+            desired: &desired,
+            changes: &record.changes,
+            policy: &policy,
+            ownership: &record.ownership,
+            retained: &record.retained,
+            mtime_watermark: &mut mtime_watermark,
+            mode: InvariantMode::Commit,
+        },
+    )?;
     store::publish_manifest(&replica.store, &desired)?;
     let cache = stat::capture(&replica.root, generation, &desired.digest, &desired)?;
     let state = workspace::WorkspaceState {
@@ -1203,6 +1250,30 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
     Ok(drift.len())
 }
 
+/// Verify, repair and sweep at a point of use with no planned manifest change.
+pub fn establish_verify_only(
+    replica: &mut Replica,
+    policy: &Policy,
+    ownership: &[OwnershipEntry],
+    retained: &[RetainedEntry],
+) -> Result<Vec<SweepSkip>, SyncError> {
+    let compiled = policy.compile()?;
+    let manifest = replica.manifest.clone();
+    let mut mtime_watermark = mtime_watermark(replica);
+    establish_invariant(
+        replica,
+        InvariantInput {
+            desired: &manifest,
+            changes: &[],
+            policy: &compiled,
+            ownership,
+            retained,
+            mtime_watermark: &mut mtime_watermark,
+            mode: InvariantMode::VerifyOnly,
+        },
+    )
+}
+
 /// The ownership classification of the current manifest under a policy. Used by `sync.begin` to
 /// decide whether a no-op is allowed and by `exec.start` before its sweep.
 pub fn ownership_scan(replica: &Replica, policy: &Policy) -> Result<OwnershipScan, SyncError> {
@@ -1217,10 +1288,10 @@ pub fn establish_for_exec(
     replica: &mut Replica,
     policy: &Policy,
 ) -> Result<Vec<SweepSkip>, SyncError> {
-    verify_and_repair(replica)?;
     let compiled = policy.compile()?;
+    let manifest = replica.manifest.clone();
     let probe = probe::probe_root(&replica.root);
-    let scan = classify_ownership(replica, &replica.manifest, policy, &compiled, &probe)?;
+    let scan = classify_ownership(replica, &manifest, policy, &compiled, &probe)?;
     let matcher = crate::model::matcher_digest_for(&policy.excludes)?;
     let current_root = check_root_identity(replica)?;
     let durable = matches!(
@@ -1231,7 +1302,7 @@ pub fn establish_for_exec(
     if scan.required && !durable {
         return Err(ownership_required(replica, &matcher, &scan));
     }
-    sweep_entries(replica, &scan.entries, &scan.retained)
+    establish_verify_only(replica, policy, &scan.entries, &scan.retained)
 }
 
 fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), String> {

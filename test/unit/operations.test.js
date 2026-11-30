@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, ownershipDigest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
 import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
@@ -104,6 +104,17 @@ describe('plan approval binding', () => {
     assert.notEqual(syncPlanToken({ ...baseToken, excludes: ['.git'] }), token);
     // Policy order and duplicates do not change the desired state.
     assert.equal(syncPlanToken({ ...baseToken, excludes: ['target/', '.git', '.git'] }), token);
+  });
+
+  test('binds the foreign ownership digest when the plan reports one', () => {
+    const token = syncPlanToken({ ...baseToken, foreignDigest: 'sha256:foreign' });
+    assert.notEqual(syncPlanToken(baseToken), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, foreignDigest: 'sha256:other' }), token);
+  });
+
+  test('the canonical ownership digest matches the protocol fixture', () => {
+    const fixture = JSON.parse(fs.readFileSync(path.resolve('protocol/fixtures/ownership.json'), 'utf8'));
+    assert.equal(ownershipDigest(fixture.entries), fixture.digest);
   });
 });
 

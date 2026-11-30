@@ -1,8 +1,8 @@
 /** Agent-facing run: synchronize when needed, then execute in one operation. */
 import { compileExcludes } from './config.js';
 import { AgentError } from './v1/errors.js';
-import { execCommand, openWorkspace, openWorkspaceReadOnly, openWorkspaceUnmanaged, pinManifest, poolStatus, syncWorkspace, } from './v1/operations.js';
-import { acquireClaim, supportsReplicaPool } from './v1/claim.js';
+import { compileMatcherDigest, execCommand, openWorkspace, openWorkspaceReadOnly, openWorkspaceUnmanaged, pinManifest, poolStatus, syncWorkspace, } from './v1/operations.js';
+import { acquireClaim, supportsInvariant, supportsReplicaPool } from './v1/claim.js';
 import { scanWorkspace } from './v1/workspace.js';
 const defaultOperations = {
     sync: syncWorkspace,
@@ -190,6 +190,9 @@ export async function prepareBackgroundRun(client, config, host, options, operat
     }
     const excludes = excludesOf(config, options.excludes);
     const desiredManifestDigest = await scanDesiredDigest(config, options);
+    const matcherDigest = supportsInvariant(client)
+        ? await compileMatcherDigest(client, excludes)
+        : undefined;
     await openWorkspace(client, config.name, host.root, false, options.signal);
     let claim;
     try {
@@ -200,6 +203,11 @@ export async function prepareBackgroundRun(client, config, host, options, operat
             desiredManifestDigest,
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+            ...(matcherDigest === undefined ? {} : {
+                contract: 'invariant',
+                matcherDigest,
+                excludes,
+            }),
             signal: options.signal,
         });
         const { sync, required } = await syncForRun(client, config, host, options, operations, claim);
@@ -310,6 +318,10 @@ export async function runWorkspace(client, config, host, options, operations = d
     const desiredManifestDigest = requested === 'never'
         ? undefined
         : await scanDesiredDigest(config, options);
+    const excludes = excludesOf(config, options.excludes);
+    const matcherDigest = supportsInvariant(client)
+        ? await compileMatcherDigest(client, excludes)
+        : undefined;
     await openWorkspace(client, config.name, host.root, false, options.signal);
     let claim;
     try {
@@ -321,6 +333,11 @@ export async function runWorkspace(client, config, host, options, operations = d
             ...(requested === 'never' ? { createDerived: false } : {}),
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+            ...(matcherDigest === undefined ? {} : {
+                contract: 'invariant',
+                matcherDigest,
+                excludes,
+            }),
             signal: options.signal,
         });
         let sync = null;

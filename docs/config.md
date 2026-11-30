@@ -294,6 +294,22 @@ may restore the last committed managed manifest, including a path that the curre
 excludes but that manifest still manages. A changed exclusion takes effect on the next sync
 (`fleet_sync`/`fleet_run` with sync) or a `never` run.
 
+### Ownership grants
+
+Ownership is not a project setting. A replica that Fleet created owns its whole non-excluded area,
+so ordinary new paths need no consent. An adopted replica owns only what it recorded at adoption
+plus paths that do not exist; anything that appeared later is foreign, and a sync plans it as a
+delete or overwrite. Removing an exclusion can expose an existing local value to an overwrite on
+any replica.
+
+`fleet_sync`/`fleet sync` without a grant reports `OWNERSHIP_REQUIRED` and lists the paths; it never
+deletes or overwrites them. `fleet_sync` has a `grantOwnership` flag, and `fleet workspaces own`
+plans, lists and then grants with `--yes`. The grant is durable per compiled matcher: later foreign
+paths under the same excludes are covered, while a different exclusion set needs a new consent. A
+policy change whose ownership set is empty needs no grant. Excluded, preserved and mount paths are
+never swept, and a path that changes between the plan and the commit is reported as
+`sweepSkipped` instead of being deleted.
+
 ## Replica root
 
 The default is `~/.cache/openchamber-fleet/<project-name>`. A per-project `roots` entry overrides it

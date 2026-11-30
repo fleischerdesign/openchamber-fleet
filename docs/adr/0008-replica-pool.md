@@ -155,6 +155,45 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `transfer.put` and a claim-less `exec.start`, and refuses `replica.claim`, `store.*` and sync.
   `unmanaged` never strips an existing managed workspace (`WORKSPACE_MANAGED`).
 
+### Ownership and the invariant (A1)
+
+A replica is either **created** by Fleet or **adopted** with `adopt=true`. The state records the
+origin, a durable ownership grant, the policy that produced the manifest and the root `(dev, ino)`.
+A legacy state without those fields is adopted: an unknown root is never treated as wholly owned.
+
+- Classification is by byte-exact relative path. An adopted replica owns its previous manifest plus
+  paths that do not exist; an existing path outside both manifests that is not excluded, preserved
+  or an alias is foreign. A created replica owns its whole non-excluded area. Inodes are a
+  time-of-check/time-of-use guard for a planned delete and the root identity, never an ownership
+  key: a recycled inode, a rename or a hardlink cannot make a foreign path managed.
+- `adopt=true` consents to M0. The first sync removes M0 minus M_new as owned paths. A path that
+  appears after M0 needs a grant. Removing an exclusion that would write over an existing path
+  needs a grant on every origin; the stored previous policy makes that detectable.
+- The ownership set is the sorted list of foreign paths the plan would delete or overwrite. Its
+  canonical digest is SHA-256 over `action\0type\0path\n`. `sync.commit` accepts
+  `ownership:{matcherDigest,foreignDigest}`, recomputes the set, verifies the matcher and digest,
+  and writes the grant in the same state write as the generation. A missing or stale grant is
+  `OWNERSHIP_REQUIRED` while the transaction is still `planned`; the list is paged through
+  `sync.planPage kind:"foreign"`. A grant is durable per matcher digest.
+- One **establish invariant** path verifies, repairs and sweeps. It runs from commit/finish
+  (including the empty-plan branch), from an invariant no-op/`verifyOnly` begin (a no-op is only
+  allowed when the ownership set is empty), and from `exec.start` under an invariant claim that is
+  not marked synced. A plain claim and the legacy lease keep today's verify/repair without a sweep.
+- Apply runs one delete pass first — managed deletes, sweep entries and type-changing updates,
+  deepest path first — then directories parents-first, then files and symlinks. File→directory,
+  directory→file and file/symlink transitions therefore complete instead of returning
+  `UNSUPPORTED_METADATA` or writing into a stale type. A pure sweep keeps the generation; a
+  manifest change bumps it. Per-entry sweep conflicts (`changed`, `enotempty`, `eacces`, `mount`)
+  are reported as `sweepSkipped`, never an abort. The sweep never enters an excluded directory and
+  retains a mount point.
+- Before a plan under a claim the agent probes the destination once per `(dev, ino)` per process
+  for case folding, Unicode normalization folding and byte-preserving `readdir`. A read-only
+  preview uses the cached result or conservatively assumes a folding filesystem. Two new names in
+  one directory that fold together are `NAME_COLLISION` before any journal is written; a disk name
+  that folds to a managed sibling is an alias and is kept.
+- A recorded root identity that no longer matches the current root is `ROOT_MISMATCH` before
+  `applying`; the state and journal are kept, never wiped.
+
 ### Protocol (additive, minor 1.2, capability `workspace.replicas@1`)
 
 - `replica.claim`, `replica.release`, `replica.list`.
@@ -170,8 +209,17 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   `WORKSPACE_MANAGED`.
 - `workspace.lease` is a claim of replica 0 on `lease.lock`, returning `leaseId` and `claimId` with
   the same value; `workspace.release` and `workspace.sync` keep working.
+- `workspace.invariant@1` is advertised. It is not in a required handshake list: a controller
+  reads the capabilities and chooses `replica.claim {contract:"invariant", matcherDigest, excludes}`
+  when present, otherwise the default `claim` or the legacy lease. A 0.12 controller that sends no
+  contract gets `claim`.
+- `sync.plan`/`sync.previewPlan` return `foreign`, `ownershipRequired` and `foreignDigest`;
+  `sync.planPage`/`sync.previewPage` accept `kind:"foreign"`. `sync.previewBegin {adopt:true}`
+  scans an unmanaged root read-only for an adopt plan. `sync.commit` accepts the optional
+  `ownership` grant and returns `sweepSkipped`.
 - New codes `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`, `MANIFEST_MISMATCH`, `STORE_CORRUPT`,
-  `WORKSPACE_MANAGED`; errors may carry structured `data` (holders, replicaId, expected/actual).
+  `WORKSPACE_MANAGED`, `OWNERSHIP_REQUIRED`, `NAME_COLLISION`, `ROOT_MISMATCH`; errors may carry
+  structured `data` (holders, replicaId, expected/actual, the sorted ownership path list).
   Old clients ignore extra fields.
 
 ## Controller lifecycle
@@ -226,7 +274,8 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   specific replica: whichever replica the supervisor claims is materialized under the current
   policy with `deleteManaged:true` and the run's excludes. Excluded entries are removed from the
   materialized manifest before planning and are never written or deleted, so the run manifest is
-  the pin minus excludes and an excluded local value survives; untracked files remain. The policy
+  the pin minus excludes and an excluded local value survives. A created replica's non-excluded
+  untracked paths are swept by the invariant; excluded, preserved and mount paths remain. The policy
   applies even when the job lands on the pinned replica itself, and foreground `sync:"never"` passes
   the same policy before exec. The job's pin still names the pinned manifest; `ensureReplica` returns the materialized pair and
   `exec.start` expects that materialized digest, while the exec result and finished job record
@@ -261,8 +310,9 @@ FREE --claim--> HELD --sync.begin--> SYNCING --commit/abort--> HELD
   the filesystem supports it, otherwise a byte copy. The temp-file, mode, `sync_all`, mtime
   watermark, rename and parent fsync sequence is unchanged. A replica never hardlinks a store blob,
   and changing the replica leaves the blob intact. Deletes run deepest-first so a managed directory
-  whose last child is removed disappears instead of remaining empty. A pin whose directory/
-  non-directory type conflicts with the target still fails `UNSUPPORTED_METADATA`; there is no
+  whose last child is removed disappears instead of remaining empty. A type change is resolved by
+  the delete pass when the old path is managed or the plan carries a grant for a foreign path; a
+  non-empty unmanaged directory outside the ownership set is `OWNERSHIP_REQUIRED`, never a silent
   recursive replacement.
 - **Replica addressing.** A read names a replica. `ExecResult`/`RunResult`, job records and tool/CLI
   output carry `replicaId`; `fleet_download`, `fleet_fetch` and the CLI accept `--replica`. A pool
@@ -314,10 +364,12 @@ registry.lock  (EX, milliseconds: root reservation, state/meta writes, eviction)
 The phase-2 controller uses `replica.claim` and carries `claimId` through sync and exec. The agent
 contract stays additive: an old controller that sends neither `claimId` nor
 `desiredManifestDigest` still gets the legacy replica-0 lease, `entries` sync and
-`leaseId`/`expectedGeneration` exec. The controller likewise keeps a legacy branch for an old
-agent: `workspace.replicas` absent means `workspace.lease`, replica 0, empty claim manifest and no
-new fields. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'` and the old-agent pool
-test remain hard acceptance gates.
+`leaseId`/`expectedGeneration` exec. A controller that sends no claim contract gets `claim`, which
+keeps today's verify/repair and commit sweep; `workspace.invariant@1` is advertised and read by the
+controller, never required. The controller likewise keeps a legacy branch for an old agent:
+`workspace.replicas` absent means `workspace.lease`, replica 0, empty claim manifest and no new
+fields. `FLEET_AGENT_BIN=<new binary> node --test 'test/**/*.test.js'`,
+`FLEET_AGENT_PREV_BIN=<v0.12 binary>` and the old-agent pool test remain hard acceptance gates.
 
 ## Alternatives rejected
 
@@ -396,11 +448,21 @@ test remain hard acceptance gates.
   `test/unit/supervised.test.js` cover protocol-1 locks/discovery, live foreign jobs and cancel
   during a start attempt. `agent/src/stat.rs` and `agent/src/sync.rs` cover baseline/store repair.
 - Never snapshots and read caps: `test/v1/pin-lifecycle.test.js` materializes a pinned `{common,
-  only-A}` snapshot onto a `{common, only-B}` replica with an untracked file and proves managed
-  ghosts are deleted. `test/v1/legacy-state.test.js` hashes a poisoned same-size file under a stale
-  baseline and repairs it. `test/v1/pool.test.js` covers a lowered cap still listing every replica,
+  only-A}` snapshot onto a `{common, only-B}` replica with untracked and excluded files and proves
+  managed ghosts and the created replica's untracked path are removed while the excluded path
+  survives. `test/v1/legacy-state.test.js` hashes a poisoned same-size file under a stale baseline
+  and repairs it. `test/v1/pool.test.js` covers a lowered cap still listing every replica,
   old-agent explicit-replica refusal and a running job's actual replica. `test/unit/plugin.test.js`
   validates foreground/background output shapes; `test/unit/background.test.js` logs failed unpins.
+- Ownership and the invariant: `agent/src/ownership.rs` and `agent/src/sync.rs` cover adopt M0
+  consent, a post-adopt foreign path, the durable grant, policy-removal overwrites, conservative
+  missing policy, inode-independent classification, hardlinks, renames, aliases, the name probe,
+  name collisions, one-pass type transitions, the pure sweep, resume idempotency, a replaced plan
+  target, excluded directories, mount retention and the 100-path error truncation.
+  `agent/src/session.rs` covers the invariant claim contract, a foreign no-op taking the known
+  path, exec sweeping only under invariant, and the adopt preview. `test/v1/invariant.test.js`
+  covers the controller's plan/ungranted/granted/noop/never flow; `test/unit/cli.test.js` covers
+  `fleet workspaces own` without and with `--yes`.
 - Same-replica exclusion and derived heal: `test/v1/pin-lifecycle.test.js` covers a same-replica
   `never` job and foreground `sync:"never"` with an excluded local file, plus a never-synced empty
   workspace. `agent/src/pool.rs` and `test/v1/pool.test.js` cover a corrupt stat cache keeping a

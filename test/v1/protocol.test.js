@@ -156,19 +156,26 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     assert.equal(fs.readFileSync(path.join(bigReplica, 'big.bin')).length, big.length);
   });
 
-  test('plan refuses adopt before changing an existing directory', async () => {
+  test('plan previews an adopt without changing the existing directory', async () => {
     const root = path.join(base, 'adopt-replica');
     fs.mkdirSync(root, { recursive: true, mode: 0o755 });
     fs.chmodSync(root, 0o755);
-    await assert.rejects(syncWorkspace(client, matcher, {
-      workspaceId: 'v1-test',
+    fs.writeFileSync(path.join(root, 'existing.txt'), 'existing');
+    const result = await syncWorkspace(client, matcher, {
+      workspaceId: 'adopt-preview',
       source,
       root,
       excludes: ['target/'],
       mode: 'plan',
       adopt: true,
-    }), /adopt is only valid/);
+    });
+    assert.ok(
+      result.changes.some((change) => change.path === 'existing.txt' && change.action === 'delete'),
+      JSON.stringify(result.changes),
+    );
     assert.equal(fs.statSync(root).mode & 0o777, 0o755);
+    assert.equal(fs.readFileSync(path.join(root, 'existing.txt'), 'utf8'), 'existing');
+    assert.equal(fs.existsSync(path.join(state, 'adopt-preview/state.json')), false);
   });
 
   test('executes in the replica and streams output', async () => {

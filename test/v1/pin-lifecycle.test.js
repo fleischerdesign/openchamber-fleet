@@ -332,7 +332,7 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
 });
 
 describe('background never snapshot materialization', { skip: !available && `agent binary not built at ${binary}` }, () => {
-  test('the pinned managed set replaces another replica and keeps untracked files', { timeout: 60_000 }, async () => {
+  test('the pinned managed set replaces another replica and sweeps untracked files except excluded paths', { timeout: 60_000 }, async () => {
     const workspaceId = 'pin-never-materialize';
     const root = rootFor('never-materialize');
     const sourceA = sourceTree('never-materialize-a', { 'common.txt': 'from A\n', 'only-a.txt': 'A only\n' });
@@ -407,7 +407,8 @@ describe('background never snapshot materialization', { skip: !available && `age
         assert.equal(fs.readFileSync(path.join(secondRoot, 'common.txt'), 'utf8'), 'from A\n');
         assert.equal(fs.readFileSync(path.join(secondRoot, 'only-a.txt'), 'utf8'), 'A only\n');
         assert.equal(fs.existsSync(path.join(secondRoot, 'only-b.txt')), false);
-        assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
+        // A created replica owns its whole non-excluded area: an untracked path is swept.
+        assert.equal(fs.existsSync(path.join(secondRoot, 'keep.tmp')), false);
         assert.equal(fs.readFileSync(path.join(secondRoot, 'excluded.tmp'), 'utf8'), 'excluded\n');
         const listed = await poolStatus(client, workspaceId, root);
         assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).manifestDigest, prepared.sync.manifestDigest);
@@ -423,7 +424,7 @@ describe('background never snapshot materialization', { skip: !available && `age
         assert.equal(full.generation, record.generation, 'a matching full sync must not bump the generation');
         assert.equal(JSON.parse(fs.readFileSync(path.join(derivedState, 'stat.json'), 'utf8')).manifestDigest, prepared.sync.manifestDigest);
         assert.equal(fs.existsSync(path.join(secondRoot, 'only-b.txt')), false);
-        assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
+        assert.equal(fs.existsSync(path.join(secondRoot, 'keep.tmp')), false);
       } finally {
         await holdFirst.release();
       }

@@ -1290,16 +1290,17 @@ impl Session {
                     // skips the shortcut so the transaction can upload it and repair the store. A
                     // verify-only caller has no source; it may verify the claimed tree without a
                     // complete store.
-                    if let Err(error) = sync::verify_and_repair(&mut replica) {
-                        if verify_only && error.starts_with("BLOB_MISSING") {
+                    if let Err(error) = sync::establish_verify_only(&mut replica, &policy, &[], &[])
+                    {
+                        if verify_only && error.code == "BLOB_MISSING" {
                             return Action::Reply(rpc::error(
-                            &request.id,
-                            "STORE_CORRUPT",
-                            "the claimed tree drifted and its store blob is missing; run a full sync once",
-                            false,
-                        ));
+                                &request.id,
+                                "STORE_CORRUPT",
+                                "the claimed tree drifted and its store blob is missing; run a full sync once",
+                                false,
+                            ));
                         }
-                        return Action::Reply(error_response(&request.id, &error));
+                        return Action::Reply(sync_error_response(&request.id, error));
                     }
                     if let Some(binding) = self.claims.get_mut(claim) {
                         binding.replica = replica.clone();
@@ -4473,6 +4474,71 @@ mod tests {
                 "matcherDigest":matcher}}),
         );
         assert_eq!(second["result"]["mode"], "noop", "{second}");
+    }
+
+    #[test]
+    fn a_large_foreign_set_pages_and_truncates_the_error() {
+        let (root, _state, _env) = pool_workspace("foreign-paging");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"foreign-paging","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        // The root was empty at M0; every file below appears after adoption and is foreign.
+        for index in 0..120 {
+            fs::write(root.join(format!("foreign-{index:03}.txt")), b"x").unwrap();
+        }
+        let matcher = empty_matcher();
+        let claimed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"foreign-paging","operationId":"op","contract":"invariant",
+                "matcherDigest":matcher,"excludes":[],"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap().to_string();
+        let begin = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"sync.begin","params":{
+                "claimId":claim_id,"baseGeneration":0,
+                "policy":{"excludes":[],"preserve":[],"deleteManaged":true},
+                "matcherDigest":matcher}}),
+        );
+        let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"sync.plan","params":{"txnId":txn}}),
+        );
+        assert_eq!(plan["result"]["foreign"], 120, "{plan}");
+        assert_eq!(plan["result"]["ownershipRequired"], true, "{plan}");
+        let first = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p1","method":"sync.planPage","params":{
+                "txnId":txn,"kind":"foreign","offset":0,"limit":50}}),
+        );
+        assert_eq!(first["result"]["items"].as_array().unwrap().len(), 50);
+        assert_eq!(first["result"]["more"], true, "{first}");
+        let last = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p2","method":"sync.planPage","params":{
+                "txnId":txn,"kind":"foreign","offset":100,"limit":50}}),
+        );
+        assert_eq!(last["result"]["items"].as_array().unwrap().len(), 20);
+        assert_eq!(last["result"]["more"], false, "{last}");
+        let plan_digest = plan["result"]["planDigest"].as_str().unwrap().to_string();
+        let commit = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"sync.commit","params":{
+                "txnId":txn,"claimId":claim_id,"planDigest":plan_digest}}),
+        );
+        assert_eq!(commit["error"]["code"], "OWNERSHIP_REQUIRED", "{commit}");
+        assert_eq!(commit["error"]["data"]["count"], 120);
+        assert_eq!(
+            commit["error"]["data"]["paths"].as_array().unwrap().len(),
+            100
+        );
+        assert_eq!(commit["error"]["data"]["truncated"], true);
     }
 
     #[test]

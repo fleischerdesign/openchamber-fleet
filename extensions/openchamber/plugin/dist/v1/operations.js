@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AgentClient } from './client.js';
-import { acquireClaim, supportsReplicaPool } from './claim.js';
+import { acquireClaim, supportsInvariant, supportsReplicaPool } from './claim.js';
 import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
@@ -53,6 +53,16 @@ function requireCapability(client, name) {
     if (client.info.capabilities[name] !== 1) {
         throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update fleet-agent`);
     }
+}
+/** Compile excludes through the agent and return the digest it will verify on every transaction. */
+export async function compileMatcherDigest(client, excludes) {
+    if (!supportsMatcherPolicy(client))
+        return undefined;
+    const compiled = (await client.request('policy.compile', { excludes }));
+    if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
+        throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
+    }
+    return compiled.matcherDigest;
 }
 function operationId() {
     return crypto.randomBytes(6).toString('hex');
@@ -143,6 +153,23 @@ export async function status(client, workspaceId, root, signal) {
     return { generation: 0, manifestDigest: '', recovery: false, state: probe.state };
 }
 /**
+ * Canonical ownership digest: SHA-256 over `action\0type\0path\n`, sorted by path bytes.
+ * It is the value a grant binds and the agent recomputes before applying.
+ */
+export function ownershipDigest(entries) {
+    const sorted = [...entries].sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path)));
+    const hash = crypto.createHash('sha256');
+    for (const entry of sorted) {
+        hash.update(entry.action);
+        hash.update('\0');
+        hash.update(entry.type);
+        hash.update('\0');
+        hash.update(entry.path);
+        hash.update('\n');
+    }
+    return `sha256:${hash.digest('hex')}`;
+}
+/**
  * Bind an apply to the desired state, not to a base replica. The desired manifest digest covers
  * source content and policy, so the same approval is valid on any replica that can reach it.
  */
@@ -153,6 +180,7 @@ export function syncPlanToken(input) {
         root: input.root,
         excludes: [...new Set(input.excludes)].sort(),
         matcherDigest: input.matcherDigest ?? '',
+        foreignDigest: input.foreignDigest ?? '',
         desiredManifestDigest: input.desiredManifestDigest,
     });
     return `fleet-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
@@ -269,8 +297,8 @@ async function previewReplicaId(client, options, desiredManifestDigest) {
  * (`src/v1/matcher.ts`), and the ignored argument stays for source compatibility.
  */
 export async function syncWorkspace(client, matcher, options) {
-    if (options.mode === 'plan' && options.adopt === true) {
-        throw new AgentError('INVALID_REQUEST', 'adopt is only valid with mode=apply');
+    if (options.mode === 'plan' && options.grantOwnership === true) {
+        throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
     }
     if (options.unmanaged === true) {
         throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
@@ -292,6 +320,7 @@ export async function syncWorkspace(client, matcher, options) {
         activeMatcher = compileMatcherAst(agentMatcher.ast);
         matcherDigest = agentMatcher.matcherDigest;
     }
+    const invariant = supportsInvariant(client) && matcherDigest !== undefined;
     await report(options.onProgress, { phase: 'scanning' });
     const scanned = await scanWorkspace(options.source, activeMatcher);
     throwIfAborted(options.signal);
@@ -304,17 +333,20 @@ export async function syncWorkspace(client, matcher, options) {
     }
     const policy = { excludes: options.excludes, preserve: [], deleteManaged: true };
     const desiredManifestDigest = scanned.digest;
-    const planToken = syncPlanToken({
+    const tokenInput = (foreignDigest) => ({
         workspaceId: options.workspaceId,
         ...(options.hostIdentity === undefined ? {} : { hostIdentity: options.hostIdentity }),
         root: options.root,
         excludes: options.excludes,
         ...(matcherDigest === undefined ? {} : { matcherDigest }),
+        ...(foreignDigest === undefined ? {} : { foreignDigest }),
         desiredManifestDigest,
     });
+    const basePlanToken = syncPlanToken(tokenInput(undefined));
     // A plan is a read-only preview of the affinity replica. It may inspect an
     // absent replica, never creates state or a journal, and cannot be turned into
-    // an apply by a background caller.
+    // an apply by a background caller. An adopt preview scans an unmanaged root
+    // read-only so the plan shows M0 minus M_new.
     const preview = async () => {
         requireCapability(client, 'workspace.preview');
         const replicaId = await previewReplicaId(client, options, desiredManifestDigest);
@@ -326,6 +358,7 @@ export async function syncWorkspace(client, matcher, options) {
                 policy,
                 ...(matcherDigest === undefined ? {} : { matcherDigest }),
                 ...(replicaId === undefined ? {} : { replicaId }),
+                ...(options.adopt === true ? { adopt: true } : {}),
             }));
             txnId = begin.txnId;
             const batches = entryBatches(scanned.entries);
@@ -340,10 +373,16 @@ export async function syncWorkspace(client, matcher, options) {
             const plan = (await client.request('sync.previewPlan', { txnId }));
             const changes = (await fetchPreviewPages(client, txnId, 'changes', options.signal));
             const needed = (await fetchPreviewPages(client, txnId, 'needed', options.signal));
+            const foreign = invariant
+                ? (await fetchPreviewPages(client, txnId, 'foreign', options.signal))
+                : [];
             return {
                 planDigest: plan.planDigest,
                 changes,
                 needed,
+                foreign,
+                ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
+                ownershipRequired: plan.ownershipRequired === true,
                 replicaId: begin.replicaId ?? replicaId ?? 0,
             };
         }
@@ -358,6 +397,7 @@ export async function syncWorkspace(client, matcher, options) {
     };
     if (options.mode === 'plan') {
         const result = await preview();
+        const planToken = syncPlanToken(tokenInput(result.foreignDigest));
         await report(options.onProgress, {
             phase: 'done',
             changes: result.changes.length,
@@ -368,13 +408,26 @@ export async function syncWorkspace(client, matcher, options) {
             planToken,
             changes: result.changes,
             needed: result.needed,
+            foreign: result.foreign,
+            ...(result.foreignDigest === undefined ? {} : { foreignDigest: result.foreignDigest }),
+            ownershipRequired: result.ownershipRequired,
             ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
         };
     }
     // A stale approval is rejected before any workspace.open or claim can provision
-    // or adopt anything. The token binds the desired state, so it is replica-independent.
-    if (options.planToken !== undefined && options.planToken !== planToken) {
-        throw new AgentError('PLAN_STALE', 'the local source or policy changed since it was approved; plan again');
+    // or adopt anything. An invariant plan token also binds the foreign ownership
+    // set, which needs a read-only preview to learn.
+    let approvedToken = basePlanToken;
+    let approvedForeignDigest;
+    if (options.planToken !== undefined) {
+        if (invariant) {
+            const previewed = await preview();
+            approvedForeignDigest = previewed.foreignDigest;
+            approvedToken = syncPlanToken(tokenInput(approvedForeignDigest));
+        }
+        if (options.planToken !== approvedToken) {
+            throw new AgentError('PLAN_STALE', 'the local source or policy changed since it was approved; plan again');
+        }
     }
     const poolAgent = supportsReplicaPool(client);
     let claim = options.claim;
@@ -392,10 +445,16 @@ export async function syncWorkspace(client, matcher, options) {
             workspaceId: options.workspaceId,
             root: options.root,
             ...(options.owner === undefined ? {} : { owner: options.owner }),
+            ...(options.preferReplica === undefined ? {} : { prefer: options.preferReplica }),
             operationId: operationId(),
             desiredManifestDigest,
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+            ...(invariant ? {
+                contract: 'invariant',
+                matcherDigest: matcherDigest,
+                excludes: options.excludes,
+            } : {}),
             signal: options.signal,
         });
         ownClaim = true;
@@ -452,9 +511,11 @@ export async function syncWorkspace(client, matcher, options) {
             activeClaim.markSynced(generation, manifestDigest);
             return {
                 planDigest: '',
-                planToken,
+                planToken: options.planToken ?? approvedToken,
                 changes: [],
                 needed: [],
+                foreign: [],
+                ownershipRequired: false,
                 generation,
                 manifestDigest,
                 replicaId: activeClaim.replicaId,
@@ -488,6 +549,19 @@ export async function syncWorkspace(client, matcher, options) {
         const transactionClaim = claimTransactionParams(activeClaim);
         const changes = (await fetchPlanPages(client, txnId, 'changes', options.signal, transactionClaim));
         const needed = (await fetchPlanPages(client, txnId, 'needed', options.signal, transactionClaim));
+        const foreign = invariant
+            ? (await fetchPlanPages(client, txnId, 'foreign', options.signal, transactionClaim))
+            : [];
+        const planToken = invariant
+            ? syncPlanToken(tokenInput(plan.foreignDigest))
+            : basePlanToken;
+        if (options.planToken !== undefined && invariant) {
+            // The preview and the claimed replica may differ. A changed foreign set invalidates the
+            // approval before any blob is uploaded.
+            if (plan.foreignDigest !== approvedForeignDigest || planToken !== options.planToken) {
+                throw new AgentError('PLAN_STALE', 'the ownership set changed since it was approved; plan again');
+            }
+        }
         await report(options.onProgress, {
             phase: 'planning',
             changes: changes.length,
@@ -520,10 +594,14 @@ export async function syncWorkspace(client, matcher, options) {
             });
         }
         await report(options.onProgress, { phase: 'committing', digest: plan.planDigest });
+        const grant = options.grantOwnership === true && invariant && matcherDigest !== undefined && plan.foreignDigest !== undefined
+            ? { matcherDigest, foreignDigest: plan.foreignDigest }
+            : undefined;
         const committed = (await client.request('sync.commit', {
             txnId,
             ...claimTokenParams(activeClaim),
             planDigest: plan.planDigest,
+            ...(grant === undefined ? {} : { ownership: grant }),
         }, 1_800_000));
         txnId = undefined;
         activeClaim.markSynced(committed.generation, committed.manifestDigest);
@@ -538,6 +616,10 @@ export async function syncWorkspace(client, matcher, options) {
             planToken,
             changes,
             needed,
+            foreign,
+            ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
+            ownershipRequired: plan.ownershipRequired === true,
+            ...(committed.sweepSkipped === undefined ? {} : { sweepSkipped: committed.sweepSkipped }),
             generation: committed.generation,
             manifestDigest: committed.manifestDigest,
             replicaId: activeClaim.replicaId,
@@ -575,6 +657,9 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
             desiredManifestDigest,
             policy,
             verifyOnly: true,
+            ...(claim.contract === 'invariant' && claim.matcherDigest !== undefined
+                ? { matcherDigest: claim.matcherDigest }
+                : {}),
         }));
         const mode = begin.mode ?? 'entries';
         if (mode === 'noop') {
@@ -716,6 +801,12 @@ export async function startExecCommand(client, options) {
             }
             else {
                 await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
+                // A plain exec keeps today's claim contract. A materializing exec (`sync:"never"` and
+                // background preparation) carries its policy and establishes the invariant.
+                const excludes = options.syncPolicy?.excludes ?? [];
+                const matcherDigest = poolAgent && options.syncPolicy !== undefined
+                    ? await compileMatcherDigest(client, excludes)
+                    : undefined;
                 claim = await acquireClaim(client, {
                     workspaceId: options.workspaceId,
                     root: options.root,
@@ -724,6 +815,11 @@ export async function startExecCommand(client, options) {
                     ...(options.expectedManifestDigest === undefined ? {} : { desiredManifestDigest: options.expectedManifestDigest }),
                     ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
                     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+                    ...(matcherDigest === undefined ? {} : {
+                        contract: 'invariant',
+                        matcherDigest,
+                        excludes,
+                    }),
                     // Without a prepared manifest a new derived replica would be an empty tree, never the
                     // caller's workspace. Only a prepared expected manifest may create one.
                     createDerived: options.createDerived ?? options.expectedManifestDigest !== undefined,

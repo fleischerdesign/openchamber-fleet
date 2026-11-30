@@ -33,4 +33,7 @@ test('new agent error codes have stable exit codes', () => {
   assert.equal(exitCodeFor('STORE_CORRUPT'), 6);
   assert.equal(exitCodeFor('SYNC_REQUIRED'), 6);
   assert.equal(exitCodeFor('WORKSPACE_MANAGED'), 6);
+  assert.equal(exitCodeFor('OWNERSHIP_REQUIRED'), 6);
+  assert.equal(exitCodeFor('NAME_COLLISION'), 6);
+  assert.equal(exitCodeFor('ROOT_MISMATCH'), 6);
 });

@@ -11,7 +11,7 @@ import { processOwner, supportsReplicaPool } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
 import { connectSsh, downloadFile, execCommand, openWorkspaceReadOnly, poolStatus, recoverWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
-const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch']);
+const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes']);
 export async function main(argv) {
     try {
         const parsed = parse(argv);
@@ -33,12 +33,21 @@ export async function main(argv) {
             case 'upload': return await cmdUpload(parsed);
             case 'download': return await cmdDownload(parsed);
             case 'hosts': return cmdHosts(parsed);
+            case 'workspaces': return await cmdWorkspaces(parsed);
             default: throw new FleetError('usage', `unknown command ${parsed.command}`);
         }
     }
     catch (error) {
         if (error instanceof AgentError) {
             process.stderr.write(`${error.code}: ${friendlyErrorMessage(error)}${error.retryable ? ' (retryable)' : ''}\n`);
+            if (error.code === 'OWNERSHIP_REQUIRED' && Array.isArray(error.details.paths)) {
+                for (const entry of error.details.paths) {
+                    process.stderr.write(`  ${String(entry.action ?? 'delete').padEnd(9)} ${String(entry.path ?? '')}\n`);
+                }
+                if (error.details.truncated === true)
+                    process.stderr.write('  …\n');
+                process.stderr.write('run `fleet workspaces own --yes` to review and grant the full list\n');
+            }
             process.exitCode = exitCodeFor(error.code);
         }
         else if (error instanceof FleetError) {
@@ -390,9 +399,6 @@ async function cmdSync(parsed) {
     if (plan && tokenFlag !== undefined) {
         throw new FleetError('usage', '--plan-token is only valid with sync --apply');
     }
-    if (plan && flagSet(parsed.flags, 'adopt')) {
-        throw new FleetError('usage', '--adopt is only valid with sync --apply');
-    }
     if (parsed.flags.has('sync')) {
         throw new FleetError('usage', 'fleet sync uses --plan or --apply, not --sync');
     }
@@ -422,6 +428,15 @@ async function cmdSync(parsed) {
             process.stdout.write(`plan-token ${result.planToken}\n`);
         for (const change of result.changes.slice(0, 50)) {
             process.stdout.write(`  ${change.action.padEnd(7)} ${change.path}\n`);
+        }
+        if (result.ownershipRequired) {
+            process.stdout.write(`ownership required: ${result.foreign.length} foreign path(s)\n`);
+        }
+        for (const entry of result.foreign.slice(0, 50)) {
+            process.stdout.write(`  ${entry.action.padEnd(9)} ${entry.path}\n`);
+        }
+        for (const skipped of result.sweepSkipped ?? []) {
+            process.stdout.write(`  skipped   ${skipped.path} (${skipped.reason})\n`);
         }
         if (result.generation !== undefined) {
             process.stdout.write(`generation ${result.generation} ${result.manifestDigest}\n`);
@@ -713,6 +728,88 @@ async function cmdDownload(parsed) {
         client.close();
     }
 }
+/**
+ * `fleet workspaces own` plans, shows the foreign paths, and only then — with `--yes` — commits
+ * the grant. The list is never skipped: a grant is consent to the exact set the plan reported.
+ */
+async function cmdWorkspaces(parsed) {
+    const subcommand = parsed.positional[0];
+    if (subcommand !== 'own') {
+        throw new FleetError('usage', 'workspaces supports the own subcommand');
+    }
+    if (parsed.positional.length > 1) {
+        throw new FleetError('usage', `fleet workspaces own does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
+    }
+    const config = configOf(parsed.flags);
+    const host = hostOf(config, parsed.flags, 'workspace');
+    const excludes = excludesOf(config, parsed.flags);
+    const matcher = compileExcludes(excludes);
+    const replica = replicaIdOf(parsed.flags);
+    const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+    try {
+        const plan = await syncWorkspace(client, matcher, {
+            workspaceId: config.name,
+            source: config.dir,
+            root: host.root,
+            hostIdentity: `${host.ssh}:${host.port}`,
+            excludes,
+            mode: 'plan',
+            owner: processOwner(),
+            ...hostPolicy(host),
+            ...(replica === undefined ? {} : { preferReplica: replica }),
+        });
+        const granted = flagSet(parsed.flags, 'yes');
+        if (flagSet(parsed.flags, 'json')) {
+            process.stdout.write(`${JSON.stringify({
+                workspace: workspaceLabel(config),
+                host: host.alias,
+                foreign: plan.foreign,
+                foreignDigest: plan.foreignDigest ?? null,
+                ownershipRequired: plan.ownershipRequired,
+                granted: granted && plan.ownershipRequired && plan.foreign.length > 0,
+            }, null, 2)}\n`);
+        }
+        else {
+            process.stdout.write(`foreign ${plan.foreign.length} path(s)${plan.ownershipRequired ? ' need a grant' : ' (no grant required)'}\n`);
+            for (const entry of plan.foreign.slice(0, 200)) {
+                process.stdout.write(`  ${entry.action.padEnd(9)} ${entry.path}\n`);
+            }
+            if (plan.foreign.length > 200)
+                process.stdout.write(`  … ${plan.foreign.length - 200} more\n`);
+        }
+        if (!plan.ownershipRequired || plan.foreign.length === 0) {
+            return;
+        }
+        if (!granted) {
+            if (!flagSet(parsed.flags, 'json')) {
+                process.stdout.write('not granted; run again with --yes to grant exactly this list\n');
+            }
+            return;
+        }
+        const applied = await syncWorkspace(client, matcher, {
+            workspaceId: config.name,
+            source: config.dir,
+            root: host.root,
+            hostIdentity: `${host.ssh}:${host.port}`,
+            excludes,
+            mode: 'apply',
+            owner: processOwner(),
+            grantOwnership: true,
+            ...hostPolicy(host),
+            ...(plan.planToken === undefined ? {} : { planToken: plan.planToken }),
+            ...(replica === undefined ? {} : { preferReplica: replica }),
+        });
+        if (!flagSet(parsed.flags, 'json')) {
+            for (const skipped of applied.sweepSkipped ?? []) {
+                process.stdout.write(`  skipped   ${skipped.path} (${skipped.reason})\n`);
+            }
+            process.stdout.write(`granted; generation ${applied.generation} ${applied.manifestDigest}\n`);
+        }
+    }
+    finally {
+        client.close();
+    }
+}
 function printHelp() {
     process.stdout.write([
         'fleet — run work on a machine that has the cores',
@@ -727,6 +824,8 @@ function printHelp() {
         '  fleet status --host <alias> [--json]',
         '  fleet recover --host <alias> [--abort] [--json]',
         '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
+        '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
+        '               plans, lists the foreign paths, and grants them only with --yes',
         '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt]',
         '  fleet run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
         '            [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>',

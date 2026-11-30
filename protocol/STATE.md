@@ -42,9 +42,47 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - Scratch (`UNMANAGED`) has no claim: `transfer.put` and `exec.start` without a claim work against
   it. `replica.claim`, `store.*` and sync refuse it.
 
+## Ownership
+
+```
+created root        whole non-excluded area is owned
+adopted root        previous manifest + missing paths are owned
+foreign disk path   not in M_prev or M_new, not excluded/preserved, not an alias
+                    created origin  -> sweep without a grant
+                    adopted origin  -> OWNERSHIP_REQUIRED -> grant -> sweep
+```
+
+- `state.json` carries `origin`, `ownership`, `policy` and `rootIdentity`; a legacy state without
+  them is `adopted` with no grant and no policy.
+- A grant is durable per compiled matcher digest and valid only while the root identity matches.
+  It is written with the generation in one state write.
+- `adopt=true` consents to M0. The first sync removes M0 minus M_new as owned paths. Anything that
+  appears after M0 is foreign.
+- Removing an exclusion that would write over an existing path needs a grant on every origin. A
+  missing `state.policy` with a changed or absent policy digest is conservative until one commit
+  stores the policy.
+- The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
+- Classification never uses an inode for ownership. A disk name that folds to a managed sibling on
+  the probed filesystem is an alias and is kept.
+- A pure sweep does not bump the generation. A manifest change does.
+- Sweep conflicts are reported, not fatal: `changed`, `enotempty`, `eacces`, `mount`. A mount point
+  is retained. The sweep never enters an excluded directory.
+
+Crash windows:
+
+| Crash after | On resume |
+|---|---|
+| grant checked, before the `applying` record | journal `planned`; commit can be retried or aborted |
+| part of the delete pass | journal `applying`; resume repeats the planned deletes (missing paths are done) |
+| a sweep target was replaced by another process | identity differs: the entry is skipped as `changed` and reported |
+| state written, before journal clear | resume repeats the idempotent finish |
+| root replaced | `ROOT_MISMATCH`; state and journal are not wiped |
+
 ## Preview
 
-`sync.previewBegin` reads one replica's committed snapshot and writes nothing:
+`sync.previewBegin` reads one replica's committed snapshot and writes nothing. With `adopt:true` it
+also scans an unmanaged root read-only and returns M0 with state `UNMANAGED`; no state directory is
+created:
 
 ```
 previewBegin(replicaId=0) ──▶ c0 manifest (ABSENT/READY), stale journal => RECOVERY_REQUIRED
@@ -113,6 +151,11 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
+- Contract: `claim` is the default a 0.12 controller gets when it sends none; `lease` is the
+  legacy `workspace.lease` on replica 0; `invariant` binds the claim to one compiled matcher and the
+  raw excludes behind it. An invariant claim's `sync.begin` must repeat the matcher and may not add
+  `preserve` paths or disable `deleteManaged`. Only an invariant claim sweeps at `exec.start`; a
+  plain claim keeps verify/repair.
 - Candidate enumeration captures state `(dev, ino)` (required), optional root `(dev, ino)`
   (absent when the root is missing), and optional content `(generation, state.json manifestDigest)`
   (absent when an existing `state.json` cannot be read or parsed; a derived replica without one
@@ -189,11 +232,19 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
   path, so a legacy/adopted tree completes the store without a content change. The controller
   uploads `needed` even when `changes` is empty.
 - `commit` requires the owning claim and the exact `planDigest`; a mismatch is `PLAN_MISMATCH` and
-  leaves the transaction open for inspection. A commit with changes verifies the whole desired tree
-  before publishing (stat for unchanged paths with a trusted cache; content hash without one) and
-  repairs drift. An empty-change commit adopts a metadata-only desired manifest at the same
-  generation after verification, refreshes the stat cache, and does not rewrite matching files.
-  A verification failure clears the journal instead of wedging the replica.
+  leaves the transaction open for inspection. The plan digest covers the changes and the ownership
+  set. Before `applying` the agent recomputes the ownership set under the claim and validates a
+  grant (a durable one for the same matcher, or the request's digest); a missing or stale grant is
+  `OWNERSHIP_REQUIRED` and leaves the transaction `planned`. A commit with changes verifies the
+  whole desired tree before publishing (stat for unchanged paths with a trusted cache; content
+  hash without one) and repairs drift. An empty-change commit adopts a metadata-only desired
+  manifest at the same generation after verification, refreshes the stat cache, runs the planned
+  sweep, and does not rewrite matching files. A verification failure clears the journal instead of
+  wedging the replica.
+- The apply order is one delete pass first (managed deletes, sweep entries and type-changing
+  updates, deepest first), then directories parents-first, then files and symlinks. A file that
+  becomes a directory, a directory that becomes a file, and a file/symlink swap therefore all
+  complete without `UNSUPPORTED_METADATA` or a lost journal.
 - `ABORTED` removes the journal; content-addressed blobs already received are retained for a later
   transaction (GC handles them).
 - A commit publishes the store manifest, then writes `manifest.json`, `stat.json` and `state.json`,

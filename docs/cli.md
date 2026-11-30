@@ -9,6 +9,7 @@ fleet hosts [--tag a,b] [--json]
 fleet status --host <alias> [--json]
 fleet recover --host <alias> [--abort] [--json]
 fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--plan-token TOKEN]
+fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
 fleet exec --host <alias> [--cwd PATH] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>
@@ -52,8 +53,9 @@ never-synced workspace. A background `sync:"never"` job does no source scan/uplo
 current committed snapshot and the supervisor materializes it under the current policy on whichever
 replica it claims, deleting managed files that are not in the pinned set. Entries excluded by the
 current policy are removed from that materialized manifest and are never written or deleted, so a
-local excluded value survives; the run manifest is the pin minus excludes. Untracked files remain.
-A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
+local excluded value survives; the run manifest is the pin minus excludes. A created replica's
+non-excluded untracked paths are swept by the invariant; excluded, preserved and mount paths
+remain. A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
 manifest at the same generation; a real change bumps it. The run and exec text output includes `replica N`, and `--json` includes
 `replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `fleet_run` has the same
 semantics and returns a structured result, including the sync summary. `fleet exec` remains the raw
@@ -78,14 +80,24 @@ cannot be combined with `--plan`/`--apply`. `fleet sync --plan`, `fleet status`,
 inspection and `fleet fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
 prints a `plan-token`. The token is `fleet-plan-v2:` over
-`{workspaceId, hostIdentity, root, sorted unique excludes, matcherDigest, desiredManifestDigest}`.
-`matcherDigest` is the agent's compiled AST digest and is empty only on the deprecated 0.12 path. It
-binds the desired state and the host/root; it intentionally does not bind an agent installation or
-a generation, and it stays valid across replicas and change lists. `fleet sync --apply
+`{workspaceId, hostIdentity, root, sorted unique excludes, matcherDigest, foreignDigest,
+desiredManifestDigest}`. `matcherDigest` is the agent's compiled AST digest and is empty only on the
+deprecated 0.12 path. `foreignDigest` is the plan's ownership set, empty when the agent has no
+invariant. It binds the desired state, the host/root and the approved ownership set; it
+intentionally does not bind an agent installation or a generation. `fleet sync --apply
 --plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
-before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
-`fleet sync --apply` operator action; normal runs never adopt an existing unmanaged directory and
-the model-facing tool cannot request it.
+before provisioning; an invariant apply re-previews the ownership set and refuses a different one
+after the real plan. The OpenCode tools expose the same token. `adopt` remains a separate
+`fleet sync --apply` operator action; `--plan --adopt` previews M0 minus M_new read-only, while
+normal runs never adopt an existing unmanaged directory and the model-facing tool cannot request it.
+
+An adopted replica owns the paths it recorded at adoption plus paths that do not exist. A path that
+appears later, or a removed exclusion that would overwrite an existing path, needs an explicit
+grant. `fleet sync --apply` without a grant reports `OWNERSHIP_REQUIRED` with the list; `fleet
+workspaces own` plans, prints the same list, and grants it only with `--yes`. `--replica N` prefers
+a specific replica for both the plan and the apply. The grant is durable per compiled matcher:
+later foreign paths under the same policy need no new consent. A created replica owns its whole
+non-excluded area and needs no grant.
 
 ## Garbage collection
 
@@ -136,6 +148,25 @@ generation 7 sha256:41ab…
 the resolved root and base manifest, not only the configured root string. `--apply` commits
 and prints the new generation; a no-op apply keeps the generation unchanged. `--adopt` takes over an
 existing unmanaged directory; without it the agent refuses. It is deliberately CLI-only.
+
+An ownership gate looks like this:
+
+```
+$ fleet workspaces own --host workstation
+foreign 2 path(s) need a grant
+  delete    local-notes.txt
+  overwrite generated/config.json
+not granted; run again with --yes to grant exactly this list
+
+$ fleet workspaces own --host workstation --yes
+foreign 2 path(s) need a grant
+  delete    local-notes.txt
+  overwrite generated/config.json
+granted; generation 8 sha256:7c1e…
+```
+
+The list is always printed before the grant; `--yes` alone never grants a set the operator did not
+see. `--json` reports the same entries plus `foreignDigest`, `ownershipRequired` and `granted`.
 
 ## Exec
 
