@@ -1739,7 +1739,9 @@ mod tests {
             "a vanished candidate must not be recreated empty"
         );
 
-        // Recreate the same id with a different identity; the old enumeration must still be rejected.
+        // Recreate the same id with different content; the old enumeration must not be locked
+        // as-is. Inode reuse can make the recreated state/root indistinguishable, so the
+        // observable difference is the content (or, without reuse, the identity).
         mkdir_private(&state1).unwrap();
         mkdir_private(&root1).unwrap();
         let derived_ws = Workspace {
@@ -1747,11 +1749,11 @@ mod tests {
             root: root1.clone(),
             ..ws.clone()
         };
-        seed_state(&derived_ws, 0, &Manifest::empty());
+        seed_state(&derived_ws, 7, &Manifest::empty());
         let recreated = candidate_identity(&ws, 1).unwrap();
         assert!(matches!(
             lock_candidate(&ws, &identity).unwrap(),
-            CandidateLock::Skipped
+            CandidateLock::Skipped | CandidateLock::Changed
         ));
         assert!(matches!(
             lock_candidate(&ws, &recreated).unwrap(),
