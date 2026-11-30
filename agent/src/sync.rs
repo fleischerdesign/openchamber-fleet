@@ -97,6 +97,7 @@ impl From<String> for SyncError {
             "NAME_COLLISION",
             "ROOT_MISMATCH",
             "STATE_TOO_OLD",
+            "STATE_TOO_NEW",
         ];
         let mut parts = value.splitn(2, ' ');
         let candidate = parts.next().unwrap_or("");
@@ -178,12 +179,19 @@ fn old_schema() -> u64 {
 }
 
 impl TxnRecord {
-    /// Whether this journal may be resumed by this agent. A pre-0.13 journal is `STATE_TOO_OLD`.
+    /// Whether this journal may be resumed by this agent. A pre-0.13 journal is `STATE_TOO_OLD`;
+    /// a journal from a newer agent is `STATE_TOO_NEW`. Neither is ever resumed, wiped or deleted.
     pub fn ensure_current(&self) -> Result<(), String> {
-        if self.schema != SCHEMA || self.matcher_digest.is_empty() {
+        if self.schema < SCHEMA || (self.schema == SCHEMA && self.matcher_digest.is_empty()) {
             return Err(format!(
                 "STATE_TOO_OLD this journal was written before protocol 1.3 (schema {}, matcher {}); finish or abort it with fleet-agent 0.12 before upgrading, or remove the workspace state and re-adopt the root",
                 self.schema, self.matcher_digest
+            ));
+        }
+        if self.schema > SCHEMA {
+            return Err(format!(
+                "STATE_TOO_NEW this journal uses schema {}, newer than this agent's schema {SCHEMA}; upgrade fleet-agent to resume or abort it",
+                self.schema
             ));
         }
         Ok(())

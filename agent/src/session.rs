@@ -3023,6 +3023,7 @@ fn error_response(id: &Value, message: &str) -> String {
         "NAME_COLLISION",
         "ROOT_MISMATCH",
         "STATE_TOO_OLD",
+        "STATE_TOO_NEW",
     ];
     if known.contains(&candidate) {
         rpc::error(

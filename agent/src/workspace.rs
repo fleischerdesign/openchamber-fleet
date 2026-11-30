@@ -330,11 +330,12 @@ pub fn journal_exists(state: &Path) -> bool {
 /// agent and is never resumed, wiped or deleted by this agent.
 pub const JOURNAL_SCHEMA: u64 = 2;
 
-/// Refuse a pre-0.13 journal before any caller can resume or discard it.
+/// Refuse a journal from another protocol contract before any caller can resume or discard it.
 ///
-/// The clean break has one sync contract; an old journal encodes a different one. The only safe
-/// outcomes are finishing or aborting it with 0.12, or removing/re-adopting the workspace
-/// deliberately. This function never mutates the state directory.
+/// The clean break has one sync contract; an older or newer journal encodes a different one. The
+/// only safe outcomes are finishing or aborting an old journal with 0.12, upgrading the agent for a
+/// newer one, or removing/re-adopting the workspace deliberately. This function never mutates the
+/// state directory.
 pub fn ensure_journal_schema(value: &serde_json::Value) -> Result<(), String> {
     let schema = value
         .get("schema")
@@ -344,9 +345,14 @@ pub fn ensure_journal_schema(value: &serde_json::Value) -> Result<(), String> {
         .get("matcherDigest")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|digest| !digest.is_empty());
-    if schema != JOURNAL_SCHEMA || !has_matcher {
+    if schema < JOURNAL_SCHEMA || (schema == JOURNAL_SCHEMA && !has_matcher) {
         return Err(format!(
             "STATE_TOO_OLD this journal was written before protocol 1.3 (schema {schema}, matcher {has_matcher}); finish or abort it with fleet-agent 0.12 before upgrading, or remove the workspace state and re-adopt the root"
+        ));
+    }
+    if schema > JOURNAL_SCHEMA {
+        return Err(format!(
+            "STATE_TOO_NEW this journal uses schema {schema}, newer than this agent's schema {JOURNAL_SCHEMA}; upgrade fleet-agent to resume or abort it"
         ));
     }
     Ok(())

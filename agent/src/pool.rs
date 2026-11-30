@@ -25,6 +25,173 @@ pub const HARD_MAX_REPLICAS: u64 = 16;
 pub const DEFAULT_REPLICA_IDLE_HOURS: u64 = 168;
 pub const DEFAULT_IDLE_MS: u64 = DEFAULT_REPLICA_IDLE_HOURS * 60 * 60 * 1000;
 
+/// Why a replica may not be wiped, evicted or silently replaced. The code is the protocol code a
+/// claim returns in `RECOVERY_REQUIRED.cause.code`; nothing here is derived from the managed tree.
+#[derive(Debug, Clone, Serialize)]
+pub struct Retention {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl Retention {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    fn json(&self) -> Value {
+        json!({"code": self.code, "message": self.message, "data": self.data})
+    }
+}
+
+/// The authoritative state a wipe or an idle sweep must not destroy.
+///
+/// Any journal is retained, whatever its schema and whether or not it parses: it is the only record
+/// of an interrupted transaction and a human may need it. `state.json`/`manifest.json` that exist
+/// but do not load are retained for the same reason. A never-committed materialization (no journal,
+/// no state) is not retained and may still be wiped.
+pub fn retained(state: &Path) -> Option<Retention> {
+    let journal = state.join("journal.json");
+    if journal.exists() {
+        let Ok(text) = fs::read_to_string(&journal) else {
+            return Some(Retention::new(
+                "STORE_CORRUPT",
+                "the replica journal cannot be read",
+            ));
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            return Some(Retention::new(
+                "STORE_CORRUPT",
+                "the replica journal is not valid JSON",
+            ));
+        };
+        let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
+        if schema < sync::SCHEMA {
+            return Some(Retention::new(
+                "STATE_TOO_OLD",
+                "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
+            ));
+        }
+        if schema > sync::SCHEMA {
+            return Some(Retention::new(
+                "STATE_TOO_NEW",
+                format!(
+                    "the replica journal uses schema {schema}, newer than this agent's schema {}",
+                    sync::SCHEMA
+                ),
+            ));
+        }
+        let has_matcher = value
+            .get("matcherDigest")
+            .and_then(Value::as_str)
+            .is_some_and(|digest| !digest.is_empty());
+        if !has_matcher {
+            return Some(Retention::new(
+                "STATE_TOO_OLD",
+                "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
+            ));
+        }
+        return Some(Retention::new(
+            "RECOVERY_REQUIRED",
+            "the replica has an unfinished transaction",
+        ));
+    }
+    let state_file = state.join("state.json");
+    let manifest_file = state.join("manifest.json");
+    let state_exists = state_file.exists();
+    let manifest_exists = manifest_file.exists();
+    if !state_exists && !manifest_exists {
+        return None;
+    }
+    if state_exists {
+        let parsed = fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<workspace::WorkspaceState>(&text).ok());
+        if parsed.is_none() {
+            return Some(Retention::new(
+                "STORE_CORRUPT",
+                "the replica state file does not load",
+            ));
+        }
+    }
+    if manifest_exists {
+        let parsed = fs::read_to_string(&manifest_file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Manifest>(&text).ok());
+        if parsed.is_none() {
+            return Some(Retention::new(
+                "STORE_CORRUPT",
+                "the replica manifest does not load",
+            ));
+        }
+    }
+    if state_exists != manifest_exists {
+        return Some(Retention::new(
+            "STORE_CORRUPT",
+            "the replica state and manifest are not both present",
+        ));
+    }
+    None
+}
+
+/// The cheap candidate filter: a journal this agent cannot resume at all. A current-schema journal
+/// is left to `heal_derived`, which may still discard one that never reached `applying`.
+fn candidate_retention(state: &Path) -> Option<Retention> {
+    let journal = state.join("journal.json");
+    if !journal.exists() {
+        return None;
+    }
+    let Ok(text) = fs::read_to_string(&journal) else {
+        return Some(Retention::new(
+            "STORE_CORRUPT",
+            "the replica journal cannot be read",
+        ));
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Some(Retention::new(
+            "STORE_CORRUPT",
+            "the replica journal is not valid JSON",
+        ));
+    };
+    let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
+    if schema < sync::SCHEMA {
+        return Some(Retention::new(
+            "STATE_TOO_OLD",
+            "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
+        ));
+    }
+    if schema > sync::SCHEMA {
+        return Some(Retention::new(
+            "STATE_TOO_NEW",
+            format!(
+                "the replica journal uses schema {schema}, newer than this agent's schema {}",
+                sync::SCHEMA
+            ),
+        ));
+    }
+    if value
+        .get("matcherDigest")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Some(Retention::new(
+            "STATE_TOO_OLD",
+            "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicaUsage {
     #[serde(default, rename = "lastOwner")]
@@ -185,6 +352,7 @@ impl PoolError {
                 | "PLAN_MISMATCH"
                 | "ROOT_MISMATCH"
                 | "STATE_TOO_OLD"
+                | "STATE_TOO_NEW"
         );
         if known {
             Self::new(
@@ -204,6 +372,7 @@ impl PoolError {
                     "PLAN_MISMATCH" => "PLAN_MISMATCH",
                     "ROOT_MISMATCH" => "ROOT_MISMATCH",
                     "STATE_TOO_OLD" => "STATE_TOO_OLD",
+                    "STATE_TOO_NEW" => "STATE_TOO_NEW",
                     _ => "MANIFEST_MISMATCH",
                 },
                 message,
@@ -493,6 +662,9 @@ struct Candidate {
     state_ino: u64,
     root: Option<(u64, u64)>,
     content: Option<(u64, String)>,
+    /// A journal this agent can never resume. Such a candidate is skipped without locking, never
+    /// wiped or evicted.
+    retained: Option<Retention>,
 }
 
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
@@ -514,6 +686,7 @@ fn candidate_identity(workspace: &Workspace, id: u64) -> Option<Candidate> {
         state_ino: state_meta.ino(),
         root: file_identity(&workspace::replica_root(&workspace.root, id)),
         content: state_content(workspace, id),
+        retained: candidate_retention(&state),
     })
 }
 
@@ -575,6 +748,8 @@ enum CandidateLock {
     Locked(File, Replica, bool),
     Skipped,
     Changed,
+    /// The candidate holds state this agent must not touch; selection moves on.
+    Retained(Retention),
 }
 
 /// Lock only an existing candidate. This never creates the replica's state directory or root, so a
@@ -623,6 +798,9 @@ fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<Ca
         CandidateStatus::Skipped => return Ok(CandidateLock::Skipped),
         CandidateStatus::Changed => return Ok(CandidateLock::Changed),
         CandidateStatus::Match => {}
+    }
+    if let Some(cause) = candidate.retained.clone() {
+        return Ok(CandidateLock::Retained(cause));
     }
     let state = workspace::replica_state(&workspace.state, candidate.id);
     let root = workspace::replica_root(&workspace.root, candidate.id);
@@ -727,10 +905,14 @@ fn count_replicas(workspace: &Workspace, max: u64) -> u64 {
 }
 
 /// Wipe a derived replica's tree and committed state, keeping its claim lock and metadata. Used
-/// when materialization never committed or when healing failed.
+/// when materialization never committed or when healing found only derived damage. Any journal or
+/// unloadable authoritative state is retained: this function refuses rather than destroying it.
 pub fn wipe_replica(workspace: &Workspace, replica: &mut Replica) -> Result<(), String> {
     if replica.id == 0 {
         return Err("refusing to wipe replica 0".into());
+    }
+    if let Some(cause) = retained(&replica.state) {
+        return Err(format!("{} {}", cause.code, cause.message));
     }
     match fs::symlink_metadata(&replica.root) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -778,38 +960,70 @@ pub fn wipe_replica(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
     Ok(())
 }
 
-/// Heal a derived replica under a fresh claim. A journal before `applying` is discarded; an
-/// applying journal resumes forward; a never-committed materialization is wiped. Failure wipes the
-/// replica and starts empty.
-pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), String> {
+/// A heal that must not proceed. `Retained` is human-needed replica state: the claim releases the
+/// lock and tries the next candidate; `Fatal` is an I/O or membership failure.
+#[derive(Debug)]
+pub enum HealFailure {
+    Retained(Retention),
+    Fatal(PoolError),
+}
+
+impl From<String> for HealFailure {
+    fn from(value: String) -> Self {
+        Self::Fatal(PoolError::from_message(value))
+    }
+}
+
+fn retention_from_sync(error: &sync::SyncError) -> Retention {
+    Retention {
+        code: match error.code.as_str() {
+            "STATE_TOO_OLD" => "STATE_TOO_OLD",
+            "STATE_TOO_NEW" => "STATE_TOO_NEW",
+            "ROOT_MISMATCH" => "ROOT_MISMATCH",
+            "PLAN_MISMATCH" => "PLAN_MISMATCH",
+            "STORE_CORRUPT" => "STORE_CORRUPT",
+            _ => "RECOVERY_REQUIRED",
+        },
+        message: error.message.clone(),
+        data: error.data.clone(),
+    }
+}
+
+/// Heal a derived replica under a fresh claim.
+///
+/// The journal is read first: any journal this agent cannot resume retains the replica (a current
+/// schema journal before `applying` may be discarded). Only after the journal is settled are the
+/// missing-root and missing-state checks allowed to treat the replica as a never-committed
+/// materialization and wipe it. A successful heal either resumes forward or keeps the committed
+/// state; unloadable authoritative state is retained, never wiped.
+pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), HealFailure> {
     if !replica.state.exists() {
-        mkdir_private(&replica.state)?;
-    }
-    match fs::symlink_metadata(&replica.root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        // A missing, non-directory or symlinked root is damaged. Wiping removes a file or symlink
-        // without following it and recreates a real directory; claiming the path as-is would give
-        // exec a root the agent itself refuses to create.
-        _ => return wipe_replica(workspace, replica),
-    }
-    let state_file = replica.state.join("state.json");
-    let manifest_file = replica.state.join("manifest.json");
-    if !state_file.exists() || !manifest_file.exists() {
-        return wipe_replica(workspace, replica);
+        mkdir_private(&replica.state).map_err(HealFailure::from)?;
     }
     let journal = replica.state.join("journal.json");
     if journal.exists() {
-        let Ok(text) = fs::read_to_string(&journal) else {
-            return wipe_replica(workspace, replica);
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            // A corrupt journal cannot be resumed safely.
-            return wipe_replica(workspace, replica);
-        };
-        if let Err(error) = workspace::ensure_journal_schema(&value) {
-            // A pre-0.13 journal encodes a different contract. Never resume, wipe or delete it.
-            return Err(error);
-        }
+        let text = fs::read_to_string(&journal).map_err(|_| {
+            HealFailure::Retained(Retention::new(
+                "STORE_CORRUPT",
+                "the replica journal cannot be read",
+            ))
+        })?;
+        let value = serde_json::from_str::<Value>(&text).map_err(|_| {
+            HealFailure::Retained(Retention::new(
+                "STORE_CORRUPT",
+                "the replica journal is not valid JSON",
+            ))
+        })?;
+        workspace::ensure_journal_schema(&value).map_err(|error| {
+            HealFailure::Retained(Retention::new(
+                if error.starts_with("STATE_TOO_NEW") {
+                    "STATE_TOO_NEW"
+                } else {
+                    "STATE_TOO_OLD"
+                },
+                error,
+            ))
+        })?;
         if value.get("phase").and_then(Value::as_str) == Some("applying") {
             let mut current = replica.clone();
             match sync::recover_replica(&mut current) {
@@ -817,29 +1031,33 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
                     *replica = current;
                     return Ok(());
                 }
-                Err(error) if error.code == "ROOT_MISMATCH" => {
-                    // A replaced root is not damaged state; never wipe it.
-                    return Err(format!("ROOT_MISMATCH {}", error.message));
+                Err(error) => {
+                    // A mandatory removal blocked by a third party, a replaced root, a missing
+                    // blob and every other resume failure keep the journal and tree. Wiping here
+                    // would destroy the evidence and might delete a third party's file.
+                    return Err(HealFailure::Retained(retention_from_sync(&error)));
                 }
-                Err(error) if error.code == "STATE_TOO_OLD" => {
-                    return Err(format!("STATE_TOO_OLD {}", error.message));
-                }
-                Err(error)
-                    if error.code == "PLAN_MISMATCH"
-                        && error
-                            .data
-                            .as_ref()
-                            .and_then(|data| data.get("recoverable"))
-                            .and_then(Value::as_bool)
-                            == Some(true) =>
-                {
-                    // A blocked mandatory removal is not damaged state; keep the journal and tree.
-                    return Err(format!("PLAN_MISMATCH {}", error.message));
-                }
-                Err(_) => return wipe_replica(workspace, replica),
             }
         }
-        let _ = fs::remove_file(&journal);
+        // A current-schema journal that never reached `applying` is discarded; nothing was
+        // applied, and the committed generation remains authoritative.
+        let _lock = workspace::registry_lock().map_err(HealFailure::from)?;
+        workspace::clear_journal(&replica.state).map_err(HealFailure::from)?;
+    }
+    if let Some(cause) = retained(&replica.state) {
+        return Err(HealFailure::Retained(cause));
+    }
+    match fs::symlink_metadata(&replica.root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        // A missing, non-directory or symlinked root is damaged. Wiping removes a file or symlink
+        // without following it and recreates a real directory; claiming the path as-is would give
+        // exec a root the agent itself refuses to create.
+        _ => return wipe_replica(workspace, replica).map_err(HealFailure::from),
+    }
+    let state_file = replica.state.join("state.json");
+    let manifest_file = replica.state.join("manifest.json");
+    if !state_file.exists() || !manifest_file.exists() {
+        return wipe_replica(workspace, replica).map_err(HealFailure::from);
     }
     let mut current = replica.clone();
     match Replica::load(
@@ -853,7 +1071,10 @@ pub fn heal_derived(workspace: &Workspace, replica: &mut Replica) -> Result<(), 
             *replica = current;
             Ok(())
         }
-        Err(_) => wipe_replica(workspace, replica),
+        Err(error) => Err(HealFailure::Retained(Retention::new(
+            "STORE_CORRUPT",
+            format!("replica state does not load: {error}"),
+        ))),
     }
 }
 
@@ -941,6 +1162,24 @@ fn recovery_required_zero() -> PoolError {
     .with_data(json!({"replicaId": 0}))
 }
 
+/// A derived replica whose state must not be touched. It keeps its slot (and counts against
+/// `maxReplicas`); selection only proceeds past it, or reports why it cannot.
+fn recovery_required_retained(workspace: &Workspace, id: u64, cause: &Retention) -> PoolError {
+    let state = workspace::replica_state(&workspace.state, id);
+    let root = workspace::replica_root(&workspace.root, id);
+    PoolError::new(
+        "RECOVERY_REQUIRED",
+        format!("replica {id} needs recovery: {}", cause.message),
+        true,
+    )
+    .with_data(json!({
+        "replicaId": id,
+        "cause": cause.json(),
+        "statePath": state.to_string_lossy(),
+        "rootPath": root.to_string_lossy(),
+    }))
+}
+
 /// Select, claim, heal and optionally verify one replica. Never waits for a held replica.
 ///
 /// A stale replica 0 is a recovery obligation for replica 0 only: pool selection skips it and
@@ -981,6 +1220,9 @@ pub fn claim(
     }
     let mut reenumerated = false;
     let mut index = 0;
+    // The first replica that selection had to pass because its state is human-needed. It is only
+    // reported when nothing usable or creatable remains (or `prefer` named it).
+    let mut retained_candidate: Option<(u64, Retention)> = None;
     while index < candidates.len() {
         let candidate = candidates[index].clone();
         let id = candidate.id;
@@ -1002,6 +1244,16 @@ pub fn claim(
                 index = 0;
                 continue;
             }
+            CandidateLock::Retained(cause) => {
+                if request.prefer == Some(id) {
+                    return Err(recovery_required_retained(workspace, id, &cause));
+                }
+                if retained_candidate.is_none() {
+                    retained_candidate = Some((id, cause));
+                }
+                index += 1;
+                continue;
+            }
             CandidateLock::Locked(file, replica, loaded) => (file, replica, loaded),
         };
         if id == 0 {
@@ -1016,16 +1268,38 @@ pub fn claim(
                 continue;
             }
         } else if !loaded {
-            // A candidate that failed to load is a failed materialization. Wipe it directly: a
-            // valid `applying` journal belongs to the damaged state and must not be resumed on an
-            // empty placeholder.
+            // A candidate that failed to load may still hold a journal or unloadable authoritative
+            // state. Retain it; only a never-committed materialization is wiped.
+            if let Some(cause) = retained(&replica.state) {
+                drop(file);
+                if request.prefer == Some(id) {
+                    return Err(recovery_required_retained(workspace, id, &cause));
+                }
+                if retained_candidate.is_none() {
+                    retained_candidate = Some((id, cause));
+                }
+                index += 1;
+                continue;
+            }
             if let Err(error) = wipe_replica(workspace, &mut replica) {
                 drop(file);
                 return Err(PoolError::from_message(error));
             }
         } else if let Err(error) = heal_derived(workspace, &mut replica) {
             drop(file);
-            return Err(PoolError::from_message(error));
+            match error {
+                HealFailure::Retained(cause) => {
+                    if request.prefer == Some(id) {
+                        return Err(recovery_required_retained(workspace, id, &cause));
+                    }
+                    if retained_candidate.is_none() {
+                        retained_candidate = Some((id, cause));
+                    }
+                    index += 1;
+                    continue;
+                }
+                HealFailure::Fatal(error) => return Err(error),
+            }
         }
         let mut verified = false;
         if request.verify {
@@ -1055,6 +1329,9 @@ pub fn claim(
     if !request.create_derived {
         if c0_stale {
             return Err(recovery_required_zero());
+        }
+        if let Some((id, cause)) = retained_candidate {
+            return Err(recovery_required_retained(workspace, id, &cause));
         }
         let current_holders = holders(workspace, max);
         return Err(PoolError::new(
@@ -1091,7 +1368,7 @@ pub fn claim(
         };
         let mut verified = false;
         if request.verify {
-            sync::verify_and_repair(&mut replica).map_err(PoolError::other)?;
+            sync::verify_and_repair(&mut replica).map_err(PoolError::from_message)?;
             verified = true;
         }
         let claim_id = unique("claim");
@@ -1115,6 +1392,11 @@ pub fn claim(
     if c0_stale {
         // No derived replica was available or creatable. Recovery is the actionable cause.
         return Err(recovery_required_zero());
+    }
+    if let Some((id, cause)) = retained_candidate {
+        // Retained replicas keep their slots, so a full pool with a human-needed replica reports
+        // why it cannot serve instead of claiming exhaustion.
+        return Err(recovery_required_retained(workspace, id, &cause));
     }
     let current_holders = holders(workspace, max);
     Err(PoolError::new(
@@ -1255,6 +1537,11 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             if id == 0 {
                 continue;
             }
+            // A journal or unloadable authoritative state is retained. Eviction would delete the
+            // only record of an interrupted transaction; the replica keeps its slot instead.
+            if retained(&entry.path()).is_some() {
+                continue;
+            }
             let meta = read_meta(workspace, id);
             let last_used = meta
                 .last_used_at
@@ -1268,6 +1555,10 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                 continue;
             };
             // Re-read after the non-blocking lock: a release may have refreshed idleness.
+            if retained(&entry.path()).is_some() {
+                drop(lock);
+                continue;
+            }
             let meta = read_meta(workspace, id);
             let last_used = meta
                 .last_used_at
@@ -1347,6 +1638,9 @@ pub struct ReplicaInfo {
     pub last_used_at: u64,
     #[serde(skip_serializing_if = "Option::is_none", rename = "journalPhase")]
     pub journal_phase: Option<String>,
+    /// Why this replica is retained from wiping/eviction. A human must resolve it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Retention>,
     pub entries: usize,
 }
 
@@ -1399,6 +1693,7 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
         last_owner: meta.last_owner,
         last_used_at: meta.last_used_at.unwrap_or(0),
         journal_phase: phase,
+        recovery: retained(&state),
         entries: 0,
     })
     .map(|mut info| {
@@ -1673,6 +1968,128 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_replica_with_a_journal_is_not_evicted() {
+        let base = temp("evict-journal");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
+        let derived = claim(&ws, &request("owner-2"), idle_policy(3, 60_000)).unwrap();
+        assert_eq!(derived.replica_id, 1);
+        let root1 = workspace::replica_root(&ws.root, 1);
+        let state1 = workspace::replica_state(&ws.state, 1);
+        drop(derived);
+        drop(zero);
+        fs::write(root1.join("precious"), b"half-applied").unwrap();
+        fs::write(
+            state1.join("journal.json"),
+            json!({"txnId":"t","phase":"applying","workspace":ws.id}).to_string(),
+        )
+        .unwrap();
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 0);
+        assert!(state1.exists(), "a journal retains the state slot");
+        assert!(root1.join("precious").exists(), "the tree is untouched");
+        assert!(state1.join("journal.json").exists());
+    }
+
+    #[test]
+    fn a_missing_state_without_a_journal_is_a_fresh_materialization() {
+        let base = temp("claim-missing-state");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
+        fs::remove_file(state1.join("state.json")).unwrap();
+        fs::remove_file(state1.join("manifest.json")).unwrap();
+        fs::write(root1.join("stale"), b"old tree").unwrap();
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(claimed.generation, 0);
+        assert!(
+            !root1.join("stale").exists(),
+            "a never-committed materialization is wiped and starts empty"
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_newer_journal_is_state_too_new_and_retained() {
+        let base = temp("claim-too-new");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(root1.join("keep"), b"keep").unwrap();
+        fs::write(
+            state1.join("journal.json"),
+            json!({"schema":3,"txnId":"t","phase":"applying","workspace":ws.id}).to_string(),
+        )
+        .unwrap();
+        let mut prefer = request("victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        let data = error.data.unwrap();
+        assert_eq!(data["replicaId"], 1);
+        assert_eq!(data["cause"]["code"], "STATE_TOO_NEW");
+        assert_eq!(data["statePath"], state1.to_string_lossy().to_string());
+        assert_eq!(data["rootPath"], root1.to_string_lossy().to_string());
+        assert!(state1.join("journal.json").exists());
+        assert!(root1.join("keep").exists());
+    }
+
+    #[test]
+    fn a_claim_skips_a_retained_candidate_and_uses_the_next_one() {
+        let base = temp("claim-skip-retained");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(
+            state1.join("journal.json"),
+            json!({"txnId":"t","phase":"applying","workspace":ws.id}).to_string(),
+        )
+        .unwrap();
+        fs::write(root1.join("keep"), b"keep").unwrap();
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(
+            claimed.replica_id, 0,
+            "a retained derived replica is skipped without being wiped"
+        );
+        assert!(state1.join("journal.json").exists());
+        assert!(root1.join("keep").exists());
+        drop(claimed);
+    }
+
+    #[test]
+    fn a_full_pool_with_a_retained_replica_reports_recovery_not_exhaustion() {
+        let base = temp("claim-retained-full");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, _root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(
+            state1.join("journal.json"),
+            json!({"txnId":"t","phase":"applying","workspace":ws.id}).to_string(),
+        )
+        .unwrap();
+        let zero = claim(&ws, &request("holder"), load_policy(&ws)).unwrap();
+        assert_eq!(zero.replica_id, 0);
+        let mut full = request("victim");
+        full.max_replicas = Some(2);
+        full.create_derived = false;
+        let error = claim(&ws, &full, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.unwrap()["replicaId"], 1);
+        drop(zero);
+    }
+
+    #[test]
     fn candidate_acquire_does_not_recreate_a_swept_replica() {
         let base = temp("candidate-acquire");
         let ws = workspace(&base);
@@ -1806,7 +2223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_derived_state_is_wiped_and_claimed() {
+    fn a_corrupt_derived_state_is_retained_and_another_replica_is_claimed() {
         let base = temp("claim-corrupt-derived");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
@@ -1818,12 +2235,16 @@ mod tests {
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
         assert_eq!(zero.replica_id, 0);
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(
+            claimed.replica_id, 2,
+            "a retained replica keeps its slot and selection creates a fresh one"
+        );
         assert_eq!(claimed.generation, 0);
         assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
-        assert!(
-            !state1.join("state.json").exists(),
-            "a corrupt materialization is wiped, not trusted"
+        assert_eq!(
+            fs::read(state1.join("state.json")).unwrap(),
+            b"junk",
+            "unloadable authoritative state is retained, never wiped"
         );
         drop(claimed);
         drop(zero);
@@ -1896,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn a_state_json_directory_is_wiped_and_claimed() {
+    fn a_state_json_directory_is_retained_and_another_replica_is_claimed() {
         let base = temp("claim-state-dir");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
@@ -1908,19 +2329,22 @@ mod tests {
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
         assert_eq!(zero.replica_id, 0);
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(
+            claimed.replica_id, 2,
+            "a retained replica keeps its slot and is never wiped"
+        );
         assert_eq!(claimed.generation, 0);
         assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
         assert!(
-            !state1.join("state.json").exists(),
-            "a state.json directory is wiped, not reported as INTERNAL"
+            state1.join("state.json").is_dir(),
+            "a state.json directory is unloadable state, not damage to wipe"
         );
         drop(claimed);
         drop(zero);
     }
 
     #[test]
-    fn a_corrupt_manifest_with_an_applying_journal_is_wiped_not_recovered() {
+    fn a_corrupt_manifest_with_an_applying_journal_is_retained_not_recovered() {
         let base = temp("claim-applying-journal");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
@@ -1944,15 +2368,21 @@ mod tests {
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
         assert_eq!(zero.replica_id, 0);
         let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-        assert_eq!(claimed.replica_id, 1);
+        assert_eq!(
+            claimed.replica_id, 2,
+            "a retained replica keeps its slot and is never wiped"
+        );
         assert_eq!(claimed.generation, 0);
         assert_eq!(claimed.manifest_digest, Manifest::empty().digest);
-        assert!(
-            !state1.join("state.json").exists(),
-            "a load-failed replica is wiped, not committed by journal recovery"
+        assert_eq!(
+            fs::read(state1.join("manifest.json")).unwrap(),
+            b"junk",
+            "the corrupted manifest is retained for a human"
         );
-        assert!(!state1.join("manifest.json").exists());
-        assert!(!state1.join("journal.json").exists());
+        assert!(
+            state1.join("journal.json").exists(),
+            "the pre-0.13 journal is retained"
+        );
         drop(claimed);
         drop(zero);
     }
@@ -2150,7 +2580,7 @@ mod tests {
     }
 
     #[test]
-    fn heal_still_wipes_corrupt_authoritative_derived_state() {
+    fn heal_retains_corrupt_authoritative_derived_state() {
         let base = temp("heal-corrupt");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
@@ -2177,11 +2607,15 @@ mod tests {
             policy: None,
             root_identity: None,
         };
-        heal_derived(&ws, &mut replica).unwrap();
+        match heal_derived(&ws, &mut replica) {
+            Err(HealFailure::Retained(cause)) => assert_eq!(cause.code, "STORE_CORRUPT"),
+            other => panic!("corrupt authoritative state must be retained: {other:?}"),
+        }
         assert!(
-            !root1.join("gone.tmp").exists(),
-            "authoritative corruption still wipes"
+            root1.join("gone.tmp").exists(),
+            "retained authoritative corruption leaves the tree untouched"
         );
+        assert!(state1.join("state.json").exists());
     }
 
     #[test]

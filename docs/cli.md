@@ -129,7 +129,7 @@ failing status.
 | 3 | configuration error |
 | 4 | transport or protocol error (SSH, handshake, host key, capability) |
 | 5 | lease busy or recovery required |
-| 6 | replica state: generation mismatch, plan mismatch, blob, recovery, `STATE_TOO_OLD`, internal agent error; also `fleet run --sync plan` when changes are pending |
+| 6 | replica state: generation mismatch, plan mismatch, blob, recovery, `STATE_TOO_OLD`, `STATE_TOO_NEW`, internal agent error; also `fleet run --sync plan` when changes are pending |
 
 ## Sync
 

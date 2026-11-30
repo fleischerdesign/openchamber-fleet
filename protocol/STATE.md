@@ -164,10 +164,12 @@ Derived healing under a fresh claim:
 
 | Found | Action |
 |---|---|
-| no committed `state.json`/`manifest.json` | wipe the tree and start empty |
-| journal before `applying` | discard the journal, keep the committed generation |
-| journal `applying` | resume forward; on failure wipe and start empty |
+| any journal (any schema, readable or not) | retained: `STATE_TOO_OLD`, `STATE_TOO_NEW`, `STORE_CORRUPT` or `RECOVERY_REQUIRED`; never wiped |
+| no committed `state.json`/`manifest.json`, and no journal | wipe the tree and start empty |
+| journal before `applying` (current schema) | discard the journal, keep the committed generation |
+| journal `applying` | resume forward; a blocked removal, root mismatch, missing blob or unloadable journal retains it |
 | committed state, no journal | use the replica as-is |
+| `state.json`/`manifest.json` exists but does not load | retained; never wiped |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
 Crash windows:

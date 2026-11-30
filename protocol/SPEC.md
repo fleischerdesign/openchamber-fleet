@@ -267,7 +267,8 @@ never created as an empty fallback. When every existing replica is held the erro
   returns `RECOVERY_REQUIRED` while replica 0 is stale. Manual `fleet_recover` remains the
   resolution for replica 0. Derived replicas heal on claim: a journal before `applying` is
   discarded, an `applying` journal resumes forward, and a materialization that never committed is
-  wiped and starts empty. A failed derived heal wipes the replica.
+  wiped and starts empty. Any journal or unloadable authoritative state retains the replica
+  (§7.7); a claim that cannot heal it moves to the next candidate.
 - `verify:true` runs the drift verification of §7.7 during the claim and returns `verified:true` on
   success. `exec.start` and the no-op `sync.begin` path verify at the point of use, so a sync that
   follows a claim does not pay twice.
@@ -731,20 +732,31 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 - `sync.recover {txnId, claimId|leaseId}` completes an apply that was interrupted; the apply is
   idempotent and uses the journal's grant. A recovery lock is allowed only while replica 0 has a
   journal and is bound to its `txnId`.
-- A pre-0.13 journal (no `schema:2` or no `matcherDigest`) is `STATE_TOO_OLD` on open/recover. It is
-  never resumed, wiped or deleted; finish or abort it with 0.12, or remove the workspace state and
-  re-adopt deliberately.
+- A pre-0.13 journal (no `schema:2` or no `matcherDigest`) is `STATE_TOO_OLD` on open/recover. A
+  journal with a schema newer than 2 is `STATE_TOO_NEW`. Neither is resumed, wiped or evicted;
+  finish or abort a pre-0.13 journal with 0.12, upgrade the agent for a newer one, or remove the
+  workspace state and re-adopt deliberately.
+- A derived replica is retained when any `journal.json` exists (any schema, readable or not) or
+  when `state.json`/`manifest.json` exists but does not load. Healing and the idle sweep never
+  delete retained state; a current-schema journal that never reached `applying` may still be
+  discarded. Selection skips a retained replica without wiping it, keeps its slot against
+  `maxReplicas`, and reports `RECOVERY_REQUIRED` with
+  `data:{replicaId,cause:{code,message,data},statePath,rootPath}` when nothing usable or creatable
+  remains, or when `prefer` names it. `replica.list` reports `recovery:{code}` for it.
 - Replica 0 with a stale journal is skipped by pool claims; derived replicas remain usable.
   `prefer:0`, a pool limited to replica 0, or no usable alternative after selection/creation/
   eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The recovery lock also claims
   replica 0 and is accepted only while its journal exists. A derived replica heals under its new
   claim: discard a current-schema journal before `applying`, resume an `applying` journal forward,
   wipe a never-committed materialization. A missing, stale or corrupt
-  stat cache is derived data and is kept for verification to rebuild. If an authoritative
-  state/manifest is unloadable or a current-schema journal cannot be resumed, the derived replica
-  is wiped and starts empty. A root identity mismatch, a pre-0.13 journal and a blocked mandatory
-  removal are not damage: the claim/commit path returns `ROOT_MISMATCH`, `STATE_TOO_OLD` or a
-  recoverable `PLAN_MISMATCH` and never wipes the state or the journal.
+  stat cache is derived data and is kept for verification to rebuild. A never-committed
+  materialization (no journal, no state) is wiped and starts empty. Any journal (any schema,
+  readable or not) or `state.json`/`manifest.json` that exists but does not load retains the
+  replica: it is never wiped by healing or evicted, and its slot counts against `maxReplicas`. If
+  nothing usable or creatable remains the claim returns `RECOVERY_REQUIRED` with
+  `data:{replicaId,cause:{code,message,data},statePath,rootPath}`. A root identity mismatch, a
+  pre-0.13 or newer journal and a blocked mandatory removal are not damage and never wipe the state
+  or the journal.
 
 ### 7.7.1 Drift verification
 
@@ -829,7 +841,8 @@ Codes: `INVALID_FRAME`, `INVALID_REQUEST`, `NOT_INITIALIZED`, `UNSUPPORTED_PROTO
 `LEASE_MISMATCH`, `LEASE_EXPIRED`, `PATH_UNSAFE`, `UNSUPPORTED_METADATA`, `PLAN_MISMATCH`,
 `BLOB_MISSING`, `BLOB_CORRUPT`, `DISK_FULL`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`,
 `OPERATION_UNKNOWN`, `CANCELLED`, `INTERNAL`, `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`,
-`MANIFEST_MISMATCH`, `STORE_CORRUPT`, `OWNERSHIP_REQUIRED`, `NAME_COLLISION`, `ROOT_MISMATCH`.
+`MANIFEST_MISMATCH`, `STORE_CORRUPT`, `OWNERSHIP_REQUIRED`, `NAME_COLLISION`, `ROOT_MISMATCH`,
+`STATE_TOO_OLD`, `STATE_TOO_NEW`.
 
 Structured details are additive and ignored by old clients:
 `REPLICA_POOL_EXHAUSTED` carries `{holders:[{replicaId,owner,operationId,since}],maxReplicas}`,
