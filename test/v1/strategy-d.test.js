@@ -442,7 +442,12 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
           prefer: 1,
           createDerived: false,
         }),
-        (error) => error.code === 'PLAN_MISMATCH',
+        (error) => {
+          assert.equal(error.code, 'RECOVERY_REQUIRED');
+          assert.equal(error.details.cause.code, 'PLAN_MISMATCH');
+          assert.equal(error.details.replicaId, 1);
+          return true;
+        },
       );
     } finally {
       fresh.close();

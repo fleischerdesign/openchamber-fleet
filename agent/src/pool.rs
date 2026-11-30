@@ -44,11 +44,6 @@ impl Retention {
         }
     }
 
-    fn with_data(mut self, data: Value) -> Self {
-        self.data = Some(data);
-        self
-    }
-
     fn json(&self) -> Value {
         json!({"code": self.code, "message": self.message, "data": self.data})
     }

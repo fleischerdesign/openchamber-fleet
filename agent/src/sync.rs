@@ -397,6 +397,9 @@ pub struct PlanResult {
     pub ownership: Vec<OwnershipEntry>,
     pub ownership_digest: String,
     pub ownership_required: bool,
+    /// Desired paths whose disk type differs. They are planned work applied by the delete pass, not
+    /// a refusal; reporting them makes a managed path that became a user file visible.
+    pub transitions: Vec<Transition>,
 }
 
 pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, SyncError> {
@@ -572,6 +575,7 @@ pub fn compute(
         ownership: scan.entries,
         ownership_digest: scan.digest,
         ownership_required: scan.required,
+        transitions: scan.transitions,
     })
 }
 
@@ -1055,6 +1059,9 @@ pub struct InvariantInput<'a> {
     pub policy: &'a crate::model::CompiledPolicy,
     pub ownership: &'a [OwnershipEntry],
     pub retained: &'a [RetainedEntry],
+    /// Frozen journal identity for a commit/resume. Verify-only ignores it and builds a fresh
+    /// snapshot from the lstat it is about to decide on.
+    pub pre: &'a [PreState],
     pub mtime_watermark: &'a mut i64,
     pub mode: InvariantMode,
 }
@@ -1066,6 +1073,7 @@ pub fn establish_invariant(
 ) -> Result<Vec<SweepSkip>, SyncError> {
     match input.mode {
         InvariantMode::VerifyOnly => {
+            let pre = capture_pre(replica, &[], input.transitions, input.ownership);
             let skipped = run_engine(
                 replica,
                 input.desired,
@@ -1074,6 +1082,7 @@ pub fn establish_invariant(
                 input.policy,
                 input.ownership,
                 input.retained,
+                &pre,
                 input.mtime_watermark,
             )?;
             verify_and_repair_manifest(replica, input.desired)
@@ -1089,6 +1098,7 @@ pub fn establish_invariant(
                 input.policy,
                 input.ownership,
                 input.retained,
+                input.pre,
                 input.mtime_watermark,
             )?;
             if !input.changes.is_empty() || !input.transitions.is_empty() {
@@ -1139,6 +1149,7 @@ fn finish(
             policy: &policy,
             ownership: &record.ownership,
             retained: &record.retained,
+            pre: &record.pre,
             mtime_watermark: &mut mtime_watermark,
             mode: InvariantMode::Commit,
         },
@@ -1228,7 +1239,7 @@ fn repair_drift(
             continue;
         };
         if entry.is_dir() {
-            apply_directory(replica, entry)?;
+            apply_directory(replica, entry).map_err(WriteFailure::into_message)?;
             continue;
         }
         if let Some(digest) = &entry.digest {
@@ -1237,7 +1248,7 @@ fn repair_drift(
             }
         }
         if entry.is_symlink() {
-            write_symlink(replica, entry)?;
+            write_symlink(replica, entry).map_err(WriteFailure::into_message)?;
         } else {
             let digest = entry
                 .digest
@@ -1249,7 +1260,8 @@ fn repair_drift(
                 digest,
                 desired_mode(&entry.mode, 0o644),
                 mtime_watermark,
-            )?;
+            )
+            .map_err(WriteFailure::into_message)?;
         }
     }
     Ok(())
@@ -1258,6 +1270,7 @@ fn repair_drift(
 /// Verify a replica's managed tree against its stat cache. A mismatch is repaired from the store,
 /// never silently accepted. Returns how many paths were repaired. The root identity is checked
 /// first: a replaced root must fail before a point of use writes or repairs.
+#[allow(dead_code)]
 pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
     let manifest = replica.manifest.clone();
     verify_and_repair_manifest(replica, &manifest)
@@ -1351,6 +1364,7 @@ pub fn establish_verify_only(
             policy: &compiled,
             ownership,
             retained,
+            pre: &[],
             mtime_watermark: &mut mtime_watermark,
             mode: InvariantMode::VerifyOnly,
         },
@@ -1403,7 +1417,7 @@ pub fn establish_for_exec(
     establish_verify_only(replica, policy, &scan.entries, &scan.retained, &manifest)
 }
 
-fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), String> {
+fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), WriteFailure> {
     ensure_dir_no_follow(&replica.root, &entry.path)?;
     let target = safe_join(&replica.root, &entry.path)?;
     let desired = desired_mode(&entry.mode, 0o755);
@@ -1416,19 +1430,17 @@ fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), String> {
     Ok(())
 }
 
-fn write_symlink(replica: &Replica, entry: &Entry) -> Result<(), String> {
+fn write_symlink(replica: &Replica, entry: &Entry) -> Result<(), WriteFailure> {
     let target = safe_join(&replica.root, &entry.path)?;
     if let Ok(metadata) = fs::symlink_metadata(&target) {
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            return Err(format!(
-                "UNSUPPORTED_METADATA {} refuses to replace a real directory",
-                entry.path
-            ));
+            return Err(WriteFailure::blocked(&entry.path, "replaced"));
         }
         fs::remove_file(&target).map_err(io_message)?;
     }
     let link = entry.link.clone().unwrap_or_default();
-    std::os::unix::fs::symlink(&link, &target).map_err(io_message)
+    std::os::unix::fs::symlink(&link, &target).map_err(io_message)?;
+    Ok(())
 }
 
 fn disk_type(metadata: &fs::Metadata) -> &'static str {
@@ -1494,14 +1506,36 @@ fn derive_transitions(root: &Path, desired: &Manifest) -> Result<Vec<Transition>
     Ok(transitions)
 }
 
-#[derive(Default, Clone)]
-struct DeleteTarget {
-    /// `Some(desired type)` for a type transition; `None` for a plain delete.
-    transition: Option<String>,
-    /// An ownership entry. Its identity guard is a TOCTOU check, not an ownership key.
-    ownership: bool,
-    overwrite: bool,
-    identity: Option<(u64, u64)>,
+/// How resume must treat one planned path. The class comes from the journal's change, transition
+/// and ownership sets, never from the current disk type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathClass {
+    /// A change `add` whose path had no object at commit.
+    Add,
+    /// A plain content/mode update of a path that existed at commit.
+    Update,
+    /// A planned type change of a path that existed at commit.
+    Transition,
+    /// A granted overwrite of a foreign file or symlink.
+    OverwriteFile,
+    /// A granted overwrite of a foreign directory by a directory.
+    OverwriteDir,
+    /// A directory this transaction creates (a new path, or a mode update).
+    CreateDir,
+    /// A managed path removed because it left the manifest.
+    ManagedDelete,
+    /// A foreign path deleted by the sweep.
+    SweepDelete,
+}
+
+impl PathClass {
+    fn deletes(self) -> bool {
+        matches!(self, Self::ManagedDelete | Self::SweepDelete)
+    }
+
+    fn must_hold(self) -> bool {
+        !self.deletes()
+    }
 }
 
 fn blocked(path: &str, reason: &str) -> SyncError {
@@ -1510,6 +1544,45 @@ fn blocked(path: &str, reason: &str) -> SyncError {
         format!("{path} is blocked by a third party after the plan; move it away and recover"),
         json!({"path": path, "reason": reason, "recoverable": true}),
     )
+}
+
+/// A failure from the small write helpers. `Blocked` is a path-level refusal that keeps the
+/// journal; `Message` is any other typed failure (`BLOB_MISSING`, I/O).
+#[derive(Debug)]
+enum WriteFailure {
+    Blocked { path: String, reason: &'static str },
+    Message(String),
+}
+
+impl WriteFailure {
+    fn blocked(path: impl Into<String>, reason: &'static str) -> Self {
+        Self::Blocked {
+            path: path.into(),
+            reason,
+        }
+    }
+
+    fn into_sync_error(self) -> SyncError {
+        match self {
+            Self::Blocked { path, reason } => blocked(&path, reason),
+            Self::Message(message) => SyncError::from(message),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Blocked { path, reason } => {
+                format!("PATH_UNSAFE {path} cannot be used ({reason})")
+            }
+            Self::Message(message) => message,
+        }
+    }
+}
+
+impl From<String> for WriteFailure {
+    fn from(value: String) -> Self {
+        Self::Message(value)
+    }
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -1543,12 +1616,92 @@ fn disk_equals_desired(entry: &Entry, metadata: &fs::Metadata, path: &Path) -> b
     }
 }
 
+/// The directory check from the resume table.
+///
+/// A directory is acceptable only when it is a real directory on the root's device, its `pre`
+/// identity matches when the journal recorded a directory, and every child is planned work: a
+/// desired path (or an implied parent of one), a delete change, an ownership path, a retained path,
+/// excluded by the journal's policy, or one of Fleet's own temporary/probe names.
+#[allow(clippy::too_many_arguments)]
+fn directory_check(
+    replica: &Replica,
+    path: &str,
+    pre: Option<&PreState>,
+    desired: &BTreeMap<&str, &Entry>,
+    changes: &BTreeMap<&str, &Change>,
+    ownership: &BTreeMap<&str, &OwnershipEntry>,
+    retained: &BTreeMap<&str, &RetainedEntry>,
+    policy: &crate::model::CompiledPolicy,
+    reason: &'static str,
+) -> Result<(), SyncError> {
+    let absolute = safe_join(&replica.root, path)?;
+    let metadata = fs::symlink_metadata(&absolute).map_err(io_message)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(blocked(path, reason));
+    }
+    let root_metadata = fs::metadata(&replica.root).map_err(io_message)?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != root_metadata.dev() {
+            return Err(blocked(path, "mount"));
+        }
+        if let Some(pre) = pre {
+            if pre.kind == "dir" && (pre.dev != metadata.dev() || pre.ino != metadata.ino()) {
+                return Err(blocked(path, "replaced"));
+            }
+        }
+    }
+    let allowed_prefix = |candidate: &str| {
+        desired.keys().any(|planned| {
+            *planned == candidate
+                || planned
+                    .strip_prefix(candidate)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) || changes.keys().any(|planned| {
+            *planned == candidate
+                || planned
+                    .strip_prefix(candidate)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) || ownership.keys().any(|planned| {
+            *planned == candidate
+                || planned
+                    .strip_prefix(candidate)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) || retained.keys().any(|planned| {
+            *planned == candidate
+                || planned
+                    .strip_prefix(candidate)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    for child in fs::read_dir(&absolute).map_err(io_message)? {
+        let child = child.map_err(io_message)?;
+        let name = child.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(blocked(path, reason));
+        };
+        if name.starts_with(".fleet-tmp-") || name.starts_with(".fleet-probe-") {
+            continue;
+        }
+        let relative = if path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{path}/{name}")
+        };
+        let is_dir = child.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if policy.is_excluded(&relative, is_dir) || allowed_prefix(&relative) {
+            continue;
+        }
+        return Err(blocked(&relative, reason));
+    }
+    Ok(())
+}
+
 /// One engine for a commit apply, a verify-only repair and a finish repair.
 ///
 /// Order: the delete set (deepest first, children before parents), directories parents-first,
-/// writes, then verify. `apply` executes the planned delete set only and makes no new refusal
-/// decision: a mandatory delete whose target was replaced returns a recoverable `PLAN_MISMATCH`
-/// and keeps the journal.
+/// writes. Every decision comes from the journal's `pre` identity and class table; the disk is
+/// only lstat'ed, never rescanned for a new plan.
 #[allow(clippy::too_many_arguments)]
 fn run_engine(
     replica: &Replica,
@@ -1558,6 +1711,7 @@ fn run_engine(
     policy: &crate::model::CompiledPolicy,
     ownership: &[OwnershipEntry],
     retained: &[RetainedEntry],
+    pre: &[PreState],
     mtime_watermark: &mut i64,
 ) -> Result<Vec<SweepSkip>, SyncError> {
     let desired_map: BTreeMap<&str, &Entry> = desired
@@ -1565,26 +1719,64 @@ fn run_engine(
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
-    fault("before-delete")?;
-
-    let mut targets: BTreeMap<&str, DeleteTarget> = BTreeMap::new();
-    for change in changes.iter().filter(|change| change.action == "delete") {
-        targets.entry(change.path.as_str()).or_default();
-    }
-    for transition in transitions {
-        let target = targets.entry(transition.path.as_str()).or_default();
-        target.transition = Some(transition.kind.clone());
+    let change_map: BTreeMap<&str, &Change> = changes
+        .iter()
+        .map(|change| (change.path.as_str(), change))
+        .collect();
+    let ownership_map: BTreeMap<&str, &OwnershipEntry> = ownership
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let retained_map: BTreeMap<&str, &RetainedEntry> = retained
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let pre_map: BTreeMap<&str, &PreState> = pre
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    // Classes come from the journal. Ownership and transitions override a plain change; a
+    // transition overrides an ownership overwrite because it describes the old type.
+    let mut classes: BTreeMap<&str, PathClass> = BTreeMap::new();
+    for change in changes {
+        let desired_dir = desired_map
+            .get(change.path.as_str())
+            .is_some_and(|entry| entry.is_dir());
+        let class = match change.action.as_str() {
+            "delete" => PathClass::ManagedDelete,
+            "add" => {
+                if desired_dir {
+                    PathClass::CreateDir
+                } else {
+                    PathClass::Add
+                }
+            }
+            _ => {
+                if desired_dir {
+                    PathClass::CreateDir
+                } else {
+                    PathClass::Update
+                }
+            }
+        };
+        classes.insert(change.path.as_str(), class);
     }
     for entry in ownership {
-        let target = targets.entry(entry.path.as_str()).or_default();
-        target.ownership = true;
-        target.overwrite = entry.action == "overwrite";
-        if entry.dev != 0 || entry.ino != 0 {
-            target.identity = Some((entry.dev, entry.ino));
-        }
+        let desired_dir = desired_map
+            .get(entry.path.as_str())
+            .is_some_and(|entry| entry.is_dir());
+        let class = match entry.action.as_str() {
+            "delete" => PathClass::SweepDelete,
+            _ if desired_dir => PathClass::OverwriteDir,
+            _ => PathClass::OverwriteFile,
+        };
+        classes.insert(entry.path.as_str(), class);
     }
-    let mut ordered: Vec<(&str, DeleteTarget)> = targets.into_iter().collect();
-    ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
+    for transition in transitions {
+        classes.insert(transition.path.as_str(), PathClass::Transition);
+    }
+    fault("before-delete")?;
+
     let mut skipped: Vec<SweepSkip> = retained
         .iter()
         .map(|entry| SweepSkip {
@@ -1592,19 +1784,19 @@ fn run_engine(
             reason: entry.reason.clone(),
         })
         .collect();
-    let root_metadata = fs::metadata(&replica.root).map_err(io_message)?;
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
-        root_metadata.dev()
+        fs::metadata(&replica.root).map_err(io_message)?.dev()
     };
+    let mut ordered: Vec<(&str, PathClass)> = classes.iter().map(|(p, c)| (*p, *c)).collect();
+    ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
     let mut done: HashSet<String> = HashSet::new();
-    for (path, target) in ordered {
-        let optional = target.ownership && !target.overwrite && target.transition.is_none();
+    for (path, class) in ordered {
+        let pre = pre_map.get(path).copied();
         let metadata = match inspect_path(&replica.root, path) {
-            // The path cannot be found without following links: already done.
             Ok(LeafState::Absent) => continue,
             Ok(LeafState::Present(metadata)) => metadata,
-            Err(_error) if optional => {
+            Err(_) if class.deletes() => {
                 skipped.push(SweepSkip {
                     path: path.to_string(),
                     reason: "changed".into(),
@@ -1613,114 +1805,128 @@ fn run_engine(
             }
             Err(error) => return Err(error.into()),
         };
-        let absolute = match safe_join(&replica.root, path) {
-            Ok(path) => path,
-            Err(_) if optional => {
-                skipped.push(SweepSkip {
-                    path: path.to_string(),
-                    reason: "changed".into(),
-                });
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        use std::os::unix::fs::MetadataExt;
-        if metadata.dev() != root_dev {
-            if target.transition.is_some() || target.overwrite {
-                return Err(blocked(path, "mount"));
-            }
-            skipped.push(SweepSkip {
-                path: path.to_string(),
-                reason: "mount".into(),
-            });
-            continue;
-        }
-        if let Some(desired_kind) = &target.transition {
-            if disk_type(&metadata) == desired_kind {
-                // Never delete what Fleet just wrote.
-                continue;
-            }
-            // A type change on a real directory is a delete of that directory; directory-over-
-            // directory is not a transition.
-        }
-        // A directory-over-directory overwrite is never deleted; its identity is the children's,
-        // each guarded by its own entry.
-        let desired_entry = desired_map.get(path).copied();
-        if target.overwrite
-            && desired_entry.is_some_and(Entry::is_dir)
-            && metadata.is_dir()
-            && !metadata.file_type().is_symlink()
+        let absolute = safe_join(&replica.root, path)?;
         {
-            done.insert(path.to_string());
-            continue;
+            use std::os::unix::fs::MetadataExt;
+            if metadata.dev() != root_dev {
+                if class.must_hold() {
+                    return Err(blocked(path, "mount"));
+                }
+                skipped.push(SweepSkip {
+                    path: path.to_string(),
+                    reason: "mount".into(),
+                });
+                continue;
+            }
         }
-        if let Some((dev, ino)) = target.identity {
-            if metadata.dev() != dev || metadata.ino() != ino {
-                let equal = desired_entry
-                    .is_some_and(|entry| disk_equals_desired(entry, &metadata, &absolute));
-                if equal {
+        let is_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
+        match class {
+            PathClass::ManagedDelete | PathClass::SweepDelete => {
+                // A delete pass removes only the object the journal recorded. Anything else is a
+                // third party's path now; a mandatory path never becomes skipped, and a path that
+                // must end absent is safely skipped as changed.
+                let Some(pre) = pre else {
+                    skipped.push(SweepSkip {
+                        path: path.to_string(),
+                        reason: "changed".into(),
+                    });
+                    continue;
+                };
+                if !pre.matches(&metadata) {
+                    skipped.push(SweepSkip {
+                        path: path.to_string(),
+                        reason: "changed".into(),
+                    });
+                    continue;
+                }
+                if is_dir {
+                    match fs::remove_dir(&absolute) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            let reason = match error.kind() {
+                                std::io::ErrorKind::DirectoryNotEmpty => "enotempty",
+                                std::io::ErrorKind::PermissionDenied => "eacces",
+                                _ => "changed",
+                            };
+                            skipped.push(SweepSkip {
+                                path: path.to_string(),
+                                reason: reason.into(),
+                            });
+                        }
+                    }
+                } else {
+                    match fs::remove_file(&absolute) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            let reason = match error.kind() {
+                                std::io::ErrorKind::PermissionDenied => "eacces",
+                                _ => "changed",
+                            };
+                            skipped.push(SweepSkip {
+                                path: path.to_string(),
+                                reason: reason.into(),
+                            });
+                        }
+                    }
+                }
+            }
+            PathClass::Transition => {
+                let desired_entry = desired_map.get(path).copied();
+                if desired_entry.is_some_and(Entry::is_dir) {
+                    // A transition to a directory is finished by the directory pass: Fleet may
+                    // already have created the directory before a crash. Its identity is checked
+                    // there; the old object is deleted here.
+                    if is_dir {
+                        continue;
+                    }
+                } else if desired_entry
+                    .is_some_and(|entry| disk_equals_desired(entry, &metadata, &absolute))
+                {
+                    // Fleet's own write is a new object with the desired content.
                     done.insert(path.to_string());
                     continue;
                 }
-                if target.overwrite {
-                    return Err(blocked(path, "replaced"));
+                match pre {
+                    Some(pre) if pre.matches(&metadata) => {
+                        if is_dir {
+                            fs::remove_dir(&absolute).map_err(|error| {
+                                blocked(
+                                    path,
+                                    match error.kind() {
+                                        std::io::ErrorKind::DirectoryNotEmpty => "enotempty",
+                                        std::io::ErrorKind::PermissionDenied => "eacces",
+                                        _ => "changed",
+                                    },
+                                )
+                            })?;
+                        } else {
+                            fs::remove_file(&absolute).map_err(|_| blocked(path, "changed"))?;
+                        }
+                    }
+                    _ => return Err(blocked(path, "replaced")),
                 }
-                if target.ownership && target.transition.is_none() {
-                    skipped.push(SweepSkip {
-                        path: path.to_string(),
-                        reason: "changed".into(),
-                    });
+            }
+            PathClass::OverwriteFile => {
+                let desired_entry = desired_map.get(path).copied();
+                if desired_entry
+                    .is_some_and(|entry| disk_equals_desired(entry, &metadata, &absolute))
+                {
+                    done.insert(path.to_string());
                     continue;
                 }
-                if target.transition.is_some() {
-                    return Err(blocked(path, "replaced"));
+                match pre {
+                    Some(pre) if pre.matches(&metadata) => {
+                        if is_dir {
+                            return Err(blocked(path, "replaced"));
+                        }
+                        fs::remove_file(&absolute).map_err(|_| blocked(path, "changed"))?;
+                    }
+                    _ => return Err(blocked(path, "replaced")),
                 }
             }
-        }
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            match fs::remove_dir(&absolute) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    let skipped_reason = match error.kind() {
-                        std::io::ErrorKind::DirectoryNotEmpty => Some("enotempty"),
-                        std::io::ErrorKind::PermissionDenied => Some("eacces"),
-                        _ => None,
-                    };
-                    if target.transition.is_some() || target.overwrite {
-                        return Err(blocked(path, skipped_reason.unwrap_or("enotempty")));
-                    }
-                    if target.ownership {
-                        skipped.push(SweepSkip {
-                            path: path.to_string(),
-                            reason: skipped_reason.unwrap_or("changed").into(),
-                        });
-                    } else if skipped_reason.is_none() {
-                        return Err(io_message(error).into());
-                    }
-                    // A managed delete with retained content stays; a later sync retries.
-                }
-            }
-        } else {
-            match fs::remove_file(&absolute) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) if target.transition.is_some() || target.overwrite => {
-                    return Err(blocked(
-                        path,
-                        match error.kind() {
-                            std::io::ErrorKind::PermissionDenied => "eacces",
-                            _ => "changed",
-                        },
-                    ));
-                }
-                Err(_error) if target.ownership => {
-                    skipped.push(SweepSkip {
-                        path: path.to_string(),
-                        reason: "changed".into(),
-                    });
-                }
-                Err(error) => return Err(io_message(error).into()),
+            PathClass::OverwriteDir | PathClass::CreateDir | PathClass::Add | PathClass::Update => {
             }
         }
     }
@@ -1737,12 +1943,80 @@ fn run_engine(
         if policy.is_excluded(&entry.path, true) {
             continue;
         }
-        apply_directory(replica, entry).map_err(SyncError::from)?;
+        let class = classes.get(entry.path.as_str()).copied();
+        let pre = pre_map.get(entry.path.as_str()).copied();
+        let absolute = safe_join(&replica.root, &entry.path)?;
+        match fs::symlink_metadata(&absolute) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                apply_directory(replica, entry).map_err(WriteFailure::into_sync_error)?;
+                continue;
+            }
+            Err(error) => return Err(SyncError::from(io_message(error))),
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    let reason = if class == Some(PathClass::CreateDir) && pre.is_none() {
+                        "appeared"
+                    } else {
+                        "replaced"
+                    };
+                    return Err(blocked(&entry.path, reason));
+                }
+                use std::os::unix::fs::MetadataExt;
+                // A planned path that must hold an entry and has no recorded identity cannot be
+                // proven to be Fleet's own object. Block instead of adopting a third party's
+                // directory on a journal from an earlier build.
+                if pre.is_none()
+                    && matches!(
+                        class,
+                        Some(PathClass::Update)
+                            | Some(PathClass::OverwriteDir)
+                            | Some(PathClass::Transition)
+                    )
+                {
+                    return Err(blocked(&entry.path, "replaced"));
+                }
+                if let Some(pre) = pre {
+                    if pre.kind == "dir" {
+                        if pre.dev != metadata.dev() || pre.ino != metadata.ino() {
+                            return Err(blocked(&entry.path, "replaced"));
+                        }
+                    } else if class != Some(PathClass::Transition) {
+                        // A pre non-directory can only legitimately become this directory through
+                        // a planned transition; anything else is a replacement.
+                        return Err(blocked(&entry.path, "replaced"));
+                    }
+                }
+                let check = matches!(
+                    class,
+                    Some(PathClass::OverwriteDir) | Some(PathClass::CreateDir)
+                ) || (class == Some(PathClass::Transition)
+                    && pre.is_some_and(|p| p.kind != "dir"));
+                if check {
+                    let reason = if class == Some(PathClass::CreateDir) && pre.is_none() {
+                        "appeared"
+                    } else {
+                        "replaced"
+                    };
+                    directory_check(
+                        replica,
+                        &entry.path,
+                        pre,
+                        &desired_map,
+                        &change_map,
+                        &ownership_map,
+                        &retained_map,
+                        policy,
+                        reason,
+                    )?;
+                }
+                apply_directory(replica, entry).map_err(WriteFailure::into_sync_error)?;
+            }
+        }
     }
 
     fault("after-directories")?;
-    // Writes: planned changes, type transitions and ownership overwrites. A path already known to
-    // equal the desired entry is not rewritten.
+    // Writes: planned adds/updates, type transitions and ownership overwrites. A path already known
+    // to equal the desired entry is not rewritten.
     let mut writes: BTreeMap<&str, ()> = BTreeMap::new();
     for change in changes.iter().filter(|change| change.action != "delete") {
         writes.insert(change.path.as_str(), ());
@@ -1766,8 +2040,30 @@ fn run_engine(
         if entry.is_dir() {
             continue;
         }
+        let absolute = safe_join(&replica.root, path)?;
+        let metadata = fs::symlink_metadata(&absolute);
+        match metadata {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SyncError::from(io_message(error))),
+            Ok(metadata) => {
+                if disk_equals_desired(entry, &metadata, &absolute) {
+                    continue;
+                }
+                let class = classes.get(path).copied().unwrap_or(PathClass::Update);
+                match class {
+                    PathClass::Add => return Err(blocked(path, "appeared")),
+                    PathClass::Update => match pre_map.get(path).copied() {
+                        Some(pre) if pre.matches(&metadata) => {}
+                        _ => return Err(blocked(path, "replaced")),
+                    },
+                    // A transition or overwrite deletes its planned old object in the delete pass.
+                    // Anything still present is not Fleet's new object.
+                    _ => return Err(blocked(path, "replaced")),
+                }
+            }
+        }
         if entry.is_symlink() {
-            write_symlink(replica, entry).map_err(SyncError::from)?;
+            write_symlink(replica, entry).map_err(WriteFailure::into_sync_error)?;
             continue;
         }
         let digest = entry
@@ -1781,7 +2077,7 @@ fn run_engine(
             desired_mode(&entry.mode, 0o644),
             mtime_watermark,
         )
-        .map_err(SyncError::from)?;
+        .map_err(WriteFailure::into_sync_error)?;
         if !wrote {
             wrote = true;
             fault("mid-writes")?;
@@ -1814,14 +2110,12 @@ fn write_file_from_blob(
     digest: &str,
     mode: u32,
     mtime_watermark: &mut i64,
-) -> Result<(), String> {
+) -> Result<(), WriteFailure> {
     ensure_parent(&replica.root, relative)?;
     let target = safe_join(&replica.root, relative)?;
     if let Ok(metadata) = fs::symlink_metadata(&target) {
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            return Err(format!(
-                "UNSUPPORTED_METADATA {relative} refuses to replace a real directory"
-            ));
+            return Err(WriteFailure::blocked(relative, "replaced"));
         }
     }
     let previous_mtime = fs::symlink_metadata(&target)
@@ -1907,7 +2201,7 @@ fn set_mtime_ns(path: &Path, nanos: i64) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_parent(root: &Path, relative: &str) -> Result<(), String> {
+fn ensure_parent(root: &Path, relative: &str) -> Result<(), WriteFailure> {
     let parent = match relative.rsplit_once('/') {
         Some((parent, _)) => parent,
         None => return Ok(()),
@@ -1915,14 +2209,22 @@ fn ensure_parent(root: &Path, relative: &str) -> Result<(), String> {
     ensure_dir_no_follow(root, parent)
 }
 
-fn ensure_dir_no_follow(root: &Path, relative: &str) -> Result<(), String> {
+fn ensure_dir_no_follow(root: &Path, relative: &str) -> Result<(), WriteFailure> {
     let mut current = root.to_path_buf();
+    let mut relative_so_far = String::new();
     for segment in relative.split('/') {
         current.push(segment);
+        if relative_so_far.is_empty() {
+            relative_so_far.push_str(segment);
+        } else {
+            relative_so_far.push('/');
+            relative_so_far.push_str(segment);
+        }
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(format!("PATH_UNSAFE {relative} traverses a non-directory"));
+                    // Return the offending ancestor, not the leaf the caller asked for.
+                    return Err(WriteFailure::blocked(&relative_so_far, "replaced"));
                 }
             }
             Err(_) => {
@@ -2092,6 +2394,82 @@ mod tests {
             digest: None,
             link: None,
         }
+    }
+
+    fn applying_record(desired: Vec<Entry>, changes: Vec<Change>) -> TxnRecord {
+        TxnRecord {
+            schema: SCHEMA,
+            txn_id: "txn-no-pre".into(),
+            workspace: "test".into(),
+            base_generation: 0,
+            phase: "applying".into(),
+            policy: Policy::default(),
+            matcher_digest: crate::model::matcher_digest_for(&[]).unwrap(),
+            claim_id: "claim".into(),
+            replica_id: 0,
+            source_manifest: None,
+            entries: desired,
+            seen: HashSet::new(),
+            plan_digest: None,
+            changes,
+            needed: Vec::new(),
+            ownership: Vec::new(),
+            ownership_digest: None,
+            ownership_required: false,
+            ownership_grant: None,
+            retained: Vec::new(),
+            transitions: Vec::new(),
+            pre: Vec::new(),
+            started_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_schema_two_journal_without_pre_skips_deletes_instead_of_deleting() {
+        let (root, state) = temp_workspace("no-pre-delete");
+        let mut replica = replica(&root, &state);
+        fs::write(root.join("gone"), b"managed").unwrap();
+        let mut record = applying_record(
+            Vec::new(),
+            vec![Change {
+                action: "delete".into(),
+                path: "gone".into(),
+            }],
+        );
+        let (generation, _, skipped) = resume(&mut record, &mut replica).unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(
+            skipped,
+            vec![SweepSkip {
+                path: "gone".into(),
+                reason: "changed".into()
+            }],
+            "a skipped delete is reported as changed"
+        );
+        assert_eq!(
+            fs::read(root.join("gone")).unwrap(),
+            b"managed",
+            "a journal without pre never deletes"
+        );
+    }
+
+    #[test]
+    fn a_schema_two_journal_without_pre_blocks_a_planned_write() {
+        let (root, state) = temp_workspace("no-pre-write");
+        let mut replica = replica(&root, &state);
+        fs::write(root.join("up"), b"old").unwrap();
+        let (entry, _) = file_entry("up", "new");
+        let mut record = applying_record(
+            vec![entry],
+            vec![Change {
+                action: "update".into(),
+                path: "up".into(),
+            }],
+        );
+        let error = resume(&mut record, &mut replica).unwrap_err();
+        assert_eq!(error.code, "PLAN_MISMATCH");
+        assert_eq!(error.data.as_ref().unwrap()["reason"], "replaced");
+        assert_eq!(fs::read(root.join("up")).unwrap(), b"old");
     }
 
     #[test]

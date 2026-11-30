@@ -35,12 +35,20 @@ Protocol 1.3 is a clean break.
   the engine. A pre-0.13 state file that still contains them is ignored when it loads.
 - `state.json` compatibility is data-only: a file without `origin`/`ownership` loads as adopted,
   and the next commit records the root identity. There is no conversion step.
-- Journal compatibility is refused. A journal without `schema:2` or without `matcherDigest` is
-  `STATE_TOO_OLD` on open/recover. It is never resumed, wiped or deleted. The agent reports the
-  workspace and the recovery hint: finish or abort with 0.12 before upgrading, or remove the
-  workspace state and re-adopt the root deliberately.
-- Derived replicas follow the same rule: a pre-0.13 journal, a root mismatch and a blocked
-  mandatory removal are errors, not damaged state, and are never wiped.
+- Journal compatibility is refused. A journal below `schema:2`, without `matcherDigest`, or above
+  `schema:2` is `STATE_TOO_OLD`/`STATE_TOO_NEW` on open/recover. It is never resumed, wiped or
+  deleted. The agent reports the workspace and the recovery hint: finish or abort a pre-0.13
+  journal with 0.12 before upgrading, upgrade the agent for a newer one, or remove the workspace
+  state and re-adopt the root deliberately.
+- A schema-2 journal carries `pre`, the object identity of every planned path at the `applying`
+  record. The field is additive and defaulted: a journal from an earlier unreleased 0.13 build has
+  no `pre` and resumes as "no recorded object" — it writes absent paths, finishes paths that
+  already equal the desired entry, blocks planned paths that must hold an entry, and skips
+  deletes. It never deletes on an unrecorded identity.
+- Derived replicas follow the same rule: a pre-0.13 or newer journal, a root mismatch, a blocked
+  mandatory removal and unloadable authoritative state are errors, not damage, and are never
+  wiped. A replica with any journal or unloadable state is retained and evicted only by a human
+  decision; it keeps its pool slot.
 
 ## One-way upgrade
 

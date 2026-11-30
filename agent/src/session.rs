@@ -1545,6 +1545,7 @@ impl Session {
                     "foreign": result.ownership.len(),
                     "ownershipRequired": result.ownership_required,
                     "foreignDigest": result.ownership_digest,
+                    "transitions": result.transitions.len(),
                 }),
             )),
             Err(error) => Action::Reply(sync_error_response(&request.id, error)),
@@ -1661,6 +1662,7 @@ impl Session {
                     "foreign": result.ownership.len(),
                     "ownershipRequired": result.ownership_required,
                     "foreignDigest": result.ownership_digest,
+                    "transitions": result.transitions.len(),
                 });
                 Action::Reply(rpc::response(&request.id, response))
             }

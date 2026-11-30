@@ -93,29 +93,52 @@ desired path        page type differs from disk -> transition (delete pass), nev
 - A pure sweep does not bump the generation. A manifest change does.
 - Optional sweep conflicts are reported, not fatal: `changed`, `enotempty`, `eacces`, `mount`,
   `content`. A mount point and a directory with retained content are retained. The sweep never
-  enters an excluded directory. A mandatory entry (a transition or an ownership `overwrite`) that
-  is blocked after `applying` keeps the journal and returns `PLAN_MISMATCH` with
+  enters an excluded directory. A mandatory planned path (an add, update, transition or ownership
+  `overwrite`) that is blocked after `applying` keeps the journal and returns `PLAN_MISMATCH` with
   `data:{path,reason,recoverable:true}`; a third party's file is never overwritten, and moving the
-  path away makes the next recover succeed.
-- Resume is an idempotent convergence pass derived from disk: a delete is done when the path cannot
-  be found without following links, a transition is done when the disk type equals the desired
-  type, and an overwrite proceeds only for the planned identity or when the disk already equals the
-  desired entry. Resume never resolves a grant, recomputes the foreign digest or raises
-  `OWNERSHIP_REQUIRED`. The generation is `base + 1` when `changes` is non-empty and unchanged
-  otherwise; transitions and drift never bump it.
+  path away makes the next recover succeed. A mandatory planned path never becomes `skipped`; a
+  path that must end absent (a managed delete or a foreign sweep delete) whose object no longer
+  matches `pre` is skipped as `changed`. Unchanged managed paths stay under drift repair.
+- The `applying` record carries `pre`: the object identity of every path named by a change,
+  transition or ownership entry, sorted by path bytes. Files and symlinks are
+  `(type, dev, ino, ctimeNs)`; directories are `(type, dev, ino)`. Ownership paths copy the plan
+  entry; every other path takes one commit-time `lstat`. A path with no `pre` entry was absent at
+  commit. Resume never rescans to build it.
+- Resume decides from `pre`, the desired entry and the plan class, never from the current disk
+  type alone:
+  - add: absent writes; disk equals desired is done; anything else blocks `appeared`;
+  - plain update: absent writes; disk equals `pre` overwrites; disk equals desired is done;
+    anything else blocks `replaced`;
+  - transition or granted file/symlink overwrite: absent writes; disk equals `pre` deletes then
+    writes; disk equals desired is done; anything else blocks `replaced`;
+  - granted directory/directory overwrite: absent creates; the planned directory whose `pre`
+    identity matches and whose directory check holds is kept; anything else blocks `replaced`;
+  - directory Fleet creates: absent creates; a directory whose check holds is done; anything else
+    blocks;
+  - managed delete and foreign sweep delete: absent is done; disk equals `pre` is deleted (`rmdir`
+    for a directory); anything else skips `changed`.
+  - The directory check requires a real directory on the root's device, the `pre` `(dev, ino)` when
+    `pre` was a directory, and every child to be a desired path, a delete change, an ownership
+    path, a retained path, excluded by the journal's policy, or `.fleet-tmp-*`/`.fleet-probe-*`.
+  - A schema-2 journal from an earlier build has no `pre`: it writes absent paths, finishes paths
+    that already equal the desired entry, blocks planned paths that must hold an entry, and skips
+    deletes. It never deletes.
+- Resume never resolves a grant, recomputes the foreign digest or raises `OWNERSHIP_REQUIRED`. The
+  generation is `base + 1` when `changes` is non-empty and unchanged otherwise; transitions and
+  drift never bump it.
 
 Crash windows:
 
 | Crash after | On resume |
 |---|---|
 | grant checked, before the `applying` record | journal `planned`; commit can be retried or aborted |
-| part of the delete pass | journal `applying`; resume repeats the planned deletes (a path whose ancestor became non-directory or a symlink is done) |
-| a sweep delete target was replaced by another process | identity differs: the delete is skipped as `changed` and reported |
-| an overwrite or transition target was replaced | recoverable `PLAN_MISMATCH`; the journal is kept and the third party's file is untouched |
-| directories created, before writes | resume rewrites only the delete set and planned/transition writes |
+| part of the delete pass | journal `applying`; resume deletes only objects matching `pre` and blocks a mandatory path that no longer matches |
+| a sweep delete target was replaced by another process | `pre` differs: skipped as `changed` and reported; the third party's object stays |
+| an overwrite or transition target was replaced | recoverable `PLAN_MISMATCH`; the journal is kept and the third party's object is untouched |
+| directories created, before writes | a planned directory whose check holds is done; a replacement directory or unexpected child blocks |
 | state written, before journal clear | resume repeats the idempotent finish |
 | root replaced | `ROOT_MISMATCH`; state and journal are not wiped |
-| pre-0.13 journal | `STATE_TOO_OLD`; nothing is resumed, wiped or deleted |
+| pre-0.13 or newer journal | `STATE_TOO_OLD`/`STATE_TOO_NEW`; nothing is resumed, wiped or deleted |
 
 ## Preview
 

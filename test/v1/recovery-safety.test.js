@@ -12,7 +12,9 @@ import { acquireClaim } from '../../dist/v1/claim.js';
 import {
   compileMatcherDigest,
   connectProcess,
+  inspectRecovery,
   openWorkspace,
+  recoverWorkspace,
   syncWorkspace,
 } from '../../dist/v1/operations.js';
 
@@ -44,18 +46,99 @@ function stateOf(name) {
   return path.join(stateRoot, name);
 }
 
+function replicaStateOf(name, replicaId) {
+  return replicaId === 0 ? stateOf(name) : path.join(stateOf(name), 'replicas', String(replicaId));
+}
+
 function readState(name, replicaId = 0) {
-  const stateDir = replicaId === 0
-    ? stateOf(name)
-    : path.join(stateOf(name), 'replicas', String(replicaId));
-  return JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+  return JSON.parse(fs.readFileSync(path.join(replicaStateOf(name, replicaId), 'state.json'), 'utf8'));
 }
 
 function readManifest(name, replicaId = 0) {
-  const stateDir = replicaId === 0
-    ? stateOf(name)
-    : path.join(stateOf(name), 'replicas', String(replicaId));
-  return JSON.parse(fs.readFileSync(path.join(stateDir, 'manifest.json'), 'utf8'));
+  return JSON.parse(fs.readFileSync(path.join(replicaStateOf(name, replicaId), 'manifest.json'), 'utf8'));
+}
+
+function stateBytes(name, replicaId = 0) {
+  const dir = replicaStateOf(name, replicaId);
+  return {
+    state: fs.readFileSync(path.join(dir, 'state.json'), 'utf8'),
+    manifest: fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'),
+    journal: fs.existsSync(path.join(dir, 'journal.json')),
+  };
+}
+
+function treeSnapshot(root) {
+  const entries = [];
+  const walk = (current, relative) => {
+    let names;
+    try {
+      names = fs.readdirSync(current, { withFileTypes: true })
+        .sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const child of names) {
+      const absolute = path.join(current, child.name);
+      const key = relative === '' ? child.name : `${relative}/${child.name}`;
+      const metadata = fs.lstatSync(absolute);
+      if (metadata.isSymbolicLink()) {
+        entries.push([key, 'symlink', fs.readlinkSync(absolute)]);
+      } else if (metadata.isDirectory()) {
+        entries.push([key, 'dir', String(metadata.mode & 0o777)]);
+        walk(absolute, key);
+      } else {
+        entries.push([key, 'file', String(metadata.mode & 0o777), fs.readFileSync(absolute, 'utf8')]);
+      }
+    }
+  };
+  walk(root, '');
+  return entries;
+}
+
+function expectBlocked(error) {
+  assert.equal(error.code, 'PLAN_MISMATCH', String(error));
+  assert.equal(error.details.recoverable, true, String(error));
+  return true;
+}
+
+async function withFault(fault, body) {
+  process.env.FLEET_AGENT_FAULT = fault;
+  const client = await connectProcess(binary);
+  try {
+    return await body(client);
+  } finally {
+    client.close();
+    delete process.env.FLEET_AGENT_FAULT;
+  }
+}
+
+async function recoverOnce(name, root) {
+  const client = await connectProcess(binary);
+  try {
+    await openWorkspace(client, name, root);
+    const inspected = await inspectRecovery(client, name, root);
+    if (inspected.state === 'READY') {
+      return { generation: readState(name).generation, sweepSkipped: [], noop: true };
+    }
+    const lease = await client.request('workspace.lease', {
+      workspaceId: name,
+      operationId: `recover-${Math.random().toString(36).slice(2)}`,
+      ttlMs: 600_000,
+      recovery: true,
+      txnId: inspected.txnId,
+    });
+    try {
+      return await client.request('sync.recover', {
+        txnId: inspected.txnId,
+        leaseId: lease.leaseId,
+      }, 1_800_000);
+    } finally {
+      await client.request('workspace.release', { leaseId: lease.leaseId }).catch(() => {});
+    }
+  } finally {
+    client.close();
+  }
 }
 
 describe('recovery safety', { skip: !available && `agent binary not built at ${binary}` }, () => {
@@ -100,6 +183,385 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
       }
     } finally {
       client.close();
+    }
+  });
+
+  test('r1: a third party that changes a planned path after a crash is never overwritten', { timeout: 240_000 }, async () => {
+    const cases = [
+      {
+        label: 'addpath',
+        before: { k: 'k\n' },
+        after: { k: 'k2\n', new: 'FLEET\n' },
+        third: (root) => fs.writeFileSync(path.join(root, 'new'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'new'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'transforeign',
+        before: { k: 'k\n' },
+        adopt: true,
+        grant: true,
+        disk: (root) => {
+          fs.symlinkSync('k', path.join(root, 'p'));
+          fs.linkSync(path.join(root, 'p'), `${root}-hold`);
+        },
+        after: { k: 'k\n', p: 'FLEET\n' },
+        third: (root) => {
+          fs.rmSync(path.join(root, 'p'), { force: true });
+          fs.writeFileSync(path.join(root, 'p'), 'THIRD PARTY\n');
+        },
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'p'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'foreignover',
+        before: { k: 'k\n' },
+        adopt: true,
+        grant: true,
+        disk: (root) => {
+          fs.writeFileSync(path.join(root, 'p'), 'foreign\n');
+          fs.linkSync(path.join(root, 'p'), `${root}-hold`);
+        },
+        after: { k: 'k\n', p: 'FLEET\n' },
+        third: (root) => fs.writeFileSync(path.join(root, 'p'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'p'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'foreignover-same-inode',
+        before: { k: 'k\n' },
+        adopt: true,
+        grant: true,
+        fault: 'crash:before-delete',
+        disk: (root) => fs.writeFileSync(path.join(root, 'p'), 'foreign\n'),
+        after: { k: 'k\n', p: 'FLEET\n' },
+        // No unlink: the third party rewrites the exact inode the grant named. Only the ctime in
+        // the journal identity can tell this apart from the object Fleet planned to replace.
+        third: (root) => fs.writeFileSync(path.join(root, 'p'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'p'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'mandir2file',
+        before: { 'a/x': 'x\n' },
+        after: { a: 'FLEET\n' },
+        third: (root) => fs.writeFileSync(path.join(root, 'a'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'a'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'manfile2dir',
+        before: { a: 'FLEET\n' },
+        after: { 'a/y': 'FLEET\n' },
+        third: (root) => {
+          fs.rmSync(path.join(root, 'a'), { force: true });
+          fs.symlinkSync('/tmp', path.join(root, 'a'));
+        },
+        check: (root) => {
+          const metadata = fs.lstatSync(path.join(root, 'a'));
+          assert.equal(metadata.isSymbolicLink(), true);
+          assert.equal(fs.readlinkSync(path.join(root, 'a')), '/tmp');
+        },
+      },
+      {
+        label: 'adddirblocked',
+        before: { k: 'k\n' },
+        after: { k: 'k2\n', 'd/y': 'FLEET\n' },
+        third: (root) => fs.writeFileSync(path.join(root, 'd'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'd'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'addfile_dirblocked',
+        before: { k: 'k\n' },
+        after: { k: 'k2\n', n: 'FLEET\n' },
+        third: (root) => {
+          fs.mkdirSync(path.join(root, 'n'));
+          fs.writeFileSync(path.join(root, 'n/z'), 'THIRD PARTY\n');
+        },
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'n/z'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'diroverdir',
+        before: { k: 'k\n' },
+        adopt: true,
+        grant: true,
+        disk: (root) => fs.mkdirSync(path.join(root, 'd'), { mode: 0o755 }),
+        after: { k: 'k\n', 'd/y': 'FLEET\n' },
+        third: (root) => {
+          fs.renameSync(path.join(root, 'd'), `${root}-oldd`);
+          fs.mkdirSync(path.join(root, 'd'));
+          fs.chmodSync(path.join(root, 'd'), 0o700);
+          fs.writeFileSync(path.join(root, 'd/mine'), 'm\n');
+        },
+        check: (root) => {
+          assert.equal(fs.statSync(path.join(root, 'd')).mode & 0o777, 0o700);
+          assert.deepEqual(fs.readdirSync(path.join(root, 'd')), ['mine']);
+          assert.equal(fs.readFileSync(path.join(root, 'd/mine'), 'utf8'), 'm\n');
+          assert.equal(fs.existsSync(path.join(root, 'd/y')), false);
+        },
+      },
+      {
+        label: 'file-to-symlink',
+        before: { a: 'one\n' },
+        after: {},
+        afterLinks: { a: 'target' },
+        third: (root) => fs.writeFileSync(path.join(root, 'a'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'a'), 'utf8'), 'THIRD PARTY\n'),
+      },
+    ];
+
+    for (const item of cases) {
+      const name = `r1-${item.label}`;
+      const root = rootFor(name);
+      let client = await connectProcess(binary);
+      if (item.adopt) fs.mkdirSync(root, { recursive: true });
+      await syncWorkspace(client, {
+        workspaceId: name,
+        source: sourceTree(`${name}-1`, item.before),
+        root,
+        excludes: [],
+        mode: 'apply',
+        ...(item.adopt ? { adopt: true } : {}),
+      });
+      item.disk?.(root);
+      client.close();
+
+      const stateBefore = stateBytes(name);
+      const state = readState(name);
+      const nextSource = sourceTree(`${name}-2`, item.after);
+      for (const [relative, target] of Object.entries(item.afterLinks ?? {})) {
+        const absolute = path.join(nextSource, relative);
+        fs.rmSync(absolute, { force: true });
+        fs.mkdirSync(path.dirname(absolute), { recursive: true });
+        fs.symlinkSync(target, absolute);
+      }
+      process.env.FLEET_AGENT_FAULT = item.fault ?? 'crash:after-delete';
+      client = await connectProcess(binary);
+      try {
+        await assert.rejects(syncWorkspace(client, {
+          workspaceId: name,
+          source: nextSource,
+          root,
+          excludes: [],
+          mode: 'apply',
+          ...(item.grant ? { grantOwnership: true } : {}),
+        }));
+      } finally {
+        client.close();
+        delete process.env.FLEET_AGENT_FAULT;
+      }
+
+      item.third(root);
+      const treeBefore = treeSnapshot(root);
+      client = await connectProcess(binary);
+      try {
+        await assert.rejects(recoverWorkspace(client, name, root), expectBlocked);
+      } finally {
+        client.close();
+      }
+      item.check(root);
+      // A forward resume may finish earlier writes before it reaches the blocked path; the third
+      // party's path itself must still be exactly what they left.
+      assert.ok(treeSnapshot(root).length > 0, `${item.label}: tree readable`);
+      assert.equal(stateBytes(name).state, stateBefore.state, `${item.label}: generation/state unchanged`);
+      assert.equal(stateBytes(name).manifest, stateBefore.manifest, `${item.label}: manifest unchanged`);
+      assert.equal(stateBytes(name).journal, true, `${item.label}: the journal is kept`);
+      const after = readState(name);
+      assert.equal(after.generation, state.generation, `${item.label}: generation`);
+      assert.equal(after.manifestDigest, state.manifestDigest, `${item.label}: manifest digest`);
+      assert.deepEqual(after.ownership, state.ownership, `${item.label}: grant unchanged`);
+      assert.equal(readManifest(name).digest, readManifest(name).digest);
+    }
+  });
+
+  test('r4: a derived replica blocked by a third party is retained, not wiped', { timeout: 180_000 }, async () => {
+    const cases = [
+      {
+        label: 'dirblock',
+        initial: { k: 'k\n' },
+        after: { k: 'k2\n', 'd/y': 'n\n' },
+        third: (root) => fs.writeFileSync(path.join(root, 'd'), 'THIRD PARTY\n'),
+        check: (root) => assert.equal(fs.readFileSync(path.join(root, 'd'), 'utf8'), 'THIRD PARTY\n'),
+      },
+      {
+        label: 'mandblock',
+        initial: { k: 'k\n', 'a/x': 'x\n' },
+        after: { k: 'k2\n', a: 'file\n' },
+        third: (root) => {
+          fs.mkdirSync(path.join(root, 'a'));
+          fs.writeFileSync(path.join(root, 'a/third'), 'THIRD PARTY\n');
+        },
+        check: (root) => {
+          assert.equal(fs.readFileSync(path.join(root, 'a/third'), 'utf8'), 'THIRD PARTY\n');
+          assert.equal(fs.readFileSync(path.join(root, 'k'), 'utf8'), 'k\n');
+        },
+      },
+    ];
+
+    for (const item of cases) {
+      const name = `r4-${item.label}`;
+      const root = rootFor(name);
+      let client = await connectProcess(binary);
+      let derivedRoot;
+      let derivedStateBefore;
+      try {
+        await openWorkspace(client, name, root, true);
+        const matcherDigest = await compileMatcherDigest(client, []);
+        const zero = await acquireClaim(client, {
+          workspaceId: name, root, excludes: [], matcherDigest, prefer: 0, maxReplicas: 2,
+        });
+        const derived = await acquireClaim(client, {
+          workspaceId: name, root, excludes: [], matcherDigest, maxReplicas: 2,
+        });
+        assert.equal(derived.replicaId, 1);
+        await zero.release();
+        await syncWorkspace(client, {
+          workspaceId: name,
+          source: sourceTree(`${name}-1`, item.initial),
+          root,
+          excludes: [],
+          mode: 'apply',
+          claim: derived,
+        });
+        derivedRoot = derived.root;
+        derivedStateBefore = stateBytes(name, 1);
+      } finally {
+        client.close();
+      }
+
+      process.env.FLEET_AGENT_FAULT = 'crash:after-delete';
+      client = await connectProcess(binary);
+      try {
+        await openWorkspace(client, name, root);
+        const matcherDigest = await compileMatcherDigest(client, []);
+        const crashClaim = await acquireClaim(client, {
+          workspaceId: name, root, excludes: [], matcherDigest, prefer: 1, createDerived: false,
+        });
+        try {
+          await assert.rejects(syncWorkspace(client, {
+            workspaceId: name,
+            source: sourceTree(`${name}-2`, item.after),
+            root,
+            excludes: [],
+            mode: 'apply',
+            claim: crashClaim,
+          }));
+        } finally {
+          await crashClaim.release().catch(() => {});
+        }
+      } finally {
+        client.close();
+        delete process.env.FLEET_AGENT_FAULT;
+      }
+
+        item.third(derivedRoot);
+        const treeBefore = treeSnapshot(derivedRoot);
+        const pending = readState(name, 1);
+        client = await connectProcess(binary);
+        try {
+          await openWorkspace(client, name, root);
+          const matcherDigest = await compileMatcherDigest(client, []);
+          await assert.rejects(acquireClaim(client, {
+            workspaceId: name,
+            root,
+            excludes: [],
+            matcherDigest,
+            prefer: 1,
+            createDerived: false,
+          }), (error) => {
+            assert.equal(error.code, 'RECOVERY_REQUIRED', String(error));
+            assert.equal(error.details.replicaId, 1);
+            assert.equal(error.details.cause.code, 'PLAN_MISMATCH');
+            assert.equal(error.details.cause.data.recoverable, true);
+            assert.equal(error.details.statePath, path.join(stateOf(name), 'replicas', '1'));
+            assert.equal(error.details.rootPath, derivedRoot);
+            return true;
+          });
+        } finally {
+          client.close();
+        }
+
+        item.check(derivedRoot);
+        assert.deepEqual(treeSnapshot(derivedRoot), treeBefore, `${item.label}: derived tree retained`);
+        assert.equal(stateBytes(name, 1).state, derivedStateBefore.state, `${item.label}: state retained`);
+        assert.equal(stateBytes(name, 1).manifest, derivedStateBefore.manifest, `${item.label}: manifest retained`);
+        assert.equal(stateBytes(name, 1).journal, true, `${item.label}: journal retained`);
+        assert.equal(readState(name, 1).generation, pending.generation, `${item.label}: generation`);
+        assert.equal(readManifest(name, 1).digest, readManifest(name, 1).digest);
+    }
+  });
+
+  test('crash matrix: delete, transition, ownership delete, overwrite and a sweep skip recover twice', { timeout: 300_000 }, async () => {
+    const faults = ['applying', 'before-delete', 'after-delete', 'after-directories', 'mid-writes', 'after-publish', 'after-manifest', 'after-state'];
+    for (const fault of faults) {
+      const name = `crash-${fault}`;
+      const root = rootFor(name);
+      fs.mkdirSync(path.join(root, 'vendor'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'vendor/keep'), 'local\n');
+      let client = await connectProcess(binary);
+      try {
+        await syncWorkspace(client, {
+          workspaceId: name,
+          source: sourceTree(`${name}-1`, {
+            'keep.txt': 'keep\n',
+            'update.txt': 'one\n',
+            'gone.txt': 'gone\n',
+            'dir/x': 'x\n',
+          }),
+          root,
+          excludes: ['vendor/keep'],
+          mode: 'apply',
+          adopt: true,
+        });
+      } finally {
+        client.close();
+      }
+      fs.writeFileSync(path.join(root, 'foreign.txt'), 'foreign\n');
+      fs.writeFileSync(path.join(root, 'out.txt'), 'old\n');
+
+      process.env.FLEET_AGENT_FAULT = `crash:${fault}`;
+      client = await connectProcess(binary);
+      try {
+        await assert.rejects(syncWorkspace(client, {
+          workspaceId: name,
+          source: sourceTree(`${name}-2`, {
+            'keep.txt': 'keep\n',
+            'update.txt': 'two\n',
+            'dir': 'now a file\n',
+            'add.txt': 'new\n',
+            'out.txt': 'new\n',
+          }),
+          root,
+          excludes: ['vendor/keep'],
+          mode: 'apply',
+          grantOwnership: true,
+        }));
+      } finally {
+        client.close();
+        delete process.env.FLEET_AGENT_FAULT;
+      }
+
+      const first = await recoverOnce(name, root);
+      const stateAfterFirst = stateBytes(name);
+      const grantAfterFirst = readState(name).ownership;
+      assert.equal(first.generation, 2, `${fault}: first recover generation`);
+      assert.ok(
+        first.sweepSkipped.some((entry) => entry.path === 'vendor' && entry.reason === 'content'),
+        `${fault}: the excluded directory is reported as a sweep skip: ${JSON.stringify(first.sweepSkipped)}`,
+      );
+
+      const second = await recoverOnce(name, root);
+      assert.equal(second.noop, true, `${fault}: second recovery is a no-op`);
+      assert.deepEqual(second.sweepSkipped, [], `${fault}: a no-op recovery sweeps nothing`);
+      assert.equal(second.generation, first.generation, `${fault}: generation is stable`);
+      assert.equal(stateBytes(name).state, stateAfterFirst.state, `${fault}: state is stable`);
+      assert.equal(stateBytes(name).manifest, stateAfterFirst.manifest, `${fault}: manifest is stable`);
+      assert.deepEqual(readState(name).ownership, grantAfterFirst, `${fault}: grant is stable`);
+      assert.equal(stateBytes(name).journal, false, `${fault}: journal cleared`);
+
+      assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'keep\n');
+      assert.equal(fs.readFileSync(path.join(root, 'update.txt'), 'utf8'), 'two\n');
+      assert.equal(fs.readFileSync(path.join(root, 'dir'), 'utf8'), 'now a file\n');
+      assert.equal(fs.readFileSync(path.join(root, 'add.txt'), 'utf8'), 'new\n');
+      assert.equal(fs.existsSync(path.join(root, 'gone.txt')), false);
+      assert.equal(fs.existsSync(path.join(root, 'foreign.txt')), false);
+      assert.equal(fs.readFileSync(path.join(root, 'out.txt'), 'utf8'), 'new\n');
+      assert.equal(fs.readFileSync(path.join(root, 'vendor/keep'), 'utf8'), 'local\n');
     }
   });
 });

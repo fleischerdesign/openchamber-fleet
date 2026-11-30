@@ -274,9 +274,10 @@ never created as an empty fallback. When every existing replica is held the erro
   follows a claim does not pay twice.
 
 `replica.list {workspaceId, root?}` → `{replicas:[{replicaId, root, state, generation,
-manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, entries}], store:{blobs, bytes,
+manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, recovery?:{code,message?}, entries}], store:{blobs, bytes,
 manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
-no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). The call is read-only: it
+no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present for
+a retained replica and names why it may not be wiped or evicted. The call is read-only: it
 never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
@@ -382,8 +383,10 @@ blob digests.
 
 The agent tracks the managed set: every path recorded in the replica's last committed manifest.
 Classification is by the byte-exact relative path, never by inode. A recycled inode, a rename or a
-hardlink MUST NOT turn a foreign path into a managed one. Inode `(dev, ino)` is only a
-time-of-check/time-of-use guard on a planned delete or overwrite and the root identity. On a case-
+hardlink MUST NOT turn a foreign path into a managed one. `(dev, ino)` is only a
+time-of-check/time-of-use guard on a planned delete or overwrite and the root identity; for a file
+or symlink the guard also includes `ctimeNs`, so a rewrite of the same inode is a replacement.
+Directories compare only `(dev, ino)`. On a case-
 or normalization-folding destination, a disk name that folds to a managed sibling is an alias, is
 the same entry, and is never deleted; a parent directory implied by a managed path counts as a
 managed sibling. Alias detection is a read-only per-pair check, independent of the root probe: a
@@ -584,8 +587,10 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    is absent from the store, including unchanged entries: this is how an adopted or legacy tree
    completes its store. A controller MUST upload `needed` even when `changes` is zero. The
    `planDigest` covers `changes` and the ownership set. The scan also derives `transitions`: a
-   desired path whose disk type differs. Transitions are applied by the same delete pass, are not
-   part of `changes` or the foreign digest, and never bump the generation. Lists are paged (a 200k-file plan would not
+   desired path whose disk type differs. They are reported as `transitions:<count>`; they are
+   planned work applied by the same delete pass, not a refusal, and are not part of `changes` or
+   the foreign digest. A managed path that became a user file or directory is such a transition
+   and needs no grant because it is in M_prev. Transitions never bump the generation. Lists are paged (a 200k-file plan would not
    fit in a bounded control frame): `sync.planPage {txnId,
    kind:"changes"|"needed"|"foreign", offset, limit}` → `{items, more}` with `limit` capped at
    5000. `foreign` items are `{path,type,action}` sorted by path bytes. The foreign list is not
@@ -597,9 +602,12 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
 5. `sync.commit {txnId, claimId, planDigest, ownership?}` → `{generation,
    manifestDigest, sweepSkipped:[{path,reason}]}`. `ownership` is
    `{matcherDigest, foreignDigest}`. The agent recomputes the ownership set and the transitions,
-   verifies the digest and matcher, and rechecks every planned overwrite identity before writing
-   the `applying` record; any difference is `PLAN_MISMATCH` while the journal is still `planned`
-   and abortable. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`; the
+   verifies the digest and matcher, and rechecks every planned overwrite identity, including
+   `ctimeNs` for a file or symlink, before writing the `applying` record; any difference is
+   `PLAN_MISMATCH` while the journal is still `planned` and abortable. The `applying` record also
+   carries `pre`: the identity of every path a change, transition or ownership entry names, sorted
+   by path bytes. Ownership paths copy the plan entry; other paths take one commit-time `lstat`;
+   a path with no entry was absent at commit. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`; the
    transaction stays `planned` and the full list is available through
    `sync.planPage kind:"foreign"`. A replaced overwrite target is refused, never overwritten.
    Resume never resolves a grant, recomputes the foreign set or raises `OWNERSHIP_REQUIRED`: it
@@ -757,6 +765,31 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}`. A root identity mismatch, a
   pre-0.13 or newer journal and a blocked mandatory removal are not damage and never wipe the state
   or the journal.
+
+Resume applies this table from the journal; it never rescans the disk to rebuild identity. "Disk ==
+desired" for a file means regular file, same digest and same `mode & 0o777`; for a symlink the same
+target; for a directory the directory check below.
+
+| Path class | absent | disk == `pre` | disk == desired | else |
+|---|---|---|---|---|
+| add (no `pre`) | write | — | done | blocked `appeared` |
+| plain update | write | overwrite | done | blocked `replaced` |
+| transition | write | delete then write | done | blocked `replaced` |
+| granted overwrite file/symlink | write | delete then write | done | blocked `replaced` |
+| granted overwrite dir/dir | create | keep if directory check holds | same | blocked `replaced` |
+| directory Fleet creates | mkdir | — | directory check holds → done | blocked |
+| managed delete | done | delete (`rmdir` for dirs) | — | skip `changed` |
+| foreign sweep delete | done | delete | — | skip `changed` |
+
+A path that must hold an entry blocks; a path that must end absent skips. A mandatory path never
+becomes `skipped`. The directory check requires a real directory on the root's device, the `pre`
+`(dev, ino)` when `pre` was a directory, and every child to be a desired path, a `delete` change, an
+ownership path, a retained path, excluded by the journal's policy, or `.fleet-tmp-*`/
+`.fleet-probe-*`. A schema-2 journal from an earlier build has no `pre`: it writes absent paths,
+finishes paths that already equal the desired entry, blocks planned paths that must hold an entry,
+and skips deletes; it never deletes. Leftover apply-time `PATH_UNSAFE`/`UNSUPPORTED_METADATA` from a
+directory or writer becomes the same recoverable `PLAN_MISMATCH` with the offending ancestor path.
+Unchanged managed paths stay under drift repair.
 
 ### 7.7.1 Drift verification
 
