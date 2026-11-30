@@ -30,6 +30,7 @@ export class SupervisedJobRegistry {
     unhealthySince = new Map();
     backoffUntil = new Map();
     checkedSessions = new Set();
+    drainRequested = new Set();
     timer = null;
     ticking = false;
     stopped = false;
@@ -60,7 +61,7 @@ export class SupervisedJobRegistry {
             throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
         const live = this.live();
         if (live !== null && live.protocol !== SUPERVISOR_PROTOCOL) {
-            console.warn(`[openchamber-fleet] supervisor protocol ${live.protocol} is running; using the in-process job path`);
+            this.requestForeignDrain(live);
             return null;
         }
         if (!(await this.available(this.startupWait())))
@@ -278,6 +279,21 @@ export class SupervisedJobRegistry {
         this.unhealthySince.clear();
         this.backoffUntil.clear();
         this.checkedSessions.clear();
+        this.drainRequested.clear();
+    }
+    requestForeignDrain(record) {
+        if (record.protocol === SUPERVISOR_PROTOCOL)
+            return;
+        if (this.drainRequested.has(record.instance))
+            return;
+        this.drainRequested.add(record.instance);
+        try {
+            this.store.requestDrain(record.instance);
+            console.warn(`[openchamber-fleet] requested protocol-${record.protocol} supervisor ${record.pid} to drain; jobs run in-process until the handover`);
+        }
+        catch (error) {
+            console.warn(`[openchamber-fleet] could not request supervisor ${record.pid} to drain: ${messageOf(error)}`);
+        }
     }
     async tick() {
         if (this.ticking || this.stopped)
@@ -362,7 +378,10 @@ export class SupervisedJobRegistry {
                 }
                 this.watching.add(record.jobId);
                 if (healthy || live !== null) {
-                    // A live foreign supervisor owns its jobs; never grace-interrupt them.
+                    // A live foreign supervisor owns its jobs; never grace-interrupt them. Ask it to drain
+                    // so the service can start this build's supervisor after the handover.
+                    if (live !== null && live.protocol !== SUPERVISOR_PROTOCOL)
+                        this.requestForeignDrain(live);
                     this.unhealthySince.delete(record.jobId);
                     continue;
                 }

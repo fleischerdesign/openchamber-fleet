@@ -167,7 +167,13 @@ async function pinCurrentSnapshot(client, config, host, options) {
         sync: summarizeSnapshot(chosen),
         required: false,
         pin,
-        syncPolicy: { excludes: [], preserve: [], deleteManaged: false },
+        // The pinned manifest is a committed tree snapshot, not a single replica. Whichever replica
+        // the supervisor claims must end with exactly this managed set; untracked files remain.
+        syncPolicy: {
+            excludes: excludesOf(config, options.excludes),
+            preserve: [],
+            deleteManaged: true,
+        },
     };
 }
 export async function prepareBackgroundRun(client, config, host, options, operations = defaultOperations) {

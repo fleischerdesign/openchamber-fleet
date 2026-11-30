@@ -808,6 +808,7 @@ export async function startExecCommand(client, options) {
         void result.catch(() => { });
         return {
             jobId: start.jobId,
+            ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),
             result,
             async cancel(graceMs = 2000) {
                 await client.request('exec.cancel', { jobId: start.jobId, graceMs });
@@ -1051,13 +1052,13 @@ export async function downloadFile(client, options) {
         replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
     }
     else {
+        replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
         const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
         if (probe.state !== 'READY') {
             throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
                 state: probe.state,
             });
         }
-        replicaId = 0;
     }
     if (options.expectedParentDev !== undefined
         && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {

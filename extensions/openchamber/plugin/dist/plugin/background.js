@@ -8,12 +8,14 @@ export class BackgroundJobs {
     inProcess;
     supervised;
     connect;
+    warn;
     deletion = new AbortController();
     constructor(ctx, agentPath, options = {}) {
         this.ctx = ctx;
         this.inProcess = options.inProcess ?? new FleetJobRegistry(ctx, agentPath, options.executor);
         this.supervised = options.supervised ?? new SupervisedJobRegistry(ctx, options.supervisedOptions);
         this.connect = options.connect ?? connectSsh;
+        this.warn = options.warn ?? ((message) => console.warn(message));
     }
     async start(input) {
         let detached;
@@ -45,8 +47,10 @@ export class BackgroundJobs {
                 client.close();
             }
         }
-        catch {
+        catch (error) {
             // Best effort: the pin expires on its own and must not change the job outcome.
+            const reason = error instanceof Error ? error.message : String(error);
+            this.warn(`[openchamber-fleet] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
         }
     }
     async status(jobId, sessionID) {

@@ -107,6 +107,7 @@ export class FleetJobRegistry {
         const record = {
             key,
             jobId: handle.jobId,
+            ...(handle.replicaId === undefined ? {} : { replicaId: handle.replicaId }),
             sessionID: input.sessionID,
             workspace: input.config.name,
             directory: this.ctx.location?.directory ?? input.config.dir,

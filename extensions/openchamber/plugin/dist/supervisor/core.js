@@ -336,6 +336,7 @@ export class SupervisorCore {
                 ...current,
                 state: current.state === 'cancel-requested' ? 'cancel-requested' : 'running',
                 remoteJobId: handle.jobId,
+                ...(handle.replicaId === undefined ? {} : { replicaId: handle.replicaId }),
                 startedAt: runningAt,
                 updatedAt: runningAt,
             };
