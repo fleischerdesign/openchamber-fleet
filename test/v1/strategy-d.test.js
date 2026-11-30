@@ -214,6 +214,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     const committed = JSON.parse(fs.readFileSync(path.join(stateOf(name), 'state.json'), 'utf8'));
     assert.equal(first.generation, second.generation);
     assert.equal(committed.generation, first.generation);
+    assert.ok(committed.ownership?.matcherDigest, 'the resume keeps the journal grant');
     assert.equal(fs.readFileSync(path.join(root, 'out.txt'), 'utf8'), 'new\n');
     assert.equal(fs.readFileSync(hold, 'utf8'), 'old\n', 'the old inode is only unlinked');
   });

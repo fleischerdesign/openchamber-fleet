@@ -1466,11 +1466,30 @@ fn run_engine(
     };
     let mut done: HashSet<String> = HashSet::new();
     for (path, target) in ordered {
-        let absolute = safe_join(&replica.root, path)?;
-        let metadata = match inspect_path(&replica.root, path)? {
+        let optional = target.ownership && !target.overwrite && target.transition.is_none();
+        let metadata = match inspect_path(&replica.root, path) {
             // The path cannot be found without following links: already done.
-            LeafState::Absent => continue,
-            LeafState::Present(metadata) => metadata,
+            Ok(LeafState::Absent) => continue,
+            Ok(LeafState::Present(metadata)) => metadata,
+            Err(_error) if optional => {
+                skipped.push(SweepSkip {
+                    path: path.to_string(),
+                    reason: "changed".into(),
+                });
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let absolute = match safe_join(&replica.root, path) {
+            Ok(path) => path,
+            Err(_) if optional => {
+                skipped.push(SweepSkip {
+                    path: path.to_string(),
+                    reason: "changed".into(),
+                });
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         };
         use std::os::unix::fs::MetadataExt;
         if metadata.dev() != root_dev {
