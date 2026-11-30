@@ -28,6 +28,8 @@ export interface ClaimOptions {
   readonly idleMs?: number;
   /** When false, never create a derived replica as a fallback. */
   readonly createDerived?: boolean;
+  /** Verify drift during the claim (repair is part of the claim). */
+  readonly verify?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -168,6 +170,7 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
+      ...(options.verify === undefined ? {} : { verify: options.verify }),
     })) as {
       claimId: string;
       replicaId: number;

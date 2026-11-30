@@ -946,6 +946,130 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     }
   });
 
+  test('a corrupt stat cache does not make a derived replica wipe its untracked files', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pool-heal-stat';
+    const root = rootFor('heal-stat');
+    const source = sourceTree('heal-stat', { 'file.txt': 'heal\n' });
+    const client = await connectProcess(binary);
+    try {
+      const first = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'], sync: 'apply', owner: 'session:heal-a', maxReplicas: 2,
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:heal-holder', prefer: first.replicaId, maxReplicas: 2,
+      });
+      let derived;
+      try {
+        derived = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'], sync: 'apply', owner: 'session:heal-b', maxReplicas: 2,
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.ok(derived.replicaId >= 1);
+      const derivedRoot = `${root}.fleet/replicas/${derived.replicaId}`;
+      const statFile = path.join(state, workspaceId, 'replicas', String(derived.replicaId), 'stat.json');
+      fs.writeFileSync(path.join(derivedRoot, 'keep.tmp'), 'keep\n');
+      fs.writeFileSync(statFile, 'not json');
+
+      const claimed = await acquireClaim(client, {
+        workspaceId,
+        root,
+        owner: 'session:heal-verify',
+        prefer: derived.replicaId,
+        maxReplicas: 2,
+        verify: true,
+      });
+      try {
+        assert.equal(claimed.replicaId, derived.replicaId);
+        assert.equal(fs.readFileSync(path.join(derivedRoot, 'keep.tmp'), 'utf8'), 'keep\n');
+        assert.equal(JSON.parse(fs.readFileSync(statFile, 'utf8')).manifestDigest, derived.sync.manifestDigest);
+      } finally {
+        await claimed.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('claim-time idle eviction removes an idle derived replica and skips a held one', { timeout: 90_000 }, async () => {
+    const workspaceId = 'pool-idle-evict';
+    const root = rootFor('idle-evict');
+    const source = sourceTree('idle-evict', { 'file.txt': 'evict\n' });
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'], sync: 'apply', owner: 'session:evict-a', maxReplicas: 3,
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:evict-holder', prefer: 0, maxReplicas: 3,
+      });
+      let derived;
+      try {
+        derived = await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'], sync: 'apply', owner: 'session:evict-b', maxReplicas: 3,
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.ok(derived.replicaId >= 1);
+      const derivedRoot = `${root}.fleet/replicas/${derived.replicaId}`;
+      assert.equal(fs.existsSync(derivedRoot), true);
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const evicted = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:evict-c', maxReplicas: 3, idleMs: 1000,
+      });
+      try {
+        assert.equal(evicted.replicaId, 0);
+        assert.equal(fs.existsSync(derivedRoot), false, 'an idle derived replica is evicted at claim time');
+      } finally {
+        await evicted.release();
+      }
+
+      const holdZero = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:held-zero', prefer: 0, maxReplicas: 3,
+      });
+      let freshDerived;
+      try {
+        freshDerived = await acquireClaim(client, {
+          workspaceId, root, owner: 'session:held-derived', maxReplicas: 3,
+        });
+      } finally {
+        await holdZero.release();
+      }
+      assert.ok(freshDerived.replicaId >= 1);
+      const freshRoot = `${root}.fleet/replicas/${freshDerived.replicaId}`;
+      fs.writeFileSync(path.join(freshRoot, 'keep.tmp'), 'keep\n');
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const other = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:held-other', maxReplicas: 3, idleMs: 1000,
+      });
+      try {
+        assert.equal(other.replicaId, 0);
+        assert.equal(fs.readFileSync(path.join(freshRoot, 'keep.tmp'), 'utf8'), 'keep\n');
+      } finally {
+        await other.release();
+        await freshDerived.release();
+      }
+
+      const holdLong = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:long-hold', prefer: freshDerived.replicaId, maxReplicas: 3,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await holdLong.release();
+      const afterRelease = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:after-release', maxReplicas: 3, idleMs: 1000,
+      });
+      try {
+        assert.equal(fs.existsSync(freshRoot), true, 'a just-released replica is not evicted');
+      } finally {
+        await afterRelease.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
   test('a pinned manifest survives store.gc until it is unpinned', { timeout: 60_000 }, async () => {
     const workspaceId = 'pool-pin-gc';
     const root = rootFor('pin-gc');

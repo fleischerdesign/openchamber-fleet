@@ -590,3 +590,88 @@ describe('claim release and owner', () => {
     assert.match(processOwner(), /^cli@[^:]+$/);
   });
 });
+
+describe('exec materialization policy', () => {
+  function activeClaim(manifestDigest) {
+    return {
+      id: 'claim-exec-policy',
+      replicaId: 1,
+      root: '/replica',
+      generation: 3,
+      manifestDigest,
+      created: false,
+      verified: false,
+      legacy: false,
+      synced: false,
+      markSynced(generation, digest) {
+        this.generation = generation;
+        this.manifestDigest = digest;
+        this.synced = true;
+      },
+      async release() {},
+    };
+  }
+
+  const digest = `sha256:${'a'.repeat(64)}`;
+
+  function client(calls) {
+    return {
+      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { mode: 'noop', generation: 3, manifestDigest: digest };
+        if (method === 'exec.start') return { jobId: 'job-policy', stdoutStream: 1, stderrStream: 2 };
+        if (method === 'exec.status') return { state: 'succeeded', exitCode: 0, signal: null };
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => Buffer.alloc(0),
+      close() {},
+    };
+  }
+
+  test('a supplied policy materializes even when the claim digest already matches', async () => {
+    const calls = [];
+    const handle = await startExecCommand(client(calls), {
+      workspaceId: 'policy',
+      root: '/replica',
+      argv: ['true'],
+      claim: activeClaim(digest),
+      expectedManifestDigest: digest,
+      syncPolicy: { excludes: ['.env'], preserve: [], deleteManaged: true },
+    });
+    await handle.result;
+    const begin = calls.find(([method]) => method === 'sync.begin');
+    assert.ok(begin, 'sync.begin must run for a supplied policy');
+    assert.deepEqual(begin[1].policy, { excludes: ['.env'], preserve: [], deleteManaged: true });
+    assert.equal(begin[1].desiredManifestDigest, digest);
+  });
+
+  test('without a policy the conditional materialization behavior is unchanged', async () => {
+    const calls = [];
+    const handle = await startExecCommand(client(calls), {
+      workspaceId: 'policy',
+      root: '/replica',
+      argv: ['true'],
+      claim: activeClaim(digest),
+      expectedManifestDigest: digest,
+    });
+    await handle.result;
+    assert.equal(calls.some(([method]) => method === 'sync.begin'), false);
+  });
+
+  test('an empty manifest digest skips materialization and is not sent to exec.start', async () => {
+    const calls = [];
+    const handle = await startExecCommand(client(calls), {
+      workspaceId: 'policy',
+      root: '/replica',
+      argv: ['true'],
+      claim: activeClaim(''),
+      syncPolicy: { excludes: ['.env'], preserve: [], deleteManaged: true },
+    });
+    await handle.result;
+    assert.equal(calls.some(([method]) => method === 'sync.begin'), false);
+    const start = calls.find(([method]) => method === 'exec.start');
+    assert.ok(start);
+    assert.equal(Object.hasOwn(start[1], 'expectedManifestDigest'), false);
+  });
+});

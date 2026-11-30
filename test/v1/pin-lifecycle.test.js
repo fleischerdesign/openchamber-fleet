@@ -7,7 +7,7 @@ import { compileExcludes } from '../../dist/config.js';
 import { scanWorkspace } from '../../dist/v1/workspace.js';
 import { AgentError } from '../../dist/v1/errors.js';
 import { acquireClaim } from '../../dist/v1/claim.js';
-import { prepareBackgroundRun } from '../../dist/run.js';
+import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 import {
   connectProcess,
   downloadFile,
@@ -291,8 +291,11 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
         maxReplicas: 1,
       }));
       await core.tick();
-      await settle();
-      const queued = store.readJob(jobId);
+      let queued = store.readJob(jobId);
+      for (let attempt = 0; attempt < 100 && queued.state === 'starting'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        queued = store.readJob(jobId);
+      }
       assert.equal(queued.state, 'queued');
       assert.equal(fs.existsSync(pinFile(workspaceId, prepared.pin.pinId)), true);
 
@@ -585,6 +588,106 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
       } finally {
         await holdPin.release();
       }
+    } finally {
+      client.close();
+    }
+  });
+});
+
+describe('same-replica and foreground never exclusion', { skip: !available && `agent binary not built at ${binary}` }, () => {
+  test('a same-replica background never job does not rewrite an excluded local file', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pin-same-replica-exclude';
+    const root = rootFor('same-replica-exclude');
+    const source = sourceTree('same-replica-exclude', { 'common.txt': 'common\n', '.env': 'PINNED' });
+    const client = await connectProcess(binary);
+    try {
+      const synced = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], owner: 'session:same-pin',
+      });
+      fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
+      const prepared = await prepareBackgroundRun(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['cat', '.env'], sync: 'never', owner: 'session:same-pin', excludes: ['.env'],
+      });
+      assert.equal(prepared.sync.manifestDigest, synced.manifestDigest);
+      assert.equal(prepared.sync.replicaId, 0);
+      const filtered = await scanWorkspace(source, compileExcludes(['.env']));
+      const store = new JobStore(jobRoot());
+      store.ensure();
+      const core = new SupervisorCore({
+        store, instance: 'inst', startedAt: 1, version: 'test',
+        executor: { connect: async () => connectProcess(binary), start: startExecCommand },
+      });
+      const jobId = 'job-333333333333333333333333';
+      store.createRequest(request(jobId, workspaceId, root, {
+        argv: ['cat', '.env'],
+        expectedManifestDigest: prepared.sync.manifestDigest,
+        preferReplica: prepared.sync.replicaId,
+        syncPolicy: prepared.syncPolicy,
+        pinId: prepared.pin.pinId,
+        pinExpiresAt: prepared.pin.expiresAt,
+      }));
+      await core.tick();
+      await settle();
+      let record = store.readJob(jobId);
+      for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        record = store.readJob(jobId);
+      }
+      assert.equal(record.state, 'succeeded', record.error ?? 'job did not run');
+      assert.equal(record.replicaId, 0);
+      assert.equal(record.stdoutTail, 'LOCAL');
+      assert.equal(record.manifestDigest, filtered.digest);
+      assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
+      const manifest = JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8'));
+      assert.equal(manifest.entries.some((entry) => entry.path === '.env'), false);
+
+      const full = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: ['.env'], owner: 'session:same-full',
+      });
+      assert.equal(full.changes.length, 0);
+      assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a foreground never run applies the current policy before exec', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pin-foreground-exclude';
+    const root = rootFor('foreground-exclude');
+    const source = sourceTree('foreground-exclude', { 'common.txt': 'common\n', '.env': 'PINNED' });
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'], sync: 'apply', owner: 'session:fg-seed',
+      });
+      fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
+      const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
+      const result = await runWorkspace(client, config, hostFor(root), {
+        argv: ['cat', '.env'], sync: 'never', owner: 'session:fg-never',
+      });
+      assert.equal(result.state, 'succeeded');
+      assert.equal(result.exec.stdout.toString('utf8'), 'LOCAL');
+      assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
+      const manifest = JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8'));
+      assert.equal(manifest.entries.some((entry) => entry.path === '.env'), false);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('foreground never still runs on a never-synced empty workspace', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pin-never-empty';
+    const root = rootFor('never-empty');
+    const source = sourceTree('never-empty', {});
+    const config = { ...workspaceConfig(workspaceId, source), excludes: ['.env'] };
+    const client = await connectProcess(binary);
+    try {
+      const result = await runWorkspace(client, config, hostFor(root), {
+        argv: ['sh', '-c', 'printf empty-ok'], sync: 'never', owner: 'session:empty',
+      });
+      assert.equal(result.state, 'succeeded');
+      assert.equal(result.exec.stdout.toString('utf8'), 'empty-ok');
+      assert.equal(result.replicaId, 0);
     } finally {
       client.close();
     }
