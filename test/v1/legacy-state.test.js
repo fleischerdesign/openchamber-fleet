@@ -159,6 +159,34 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
     }
   });
 
+  test('a stale stat baseline hashes and repairs a same-size rewrite', { timeout: 60_000 }, async () => {
+    const workspaceId = 'legacy-same-size';
+    const root = rootFor('legacy-same-size');
+    const source = sourceTree('legacy-same-size', { 'a.txt': 'GOOD' });
+    const client = await connectProcess(binary);
+    try {
+      const first = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      const statFile = path.join(stateOf(workspaceId), 'stat.json');
+      fs.writeFileSync(statFile, JSON.stringify({
+        generation: 999,
+        manifestDigest: `sha256:${'2'.repeat(64)}`,
+        entries: [],
+      }));
+      fs.writeFileSync(path.join(root, 'a.txt'), 'BAD!');
+      const repaired = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source, root, excludes: [], adopt: true,
+      });
+      assert.equal(fs.readFileSync(path.join(root, 'a.txt'), 'utf8'), 'GOOD');
+      assert.equal(repaired.generation, first.generation);
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'journal.json')), false);
+      assert.equal(fs.existsSync(path.join(stateOf(workspaceId), 'state.json')), true);
+    } finally {
+      client.close();
+    }
+  });
+
   test('adopt publishes an identical file and materializes a derived replica', { timeout: 60_000 }, async () => {
     const workspaceId = 'legacy-adopt';
     const root = rootFor('legacy-adopt');

@@ -326,3 +326,105 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
     }
   });
 });
+
+describe('background never snapshot materialization', { skip: !available && `agent binary not built at ${binary}` }, () => {
+  test('the pinned managed set replaces another replica and keeps untracked files', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pin-never-materialize';
+    const root = rootFor('never-materialize');
+    const sourceA = sourceTree('never-materialize-a', { 'common.txt': 'from A\n', 'only-a.txt': 'A only\n' });
+    const sourceB = sourceTree('never-materialize-b', { 'common.txt': 'from B\n', 'only-b.txt': 'B only\n' });
+    const client = await connectProcess(binary);
+    try {
+      const first = await syncWorkspace(client, matcher, {
+        mode: 'apply', workspaceId, source: sourceA, root, excludes: [], owner: 'session:pin-a',
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:held-a', prefer: 0, maxReplicas: 2,
+      });
+      let second;
+      try {
+        second = await syncWorkspace(client, matcher, {
+          mode: 'apply', workspaceId, source: sourceB, root, excludes: [], owner: 'session:pin-b', maxReplicas: 2,
+        });
+      } finally {
+        await holder.release();
+      }
+      assert.ok(second.replicaId >= 1);
+      const secondRoot = `${root}.fleet/replicas/${second.replicaId}`;
+      fs.writeFileSync(path.join(secondRoot, 'keep.tmp'), 'untracked\n');
+      fs.writeFileSync(path.join(secondRoot, 'excluded.tmp'), 'excluded\n');
+
+      const holdFirst = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:pin-holder', prefer: first.replicaId, maxReplicas: 2,
+      });
+      try {
+        const prepared = await prepareBackgroundRun(client, workspaceConfig(workspaceId, sourceA), hostFor(root), {
+          argv: ['true'],
+          sync: 'never',
+          owner: 'session:pin-a',
+          maxReplicas: 2,
+          excludes: ['excluded.tmp'],
+        });
+        assert.equal(prepared.sync.replicaId, first.replicaId);
+        assert.equal(prepared.syncPolicy.deleteManaged, true);
+        assert.deepEqual(prepared.syncPolicy.excludes, ['excluded.tmp']);
+
+        const store = new JobStore(jobRoot());
+        store.ensure();
+        const core = new SupervisorCore({
+          store,
+          instance: 'inst',
+          startedAt: 1,
+          version: 'test',
+          executor: {
+            connect: async () => connectProcess(binary),
+            start: startExecCommand,
+          },
+        });
+        const jobId = 'job-eeeeeeeeeeeeeeeeeeeeeeee';
+        store.createRequest(request(jobId, workspaceId, root, {
+          argv: ['true'],
+          expectedManifestDigest: prepared.sync.manifestDigest,
+          preferReplica: prepared.sync.replicaId,
+          syncPolicy: prepared.syncPolicy,
+          pinId: prepared.pin.pinId,
+          pinExpiresAt: prepared.pin.expiresAt,
+          maxReplicas: 2,
+        }));
+        await core.tick();
+        await settle();
+        let record = store.readJob(jobId);
+        for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          record = store.readJob(jobId);
+        }
+        assert.equal(record.state, 'succeeded', record.error ?? 'job did not run');
+
+        assert.equal(fs.readFileSync(path.join(secondRoot, 'common.txt'), 'utf8'), 'from A\n');
+        assert.equal(fs.readFileSync(path.join(secondRoot, 'only-a.txt'), 'utf8'), 'A only\n');
+        assert.equal(fs.existsSync(path.join(secondRoot, 'only-b.txt')), false);
+        assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
+        assert.equal(fs.readFileSync(path.join(secondRoot, 'excluded.tmp'), 'utf8'), 'excluded\n');
+        const listed = await poolStatus(client, workspaceId, root);
+        assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).manifestDigest, prepared.sync.manifestDigest);
+
+        // A later full sync of the pinned source uses replica 1 while replica 0 is still held,
+        // refreshes a missing stat baseline, and leaves no ghost from the old managed set.
+        const derivedState = path.join(agentState, workspaceId, 'replicas', String(second.replicaId));
+        fs.rmSync(path.join(derivedState, 'stat.json'), { force: true });
+        const full = await syncWorkspace(client, matcher, {
+          mode: 'apply', workspaceId, source: sourceA, root, excludes: ['excluded.tmp'], owner: 'session:full', maxReplicas: 2,
+        });
+        assert.equal(full.replicaId, second.replicaId);
+        assert.equal(full.generation, record.generation, 'a matching full sync must not bump the generation');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(derivedState, 'stat.json'), 'utf8')).manifestDigest, prepared.sync.manifestDigest);
+        assert.equal(fs.existsSync(path.join(secondRoot, 'only-b.txt')), false);
+        assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
+      } finally {
+        await holdFirst.release();
+      }
+    } finally {
+      client.close();
+    }
+  });
+});

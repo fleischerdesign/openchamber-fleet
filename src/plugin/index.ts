@@ -341,7 +341,7 @@ function syncLabelOf(sync: { changes: number } | null | undefined): string {
   return sync.changes === 0 ? 'Up to date' : `${sync.changes} change${sync.changes === 1 ? '' : 's'}`;
 }
 
-function runOutput(
+export function runOutput(
   config: WorkspaceConfig,
   host: HostConfig,
   argv: string[],
@@ -386,7 +386,9 @@ function runOutput(
     signal,
     jobId,
     supervised,
-    replicaId: replicaId ?? exec?.replicaId ?? sync?.replicaId ?? null,
+    replicaId: background
+      ? replicaId ?? exec?.replicaId ?? null
+      : exec?.replicaId ?? sync?.replicaId ?? null,
     syncLabel: target === 'scratch' ? 'Remote-only' : syncLabelOf(sync),
     syncChanges: sync?.changes ?? 0,
     syncGeneration: sync?.generation ?? null,
@@ -400,18 +402,20 @@ function runOutput(
   };
 }
 
-function execOutput(
+export function execOutput(
   config: WorkspaceConfig,
   host: HostConfig,
   argv: string[],
   background: boolean,
   result: Awaited<ReturnType<typeof execCommand>>,
   supervised = false,
+  target = 'workspace',
 ): Record<string, unknown> {
   return {
     workspace: workspaceLabel(config),
     workspaceId: config.name,
     workspaceSource: config.source ?? 'file',
+    target,
     host: host.alias,
     argv,
     commandLabel: commandLabelOf(argv),
@@ -432,9 +436,39 @@ function execOutput(
   };
 }
 
-function storedJobOutput(record: StoredJob): Record<string, unknown> {
+export function backgroundExecOutput(
+  config: WorkspaceConfig,
+  host: HostConfig,
+  argv: string[],
+  record: StoredJob,
+): Record<string, unknown> {
+  return {
+    workspace: workspaceLabel(config),
+    target: record.target ?? 'workspace',
+    host: host.alias,
+    argv,
+    commandLabel: commandLabelOf(argv),
+    background: true,
+    supervised: record.supervised === true,
+    modeLabel: record.supervised === true ? 'Background job · detached' : 'Background job',
+    jobId: record.jobId,
+    replicaId: record.replicaId ?? null,
+    generation: record.generation ?? null,
+    manifestDigest: record.manifestDigest ?? null,
+    state: record.state,
+    stateLabel: stateLabelOf(record.state),
+    exitCode: null,
+    exitLabel: exitLabelOf(null, null, record.state),
+    signal: null,
+    stdout: '',
+    stderr: '',
+  };
+}
+
+export function storedJobOutput(record: StoredJob): Record<string, unknown> {
   return {
     workspace: record.workspace,
+    target: record.target ?? 'workspace',
     host: record.host,
     jobId: record.jobId,
     argv: record.argv,
@@ -691,24 +725,12 @@ export default {
               startupSignal: context?.signal,
               agentPath: agentPath(),
             });
-            return jsonResult({
-              workspace: workspaceLabel(config),
-              target: selected,
+            return jsonResult(backgroundExecOutput(config, host, exec.argv, record), {
               host: host.alias,
-              argv: exec.argv,
-              commandLabel: commandLabelOf(exec.argv),
+              jobId: record.jobId,
               background: true,
               supervised: record.supervised === true,
-              modeLabel: record.supervised === true ? 'Background job · detached' : 'Background job',
-              jobId: record.jobId,
-              state: record.state,
-              stateLabel: stateLabelOf(record.state),
-              exitCode: null,
-              exitLabel: exitLabelOf(null, null, record.state),
-              signal: null,
-              stdout: '',
-              stderr: '',
-            }, { host: host.alias, jobId: record.jobId, background: true, supervised: record.supervised === true });
+            });
           }
 
           const progress = progressReporter(context);
@@ -1067,13 +1089,15 @@ export default {
             host: host.alias,
             artifact,
             destination: target,
+            replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           }, [`${path.dirname(target)}/*`]);
-          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${artifact}->${target}`], {
+          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
             workspace: workspaceLabel(config),
             target: selected,
             host: host.alias,
             artifact,
             destination: target,
+            replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           });
           const relative = path.relative(config.dir, target);
           if (relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -1251,13 +1275,15 @@ export default {
             host: host.alias,
             source: remotePath,
             destination,
+            replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           }, [`${path.dirname(destination)}/*`]);
-          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${remotePath}->${destination}`], {
+          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
             workspace: workspaceLabel(config),
             target: selected,
             host: host.alias,
             source: remotePath,
             destination,
+            replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           });
           const relative = path.relative(config.dir, destination);
           if (relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -1304,6 +1330,7 @@ export default {
         input: schema({ jobId: string }, ['jobId']),
         output: output({
           workspace: string, target: string, host: string, jobId: string,
+          argv: stringArray, commandLabel: string,
           replicaId: { type: ['number', 'null'] }, generation: { type: ['number', 'null'] }, manifestDigest: { type: ['string', 'null'] },
           state: string, stateLabel: string,
           runLabel: string, supervised: boolean,
@@ -1311,7 +1338,7 @@ export default {
           startedAt: { type: 'number' }, endedAt: { type: ['number', 'null'] },
           stdoutBytes: { type: 'number' }, stderrBytes: { type: 'number' },
           stdoutTail: string, stderrTail: string, error: { type: ['string', 'null'] },
-        }, ['workspace', 'host', 'jobId', 'replicaId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
+        }, ['workspace', 'target', 'host', 'jobId', 'argv', 'commandLabel', 'replicaId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
         async execute(input, context) {
           if (typeof input.jobId !== 'string') throw new AgentError('INVALID_REQUEST', 'jobId is required');
           const job = await registry.status(input.jobId, sessionIDOf(context));
@@ -1326,13 +1353,16 @@ export default {
         options: { codemode: false, permission: 'fleet.job.cancel' },
         input: schema({ jobId: string }, ['jobId']),
         output: output({
-          workspace: string, target: string, host: string, jobId: string, state: string, stateLabel: string,
+          workspace: string, target: string, host: string, jobId: string,
+          argv: stringArray, commandLabel: string,
+          replicaId: { type: ['number', 'null'] }, generation: { type: ['number', 'null'] }, manifestDigest: { type: ['string', 'null'] },
+          state: string, stateLabel: string,
           runLabel: string, supervised: boolean,
           exitCode: { type: ['number', 'null'] }, exitLabel: string, signal: { type: ['number', 'null'] },
           startedAt: { type: 'number' }, endedAt: { type: ['number', 'null'] },
           stdoutBytes: { type: 'number' }, stderrBytes: { type: 'number' },
           stdoutTail: string, stderrTail: string, error: { type: ['string', 'null'] },
-        }, ['workspace', 'host', 'jobId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
+        }, ['workspace', 'target', 'host', 'jobId', 'argv', 'commandLabel', 'replicaId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
         async execute(input, context) {
           if (typeof input.jobId !== 'string') throw new AgentError('INVALID_REQUEST', 'jobId is required');
           const job = await registry.status(input.jobId, sessionIDOf(context));

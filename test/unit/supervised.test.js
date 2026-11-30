@@ -318,7 +318,16 @@ describe('supervisor protocol coexistence', () => {
     discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
     const { ctx } = harness(store);
     const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
+    let drains = 0;
+    const originalDrain = store.requestDrain.bind(store);
+    store.requestDrain = (instance) => {
+      drains += 1;
+      return originalDrain(instance);
+    };
     assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(store.readDrain()?.instance, 'sup');
+    assert.equal(await supervised.start(startInput(config())), null);
+    assert.equal(drains, 1);
 
     const calls = [];
     const client = {
@@ -357,6 +366,7 @@ describe('supervisor protocol coexistence', () => {
     await wait(100);
     assert.equal(store.readJob(jobId).state, 'running');
     assert.equal(notifications.length, 0);
+    assert.equal(store.readDrain()?.instance, 'sup');
     registry.cleanup();
   });
 });

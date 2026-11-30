@@ -966,6 +966,8 @@ export interface ExecResult {
 
 export interface ExecHandle {
   readonly jobId: string;
+  /** Replica the remote job actually started on; absent only for an unmanaged scratch job. */
+  readonly replicaId?: number;
   readonly result: Promise<ExecResult>;
   cancel(graceMs?: number): Promise<void>;
   close(): void;
@@ -1158,6 +1160,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
 
     return {
       jobId: start.jobId,
+      ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),
       result,
       async cancel(graceMs = 2000) {
         await client.request('exec.cancel', { jobId: start.jobId, graceMs });
@@ -1466,13 +1469,19 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
       options.signal,
     );
   } else {
+    replicaId = await resolveReadReplica(
+      client,
+      options.workspaceId,
+      options.root,
+      options.replicaId,
+      options.signal,
+    );
     const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
     if (probe.state !== 'READY') {
       throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
         state: probe.state,
       });
     }
-    replicaId = 0;
   }
   if (options.expectedParentDev !== undefined
     && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {

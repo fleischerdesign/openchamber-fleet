@@ -664,19 +664,33 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         connect: async () => connectProcess(binary),
         start: startExecCommand,
       });
+      const started = path.join(base, 'job-replica-started');
+      const release = path.join(base, 'job-replica-release');
+      fs.rmSync(started, { force: true });
+      fs.rmSync(release, { force: true });
       try {
         const record = await registry.start({
           config: workspaceConfig(workspaceId, source),
           host: hostFor(root),
           sessionID: 'ses_job_replica',
-          argv: ['sh', '-c', 'printf job-output > job.txt'],
+          argv: ['sh', '-c', 'printf running > "$MARK"; i=0; while [ ! -f "$RELEASE" ] && [ "$i" -lt 400 ]; do i=$((i+1)); sleep 0.05; done; printf job-output > job.txt'],
+          env: { MARK: started, RELEASE: release },
           expectedManifestDigest: second.sync.manifestDigest,
           preferReplica: second.replicaId,
           syncPolicy: { excludes: [], preserve: [], deleteManaged: true },
           owner: 'session:job-replica',
           agentPath: binary,
         });
+        assert.equal(record.replicaId, second.replicaId, 'the running record carries the actual replica');
         let completed = record;
+        for (let attempt = 0; attempt < 100 && !fs.existsSync(started); attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(fs.existsSync(started), true);
+        const running = await registry.status(record.jobId, 'ses_job_replica');
+        assert.equal(running.state, 'running');
+        assert.equal(running.replicaId, second.replicaId);
+        fs.writeFileSync(release, '');
         for (let attempt = 0; attempt < 300; attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 50));
           completed = await registry.status(record.jobId, 'ses_job_replica');
@@ -880,6 +894,53 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     }
   });
 
+  test('a lowered maxReplicas still lists and addresses every existing replica', { timeout: 60_000 }, async () => {
+    const workspaceId = 'pool-lowered-cap';
+    const root = rootFor('lowered-cap');
+    const source = sourceTree('lowered-cap', { 'file.txt': 'cap\n' });
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+        argv: ['true'], sync: 'apply', owner: 'session:cap-a', maxReplicas: 2,
+      });
+      const holder = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:cap-holder', prefer: 0, maxReplicas: 2,
+      });
+      try {
+        await runWorkspace(client, workspaceConfig(workspaceId, source), hostFor(root), {
+          argv: ['true'], sync: 'apply', owner: 'session:cap-b', maxReplicas: 2,
+        });
+      } finally {
+        await holder.release();
+      }
+      const lowered = await acquireClaim(client, {
+        workspaceId, root, owner: 'session:cap-lowered', maxReplicas: 1,
+      });
+      await lowered.release();
+      const listed = await poolStatus(client, workspaceId, root);
+      assert.equal(listed.maxReplicas, 1);
+      assert.deepEqual(listed.replicas.map((replica) => replica.replicaId).sort(), [0, 1]);
+      await assert.rejects(downloadFile(client, {
+        workspaceId,
+        root,
+        path: 'file.txt',
+        dest: path.join(base, 'lowered-cap.txt'),
+        overwrite: true,
+      }), (error) => error.code === 'REPLICA_REQUIRED' && error.details.replicas.length === 2);
+      const explicit = await downloadFile(client, {
+        workspaceId,
+        root,
+        path: 'file.txt',
+        dest: path.join(base, 'lowered-cap-explicit.txt'),
+        overwrite: true,
+        replicaId: 1,
+      });
+      assert.equal(explicit.replicaId, 1);
+    } finally {
+      client.close();
+    }
+  });
+
   test('a pinned manifest survives store.gc until it is unpinned', { timeout: 60_000 }, async () => {
     const workspaceId = 'pool-pin-gc';
     const root = rootFor('pin-gc');
@@ -965,6 +1026,14 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
       });
       assert.equal(downloaded.replicaId, 0);
       assert.equal(fs.readFileSync(destination, 'utf8'), 'old-ok');
+      await assert.rejects(downloadFile(client, {
+        workspaceId,
+        root,
+        path: 'old.txt',
+        dest: path.join(base, 'old-download-explicit.txt'),
+        overwrite: true,
+        replicaId: 1,
+      }), (error) => error.code === 'REPLICA_UNKNOWN');
     } finally {
       client.close();
     }

@@ -182,6 +182,38 @@ describe('background routing', () => {
     assert.equal(calls[0][1].pinId, 'pin-1');
   });
 
+  test('a failed unpin is logged and does not change the fallback outcome', async () => {
+    const warnings = [];
+    const calls = [];
+    const client = {
+      request: async (method) => {
+        calls.push(method);
+        if (method === 'store.unpin') throw new Error('store is busy');
+        throw new Error(`unexpected ${method}`);
+      },
+      close() {},
+    };
+    const supervised = { start: async () => null };
+    const inProcess = {
+      start: async () => {
+        calls.push('inProcess');
+        return { jobId: 'job-fallback', state: 'running' };
+      },
+    };
+    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'fleet-agent', {
+      supervised,
+      inProcess,
+      connect: async () => client,
+      warn: (message) => warnings.push(message),
+    });
+    const result = await jobs.start(input({ pinId: 'pin-failed' }));
+    assert.equal(result.jobId, 'job-fallback');
+    assert.deepEqual(calls, ['store.unpin', 'inProcess']);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /pin-failed/);
+    assert.match(warnings[0], /store is busy/);
+  });
+
   test('a supervisor error unpins and does not start an in-process job', async () => {
     const calls = [];
     const client = {

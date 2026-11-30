@@ -14,12 +14,14 @@ export interface BackgroundJobsOptions {
   readonly executor?: JobExecutor;
   /** Connection used only to release a preparatory manifest pin; tests inject it. */
   readonly connect?: typeof connectSsh;
+  readonly warn?: (message: string) => void;
 }
 
 export class BackgroundJobs {
   private readonly inProcess: FleetJobRegistry;
   private readonly supervised: SupervisedJobRegistry;
   private readonly connect: typeof connectSsh;
+  private readonly warn: (message: string) => void;
   private readonly deletion = new AbortController();
 
   constructor(
@@ -30,6 +32,7 @@ export class BackgroundJobs {
     this.inProcess = options.inProcess ?? new FleetJobRegistry(ctx, agentPath, options.executor);
     this.supervised = options.supervised ?? new SupervisedJobRegistry(ctx, options.supervisedOptions);
     this.connect = options.connect ?? connectSsh;
+    this.warn = options.warn ?? ((message) => console.warn(message));
   }
 
   async start(input: StartJobInput): Promise<StoredJob> {
@@ -58,8 +61,10 @@ export class BackgroundJobs {
       } finally {
         client.close();
       }
-    } catch {
+    } catch (error) {
       // Best effort: the pin expires on its own and must not change the job outcome.
+      const reason = error instanceof Error ? error.message : String(error);
+      this.warn(`[openchamber-fleet] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
     }
   }
 
