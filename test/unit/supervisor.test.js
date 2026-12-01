@@ -542,7 +542,7 @@ describe('supervisor replica-capacity admission', () => {
     const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
     const ids = Array.from({ length: 4 }, (_, index) => `job-${index.toString(16).padStart(24, '0')}`);
     for (const jobId of ids) {
-      store.createRequest(request(jobId, { workspace: 'a', maxReplicas: 2 }));
+      store.createRequest(request(jobId, { workspace: 'a', maxReplicas: 2, requestedAt: Date.now() }));
     }
     await core.tick();
     await settle();
@@ -565,9 +565,9 @@ describe('supervisor replica-capacity admission', () => {
     store.ensure();
     const { calls, pendings, executor } = capacityExecutor();
     const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
-    store.createRequest(request('job-100000000000000000000000', { workspace: 'a', maxReplicas: 1 }));
-    store.createRequest(request('job-200000000000000000000000', { workspace: 'a', maxReplicas: 1 }));
-    store.createRequest(request('job-300000000000000000000000', { workspace: 'b', maxReplicas: 1 }));
+    store.createRequest(request('job-100000000000000000000000', { workspace: 'a', maxReplicas: 1, requestedAt: Date.now() }));
+    store.createRequest(request('job-200000000000000000000000', { workspace: 'a', maxReplicas: 1, requestedAt: Date.now() }));
+    store.createRequest(request('job-300000000000000000000000', { workspace: 'b', maxReplicas: 1, requestedAt: Date.now() }));
     await core.tick();
     await settle();
     assert.equal(calls.connect, 2);
