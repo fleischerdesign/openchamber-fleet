@@ -128,7 +128,7 @@ not compatibility.
 | Name probe, `NAME_COLLISION`, exact `Foo`/`foo`, preview hint vs claim probe | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/v1/protocol.test.js` |
 | File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
 | Pure sweep deepest-first, replaced delete vs overwrite, retained directory, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
-| Fleet `.fleet-tmp-*` cleanup in a commit and an exec establish: no grant, no generation/manifest change, symlink unlinked, excluded subtree untouched | INV-27 | `sync::tests::a_commit_and_a_verify_sweep_fleet_temporary_leftovers`, `session::tests::exec_start_establishes_the_one_managed_contract` |
+| Created-root `.fleet-tmp-*` cleanup in a commit and an exec establish: no grant, no generation/manifest change, symlink unlinked, excluded subtree untouched; adopted root treats it as a foreign delete needing the grant | INV-27 | `sync::tests::a_commit_and_a_verify_sweep_fleet_temporary_leftovers`, `sync::tests::an_adopted_root_needs_a_grant_for_a_foreign_fleet_temporary`, `session::tests::exec_start_establishes_the_one_managed_contract` |
 | Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
 | Root identity mismatch and unrecorded root retention | INV-13 | `agent/src/sync.rs` tests, `agent/src/pool.rs` tests |
 | `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
@@ -197,7 +197,7 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 269 passed.
+- `cd agent && nix develop .. -c cargo test`: 270 passed.
 - `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
   v0.12 binary).
 - With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.

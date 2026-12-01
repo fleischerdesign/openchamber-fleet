@@ -128,12 +128,14 @@ desired path        page type differs from disk -> transition (delete pass), nev
   missing `state.policy` with a changed or absent policy digest is conservative until one commit
   stores the policy.
 - The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
-- Direct `.fleet-tmp-*` children of non-excluded directories are Fleet-owned cleanup, not foreign
-  entries: they are never in the ownership digest, need no grant, and the apply removes a file or
-  symlink (a symlink is unlinked as a link, never followed) and an empty directory deepest-first.
-  Cleanup never enters an excluded subtree and never changes the generation or the manifest;
-  `.fleet-probe-*` is left alone because a live probe may own it. The plan's cleanup list is
-  journaled and re-read at commit; a failed removal is `sweepSkipped`.
+- A direct `.fleet-tmp-*` child of a non-excluded directory is Fleet-owned cleanup only when the
+  root is recorded as `origin:"created"`: it is never in the ownership digest, needs no grant, and
+  the apply removes a file or symlink (a symlink is unlinked as a link, never followed) and an empty
+  directory deepest-first. Cleanup never enters an excluded subtree and never changes the generation
+  or the manifest; `.fleet-probe-*` is left alone because a live probe may own it. In an `adopted`
+  root the name gives no ownership: the path is an ordinary foreign delete, enters the ownership set
+  and digest, and needs the grant. The cleanup list is recorded at commit and journaled; a failed
+  removal is `sweepSkipped`.
 - Every protocol 1.3 transaction classifies and sweeps; there is no plain or lease contract. A sync
   sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was
   first established under that claim; after that the claim is marked `ever_synced` and later execs
@@ -170,7 +172,7 @@ desired path        page type differs from disk -> transition (delete pass), nev
   path that must end absent (a managed delete or a foreign sweep delete) whose object no longer
   matches `pre` is skipped as `changed`. Unchanged managed paths stay under drift repair.
 - The `applying` record carries `pre`: the object identity of every path named by a change,
-  transition or ownership entry, sorted by path bytes, and the plan's `.fleet-tmp-*` cleanup list. A file or symlink is
+  transition or ownership entry, sorted by path bytes, and the cleanup list recorded at commit. A file or symlink is
   `(type, dev, ino, birthNs?, size, mtimeNs)`; a directory is `(type, dev, ino, birthNs?)`;
   `other` never matches. ctime, the link count, the mode and atime are never part of it. Ownership
   paths copy the plan entry; every other path takes one commit-time `lstat`. A path with no `pre`

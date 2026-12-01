@@ -455,14 +455,16 @@ fn walk(
             retained_below = true;
             continue;
         }
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with(".fleet-tmp-"))
+        if input.origin == Origin::Created
+            && name
+                .to_str()
+                .is_some_and(|name| name.starts_with(".fleet-tmp-"))
         {
-            // A direct child of a walked, non-excluded directory with Fleet's temporary write
-            // name. It is Fleet-owned cleanup, not a foreign path: the apply unlinks it
-            // deepest-first without a grant. A symlink is collected here and unlinked as a link
-            // later; a directory is never entered.
+            // A created root owns its whole non-excluded area, so a direct child with Fleet's
+            // temporary write name is Fleet-owned cleanup: the apply unlinks it deepest-first
+            // without a grant. An adopted root does not own it; it falls through to the ordinary
+            // foreign classification and a delete needs the grant. A symlink is collected here
+            // and unlinked as a link later; a directory is never entered.
             cleanup.push(relative);
             continue;
         }

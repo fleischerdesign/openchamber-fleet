@@ -3157,6 +3157,82 @@ mod tests {
     }
 
     #[test]
+    fn an_adopted_root_needs_a_grant_for_a_foreign_fleet_temporary() {
+        let (root, state, _guard) = temp_workspace("adopted-tmp");
+        let mut replica = adopted_replica(&root, &state, &[("dir/app.txt", "keep\n")]);
+        let (_, digest) = file_entry("dir/app.txt", "keep\n");
+        put_blob(&replica, &digest, b"keep\n").unwrap();
+        let policy = managed_policy();
+        let leftover = root.join("dir/.fleet-tmp-user");
+        fs::write(&leftover, b"user").unwrap();
+
+        let desired = replica.manifest.clone();
+        let scan = scan_now(&replica, &desired, &policy);
+        assert!(
+            scan.cleanup.is_empty(),
+            "an adopted root must not own a temporary name: {scan:?}"
+        );
+        let entry = scan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "dir/.fleet-tmp-user")
+            .expect("the temporary is an ordinary foreign delete");
+        assert_eq!(entry.action, "delete");
+        assert!(scan.required);
+
+        // The point-of-use establish path must not delete a foreign path without a grant.
+        let error = establish_for_exec(&mut replica, &policy).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+        assert!(leftover.exists(), "the foreign temporary was deleted");
+
+        // A commit without the grant is refused and leaves the file.
+        let mut txn = begin_sweep(
+            &replica,
+            policy.clone(),
+            replica.generation,
+            "adopted-tmp-1",
+            "claim",
+        )
+        .unwrap();
+        add_entries(&mut txn, replica.manifest.entries.clone(), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership_required);
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+        assert!(leftover.exists(), "the refused commit deleted the file");
+        abort(&replica.state).unwrap();
+
+        // With the grant the delete is applied and does not change the generation or manifest.
+        let before_generation = replica.generation;
+        let before_digest = replica.manifest.digest.clone();
+        let scan = scan_now(&replica, &replica.manifest.clone(), &policy);
+        let grant = grant_for(&scan, &policy);
+        let mut txn = begin_sweep(
+            &replica,
+            policy.clone(),
+            before_generation,
+            "adopted-tmp-2",
+            "claim",
+        )
+        .unwrap();
+        add_entries(&mut txn, replica.manifest.entries.clone(), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, Some(&grant)).unwrap();
+        assert!(!leftover.exists(), "the granted delete was not applied");
+        assert_eq!(replica.generation, before_generation);
+        assert_eq!(replica.manifest.digest, before_digest);
+
+        // The durable grant also covers the point-of-use establish path.
+        fs::write(&leftover, b"again").unwrap();
+        let outcome = establish_for_exec(&mut replica, &policy).unwrap();
+        assert!(
+            !leftover.exists(),
+            "a durable grant did not cover the establish sweep"
+        );
+        assert_eq!(outcome.repaired, 0);
+    }
+
+    #[test]
     fn type_transitions_use_the_delete_pass_without_unsupported_metadata() {
         let (root, state, _guard) = temp_workspace("type-transitions");
         let mut replica = replica(&root, &state);
