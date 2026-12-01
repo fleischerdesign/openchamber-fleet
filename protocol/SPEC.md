@@ -212,13 +212,14 @@ journal and exclusive claim:
   derived root MUST NOT overlap another workspace's root or its own workspace root.
 - Replica ids are integers `0..maxReplicas-1`. A derived slot exists when its state directory or
   its root path exists, so a slot whose state directory was removed is still listed and counts
-  against `maxReplicas`. Creation uses the lowest id with no state directory when its root is
-  absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`; it moves past a root-only slot whose root
-  holds anything else. A full pool or an explicit `prefer` for such a protected slot
-  reports `RECOVERY_REQUIRED` with `{replicaId,cause,statePath,rootPath}`, never bare
-  `REPLICA_POOL_EXHAUSTED`. `maxReplicas` defaults to 4, is capped at 16, and is persisted in
-  `<state>/<ws>/pool.json` together with `replicaIdleHours` (default 168). `replicaIdleHours` is the
-  default eviction age; `idleMs` may override it per claim.
+  against `maxReplicas`. Creation uses the lowest id for which neither the state directory nor
+  the root path exists; a root-only slot is never a creation target, even when its root is empty or
+  holds only `.fleet-tmp-*`/`.fleet-probe-*`. A full pool or an explicit `prefer` for a protected
+  root-only slot reports `RECOVERY_REQUIRED` with `{replicaId,cause,statePath,rootPath}`; an empty
+  or temp-only root-only slot has no protected content and keeps bare `REPLICA_POOL_EXHAUSTED`,
+  and the human removes the empty directory. `maxReplicas` defaults to 4, is capped at 16, and is
+  persisted in `<state>/<ws>/pool.json` together with `replicaIdleHours` (default 168).
+  `replicaIdleHours` is the default eviction age; `idleMs` may override it per claim.
 - New derived replicas start empty and are materialized from the store (§7.6). They contain managed
   files only; excluded canonical paths are not copied.
 
@@ -328,9 +329,10 @@ names all start with `.fleet-tmp-` or `.fleet-probe-`. Any other root — a non-
 file, a symlink or a dangling symlink, an unreadable directory — is retained as `ROOT_MISMATCH`
 with `data:{root,reason:"unrecorded"}` and is never wiped or evicted. Such a slot still counts
 against `maxReplicas`; creation moves to the next id, and a full pool reports `RECOVERY_REQUIRED`
-with the cause. A slot stays a claim candidate while it exists, but a load failure alone never
-authorizes a wipe. When selection reaches an unloadable replica 0, the claim returns
-`STORE_CORRUPT` and does not continue to the next candidate. The root is renamed to
+with the cause. A root-only slot is never a creation target: an empty/temp-only one keeps bare
+exhaustion and the human removes it. A slot with a state directory stays a claim candidate while it
+exists, but a load failure alone never authorizes a wipe. When selection reaches an unloadable
+replica 0, the claim returns `STORE_CORRUPT` and does not continue to the next candidate. The root is renamed to
 `<root>.fleet/trash/<id>-<timestamp>` before deletion. A claim that races the sweep rechecks the
 enumerated identity under the registry lock and skips the vanished replica; it never claims a
 recreated empty tree. The replica tree, including untracked files, is removed; leftover trash is

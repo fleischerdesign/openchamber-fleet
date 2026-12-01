@@ -1114,12 +1114,21 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:long-hold', prefer: freshDerived.replicaId, maxReplicas: 3,
       });
+      // Make the metadata stale while the claim is held. Only the release refresh can save it
+      // from a sweep with a generous idle threshold; this is robust to a loaded test runner
+      // delaying the next claim by more than a second.
+      const freshMeta = path.join(
+        state, workspaceId, 'replicas', String(freshDerived.replicaId), 'meta.json',
+      );
+      const stale = JSON.parse(fs.readFileSync(freshMeta, 'utf8'));
+      stale.lastUsedAt = 0;
+      fs.writeFileSync(freshMeta, JSON.stringify(stale));
       await new Promise((resolve) => setTimeout(resolve, 1200));
       await holdLong.release();
       const afterRelease = await acquireClaim(client, {
         excludes: [],
         matcherDigest: await compileMatcherDigest(client, []),
-        workspaceId, root, owner: 'session:after-release', maxReplicas: 3, idleMs: 1000,
+        workspaceId, root, owner: 'session:after-release', maxReplicas: 3, idleMs: 60_000,
       });
       try {
         assert.equal(fs.existsSync(freshRoot), true, 'a just-released replica is not evicted');

@@ -65,7 +65,7 @@ not compatibility.
 | Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
 | Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption; an unrecorded root is retained | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js`, `test/v1/recovery-safety.test.js` |
 | Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
-| Root-only derived slot detection, counting, creation skip/reuse and `RECOVERY_REQUIRED` cause | POOL-15, WS-16 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
+| Root-only derived slot detection, counting, creation skip and `RECOVERY_REQUIRED` cause; empty slot keeps exhaustion | POOL-15, WS-16 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
 | Eviction hold without a birth time, without a recorded identity and for an adopted origin | POOL-16, INV-20 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
 | Adoption over a journal without state is refused with both paths | WS-17 | `agent/src/pool.rs` test, `test/v1/recovery-safety.test.js` |
 | Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/v1/pool.test.js` |

@@ -295,9 +295,10 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   wiped and claimed only when its root is absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`;
   any other root is retained `ROOT_MISMATCH` `reason:"unrecorded"`. A derived slot exists when its
   state directory or its root path exists, so a root-only slot is listed and counts against
-  `maxReplicas`. Creation moves past a protected root-only slot; an absent or temp-only root-only
-  slot is wiped and reused. A full pool or `prefer` for a protected slot reports
-  `RECOVERY_REQUIRED` with `{replicaId,cause,statePath,rootPath}`.
+  `maxReplicas`. A root-only slot is never a creation target, even when its root is empty or
+  temp-only: it keeps bare exhaustion and the human removes the empty directory. A full pool or
+  `prefer` for a protected root-only slot reports `RECOVERY_REQUIRED` with
+  `{replicaId,cause,statePath,rootPath}`.
   When selection reaches an unloadable replica 0, the claim returns `STORE_CORRUPT` and does not
   continue to the next candidate. `Changed` makes the claim re-enumerate the candidates once and
   retry.

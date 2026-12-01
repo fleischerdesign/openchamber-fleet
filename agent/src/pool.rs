@@ -1051,7 +1051,8 @@ fn ordered_candidates(workspace: &Workspace, request: &ClaimRequest, max: u64) -
 }
 
 /// Why a root-only slot (state directory removed) must keep its id. Only a root that `retained`
-/// refuses to touch is protected; an absent or empty/temp-only root is reusable by creation.
+/// refuses to touch is protected; an empty/temp-only root-only slot has no protected content but
+/// is still not a creation target, so a full pool keeps bare exhaustion and a human removes it.
 fn root_only_retention(workspace: &Workspace, id: u64) -> Option<Retention> {
     if id == 0 {
         return None;
@@ -1068,19 +1069,8 @@ fn first_root_only_retention(workspace: &Workspace, max: u64) -> Option<(u64, Re
     (1..max).find_map(|id| root_only_retention(workspace, id).map(|cause| (id, cause)))
 }
 
-/// Whether creation may use `id`. A state directory always keeps the id. A root-only slot keeps it
-/// when `retained` protects the root; an absent or empty/temp-only root is safe to wipe and reuse.
-fn creation_slot_available(workspace: &Workspace, id: u64) -> bool {
-    let state = workspace::replica_state(&workspace.state, id);
-    if entry_exists(&state) {
-        return false;
-    }
-    let root = workspace::replica_root(&workspace.root, id);
-    !entry_exists(&root) || retained(&state, &root).is_none()
-}
-
 fn lowest_free_id(workspace: &Workspace, max: u64) -> Option<u64> {
-    (1..max).find(|id| creation_slot_available(workspace, *id))
+    (1..max).find(|id| !exists(workspace, *id))
 }
 
 fn count_replicas(workspace: &Workspace, max: u64) -> u64 {
@@ -1558,9 +1548,9 @@ pub fn claim(
         };
         let created = {
             let _lock = workspace::registry_lock().map_err(PoolError::other)?;
-            // Recheck the same predicate `lowest_free_id` uses: a state directory, or a root-only
-            // slot that `retained` protects, must not be created over.
-            if !creation_slot_available(workspace, id) {
+            // Recheck the same predicate `lowest_free_id` uses: neither a state directory nor a
+            // root path may be created over.
+            if exists(workspace, id) {
                 None
             } else {
                 Some(create_replica_locked(workspace, id)?)
@@ -2568,7 +2558,8 @@ mod tests {
             let ws = workspace(&base);
             seed_state(&ws, 0, &Manifest::empty());
             let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
-            fs::remove_dir_all(&state1).unwrap();
+            fs::remove_file(state1.join("state.json")).unwrap();
+            fs::remove_file(state1.join("manifest.json")).unwrap();
             if let Some(name) = temporary {
                 fs::write(root1.join(name), b"temporary\n").unwrap();
             }
@@ -2577,8 +2568,7 @@ mod tests {
             hold.prefer = Some(0);
             let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
             let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
-            assert_eq!(claimed.replica_id, 1, "{label}: the empty slot is reused");
-            assert!(claimed.created, "{label}: creation made a fresh replica");
+            assert_eq!(claimed.replica_id, 1, "{label}: the empty slot is claimed");
             assert!(root1.is_dir(), "{label}: the root is recreated");
             if let Some(name) = temporary {
                 assert!(
@@ -2589,6 +2579,32 @@ mod tests {
             drop(claimed);
             drop(zero);
         }
+    }
+
+    #[test]
+    fn an_empty_root_only_slot_is_not_a_creation_target() {
+        let base = temp("root-only-empty");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::remove_dir_all(&state1).unwrap();
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        let mut full = request("victim");
+        full.max_replicas = Some(2);
+        let error = claim(&ws, &full, load_policy(&ws)).unwrap_err();
+        assert_eq!(
+            error.code, "REPLICA_POOL_EXHAUSTED",
+            "an empty root-only slot has no protected content but keeps bare exhaustion"
+        );
+        assert!(root1.is_dir(), "the empty root-only slot is not removed");
+        assert!(
+            !state1.exists(),
+            "creation did not land on the root-only slot"
+        );
+        drop(zero);
     }
 
     #[test]
