@@ -369,14 +369,27 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
   const acceptRoot = acceptRootDigestOf(parsed.flags);
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {
-    const result = await recoverWorkspace(
-      client,
-      config.name,
-      host.root,
-      flagSet(parsed.flags, 'abort') ? 'abort' : 'recover',
-      undefined,
-      acceptRoot,
-    );
+    let result;
+    try {
+      result = await recoverWorkspace(
+        client,
+        config.name,
+        host.root,
+        flagSet(parsed.flags, 'abort') ? 'abort' : 'recover',
+        undefined,
+        acceptRoot,
+      );
+    } catch (error) {
+      if (error instanceof AgentError && error.code === 'ROOT_MISMATCH') {
+        const data = error.details as { reaccept?: unknown; consentDigest?: unknown };
+        if (data.reaccept === true && typeof data.consentDigest === 'string') {
+          process.stderr.write(
+            `  consent: fleet recover --host ${host.alias} --accept-root ${data.consentDigest}\n`,
+          );
+        }
+      }
+      throw error;
+    }
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;

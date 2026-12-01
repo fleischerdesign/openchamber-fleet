@@ -400,4 +400,75 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     assert.equal(result.blocked[0].replicaId, 1);
     assert.equal(result.blocked[0].code, 'ROOT_MISMATCH');
   });
+
+  test('prints consent for a journaled replica 0 whose recovery fails on the root', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'recover-consent-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'consent through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'recover-consent',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'recover-consent',
+        source: path.join(project),
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+
+    const workspaceState = path.join(stateDir, 'recover-consent');
+    const stateFile = path.join(workspaceState, 'state.json');
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const actual = fs.statSync(remoteRoot);
+    fs.writeFileSync(path.join(workspaceState, 'journal.json'), JSON.stringify({
+      schema: 3,
+      txnId: 'cli-consent-txn',
+      workspace: 'recover-consent',
+      baseGeneration: state.generation,
+      phase: 'applying',
+      policy: { excludes: [] },
+      matcherDigest: state.policy.matcherDigest,
+      claimId: 'cli-consent-claim',
+      replicaId: 0,
+      entries: [],
+      rootIdentity: { dev: actual.dev, ino: actual.ino },
+      startedAt: Date.now(),
+    }));
+    state.rootIdentity = { dev: actual.dev + 1, ino: actual.ino };
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+
+    const result = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /ROOT_MISMATCH/);
+    assert.match(result.stderr, /consent: fleet recover --host local --accept-root sha256:[0-9a-f]{64}/);
+  });
 });
