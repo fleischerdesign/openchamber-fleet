@@ -7,7 +7,7 @@
 //! shows completed. Resume never wipes the tree. Protocol 1.3 has one managed sync contract:
 //! every transaction classifies ownership, enforces the grant and sweeps.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -1325,10 +1325,12 @@ pub fn establish_invariant(
                 input.mtime_watermark,
             )?;
             // A transition or a missing desired directory is applied by the engine before the
-            // drift pass sees it, so its count must include what the engine materialized.
-            let repaired = engine.applied + verify_and_repair_manifest(replica, input.desired)?;
+            // drift pass sees it, and the trusted baseline can report the same path again after
+            // the engine rewrote it. Count restored paths, not engine events plus repairs.
+            let mut repaired = engine.applied;
+            repaired.extend(verify_and_repair_manifest(replica, input.desired)?);
             Ok(InvariantOutcome {
-                repaired,
+                repaired: repaired.len(),
                 skipped: engine.skipped,
             })
         }
@@ -1523,7 +1525,7 @@ fn repair_drift(
 #[allow(dead_code)]
 pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, SyncError> {
     let manifest = replica.manifest.clone();
-    verify_and_repair_manifest(replica, &manifest)
+    Ok(verify_and_repair_manifest(replica, &manifest)?.len())
 }
 
 /// Verify and repair a policy-filtered manifest. `exec.start` uses this so an excluded local file
@@ -1532,13 +1534,13 @@ pub fn verify_and_repair_filtered(
     replica: &mut Replica,
     manifest: &Manifest,
 ) -> Result<usize, SyncError> {
-    verify_and_repair_manifest(replica, manifest)
+    Ok(verify_and_repair_manifest(replica, manifest)?.len())
 }
 
 fn verify_and_repair_manifest(
     replica: &mut Replica,
     manifest: &Manifest,
-) -> Result<usize, SyncError> {
+) -> Result<BTreeSet<String>, SyncError> {
     check_root_identity(replica)?;
     let cache_path = replica.stat_file();
     let cache = stat::read(&cache_path);
@@ -1560,7 +1562,7 @@ fn verify_and_repair_manifest(
     };
     if drift.is_empty() {
         if trusted {
-            return Ok(0);
+            return Ok(BTreeSet::new());
         }
         let fresh = stat::capture(
             &replica.root,
@@ -1570,7 +1572,7 @@ fn verify_and_repair_manifest(
         )?;
         let _lock = workspace::registry_lock()?;
         stat::write(&cache_path, &fresh)?;
-        return Ok(0);
+        return Ok(BTreeSet::new());
     }
     let mut mtime_watermark = cache
         .as_ref()
@@ -1594,7 +1596,7 @@ fn verify_and_repair_manifest(
         let _lock = workspace::registry_lock()?;
         stat::write(&cache_path, &fresh)?;
     }
-    Ok(drift.len())
+    Ok(drift.into_iter().collect())
 }
 
 /// Verify, repair and sweep at a point of use with no planned manifest change.
@@ -1958,11 +1960,12 @@ fn directory_check(
     Ok(())
 }
 
-/// What the apply engine changed. `applied` counts desired directories it created plus transition
-/// paths it wrote; a commit ignores it, and verify-only adds it to the drift repair count.
+/// What the apply engine changed. `applied` holds the desired directories it created and the
+/// transition paths it wrote, each path once; a commit ignores it, and verify-only unions it with
+/// the drift repair paths.
 #[derive(Debug, Default)]
 struct EngineOutcome {
-    applied: usize,
+    applied: BTreeSet<String>,
     skipped: Vec<SweepSkip>,
 }
 
@@ -2058,7 +2061,7 @@ fn run_engine(
         .iter()
         .map(|transition| transition.path.as_str())
         .collect();
-    let mut applied = 0usize;
+    let mut applied: BTreeSet<String> = BTreeSet::new();
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(&replica.root).map_err(io_message)?.dev()
@@ -2229,7 +2232,7 @@ fn run_engine(
         match fs::symlink_metadata(&absolute) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 apply_directory(replica, entry).map_err(WriteFailure::into_sync_error)?;
-                applied += 1;
+                applied.insert(entry.path.clone());
                 continue;
             }
             Err(error) => return Err(SyncError::from(io_message(error))),
@@ -2370,7 +2373,7 @@ fn run_engine(
         if entry.is_symlink() {
             write_symlink(replica, entry).map_err(WriteFailure::into_sync_error)?;
             if transition_paths.contains(path) {
-                applied += 1;
+                applied.insert(path.to_string());
             }
             continue;
         }
@@ -2387,7 +2390,7 @@ fn run_engine(
         )
         .map_err(WriteFailure::into_sync_error)?;
         if transition_paths.contains(path) {
-            applied += 1;
+            applied.insert(path.to_string());
         }
         if !wrote {
             wrote = true;

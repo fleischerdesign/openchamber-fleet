@@ -6347,6 +6347,69 @@ mod tests {
     }
 
     #[test]
+    fn exec_start_counts_a_restored_transition_once() {
+        let (root, _state, _env) = pool_workspace("exec-transition-report");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-transition-report","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let first_claim = claim_replica_zero(&mut session, "exec-transition-report");
+        let (generation, manifest) = commit_file(
+            &mut session,
+            "exec-transition-report",
+            &first_claim,
+            0,
+            "target.txt",
+            b"payload",
+        );
+        assert_eq!(generation, 1);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r1","method":"replica.release","params":{"claimId":first_claim}}),
+        );
+
+        // A trusted baseline plus an engine transition must count one restored path, not both the
+        // engine event and the drift repair that follows it.
+        for replacement in ["symlink", "directory"] {
+            if replacement == "symlink" {
+                fs::remove_file(root.join("target.txt")).unwrap();
+                std::os::unix::fs::symlink("elsewhere", root.join("target.txt")).unwrap();
+            } else {
+                fs::remove_file(root.join("target.txt")).unwrap();
+                fs::create_dir(root.join("target.txt")).unwrap();
+            }
+            let claim = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                    "workspaceId":"exec-transition-report","operationId":"transition","excludes":[],
+                    "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false}}),
+            );
+            let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+            let job = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                    "workspaceId":"exec-transition-report","claimId":claim_id,
+                    "expectedManifestDigest":manifest,"argv":["true"]}}),
+            );
+            assert_eq!(job["result"]["repaired"], 1, "{replacement}: {job}");
+            let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+            wait_terminal(&mut session, &job_id);
+            let metadata = fs::symlink_metadata(root.join("target.txt")).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"payload");
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"r2","method":"replica.release","params":{"claimId":claim_id}}),
+            );
+        }
+    }
+
+    #[test]
     fn previewing_an_unmanaged_root_scans_it_read_only_when_adopt_is_requested() {
         let (root, state, _env) = pool_workspace("adopt-preview");
         fs::write(root.join("existing.txt"), b"existing").unwrap();

@@ -167,7 +167,7 @@ not compatibility.
 | Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
 | Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
-| `exec.start` reports `repaired` (including a recreated empty directory) and passes `sweepSkipped` through; later execs repair only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips`, `session::tests::exec_start_counts_a_restored_empty_directory` |
+| `exec.start` reports `repaired` as distinct paths (including a recreated empty directory and a transient engine+verify rewrite) and passes `sweepSkipped` through; later execs repair only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips`, `session::tests::exec_start_counts_a_restored_empty_directory`, `session::tests::exec_start_counts_a_restored_transition_once` |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
 | Managed transfers/artifacts hold the shared claim; an open upload blocks a claim until `stream.end` | XFR-09 | `session::tests::a_managed_claim_refuses_transfers_and_artifact_reads`, `session::tests::a_managed_transfer_get_holds_the_shared_claim_until_spooled`, `session::tests::a_managed_upload_holds_the_shared_claim_until_stream_end` |
 | Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
@@ -199,7 +199,7 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 275 passed.
+- `cd agent && nix develop .. -c cargo test`: 276 passed.
 - `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
   v0.12 binary).
 - With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.

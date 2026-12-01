@@ -1178,10 +1178,11 @@ pay twice.
 cwd?, env?, timeoutMs?, output?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
 repaired, sweepSkipped?}`.
 
-- `repaired` is the number of drifted managed paths restored by the verify/establish pass at this
-  start, including a desired directory the apply engine recreated; it is always present and `0`
-  when the replica was clean. `sweepSkipped` is present only when non-empty and reports the same
-  retained or failed sweep entries as `sync.commit`.
+- `repaired` is the number of distinct drifted managed paths restored by the verify/establish pass
+  at this start; each path is counted once even when the engine transitioned it and the drift pass
+  then rewrote it from the trusted baseline. A desired directory the apply engine recreated counts
+  once. It is always present and `0` when the replica was clean. `sweepSkipped` is present only
+  when non-empty and reports the same retained or failed sweep entries as `sync.commit`.
 - `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
 - With `claimId`, the agent requires the claim, no journal, a manifest matching
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
