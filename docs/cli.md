@@ -37,9 +37,9 @@ keeps its SSH target and its policy; `--force` replaces the target but preserves
 existing host registry is `checkout`, and a fresh project with no legacy configuration uses its
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
 `defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
-is found again. An existing legacy `fleet.json` is migrated with its name, hosts, roots, excludes,
-environment and shell intact. After that migration a former derived project no longer excludes
-`.git/` or `.direnv/` by default; list the excludes the remote tree needs explicitly. A second
+is found again. A former derived project no longer excludes `.git/` or `.direnv/` implicitly after
+`fleet init`; list the excludes the remote tree needs. An existing legacy `fleet.json` is migrated
+with its name, hosts, roots, excludes, environment and shell intact, so its excludes are kept. A second
 `fleet init` that would change an existing project's recorded `name` or `scope` is refused with
 `config-invalid` unless `--force` is passed; adding or selecting hosts stays allowed.
 Use `--workspace-file` only when a repository-local legacy file is
@@ -114,22 +114,33 @@ non-excluded area and needs no grant.
 `fleet workspaces list --host <alias>` reads the agent's workspace state root. It prints one row
 per managed or scratch entry: id, kind, state, origin, replica count and root. `--json` returns the
 same fields plus per-replica state and any retained cause. The call is read-only: it creates no
-state, lock file or replica.
+state, lock file or replica. It takes no claim; its only lock is a momentary shared probe of a
+claim file, so a concurrent claim may briefly show `HELD` and the next call sees the settled
+state.
 
 `fleet workspaces remove <workspaceId> --host <alias>` first requests a dry run and prints the plan:
 the state directory, replica 0's root and every derived replica root, whether the root is kept and
-why (`rootIdentity`), and every retained replica with its reason. The root is looked up from the
-list result; the command takes only the id. Nothing is deleted until the same command is run
-with `--yes`. `--yes` is the only execution switch; there is no `--dry-run` flag. The plan refuses
-a root mismatch, a held claim or an unfinished journal. Derived replicas and the state directory
+why (`rootIdentity`), and every retained replica with its reason. The root comes from the list
+result when present; the agent falls back to the stored root when it is omitted. The command takes
+only the id. If the id is not listed, the CLI still calls the agent
+so a crashed state tombstone can be collected; root trash needs a registered root and is never
+guessed. Nothing is deleted until the same command is run with `--yes`. `--yes` is the only
+execution switch; there is no `--dry-run` flag. The plan refuses a root mismatch, a held claim, an
+unfinished journal, or a symlinked/non-directory `.fleet`/`.fleet/replicas`/`.fleet/trash` or
+state `replicas` directory. Derived replicas and the state directory
 are deleted; replica 0's tree is deleted only when Fleet created it, and kept for an adopted root
 or scratch. A derived root is deleted only with the same proof idle eviction requires: loadable
 state and manifest, `origin:created`, a recorded birth time and a matching real directory. A second
 remove reports `removed:false` and succeeds. The dry run is advisory. `--yes` asks the agent to
 plan and execute again, and the agent's execution plan is authoritative: a change since the dry run
 is refused or reported by the agent, not silently applied to the stale plan. `--json` prints the
-same plan fields; an unknown id prints
-`removed:false, reason:"unknown"` as JSON.
+same plan fields; an unknown id prints `removed:false, reason:"unknown"` as JSON, and `--yes`
+collects its crashed `.remove-<id>@<stamp>` state tombstone.
+
+Removing a scratch entry keeps its root. A claim-less job that outlives the entry keeps running in
+that root; its later job-record write is dropped rather than recreating the state directory, and a
+new id may `adopt:true` the root. A managed `adopt:true` open of an id that still has `scratch.json`
+writes `state.json` beside it and makes the entry managed.
 
 ## Garbage collection
 

@@ -25,6 +25,70 @@ pub const HARD_MAX_REPLICAS: u64 = 16;
 pub const DEFAULT_REPLICA_IDLE_HOURS: u64 = 168;
 pub const DEFAULT_IDLE_MS: u64 = DEFAULT_REPLICA_IDLE_HOURS * 60 * 60 * 1000;
 
+#[cfg(test)]
+thread_local! {
+    static CLAIM_ENTRY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_CLAIM_META_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_REACCEPT_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn claim_entry_hook() {
+    let hook = CLAIM_ENTRY_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_claim_entry_hook(hook: impl FnOnce() + 'static) {
+    CLAIM_ENTRY_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn before_create_hook() {
+    let hook = BEFORE_CREATE_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_before_create_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_CREATE_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn before_claim_meta_hook() {
+    let hook = BEFORE_CLAIM_META_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_before_claim_meta_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_CLAIM_META_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn before_reaccept_write_hook() {
+    let hook = BEFORE_REACCEPT_WRITE_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_before_reaccept_write_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_REACCEPT_WRITE_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
 /// Why a replica may not be wiped, evicted or silently replaced. The code is the protocol code a
 /// claim returns in `RECOVERY_REQUIRED.cause.code`; nothing here is derived from the managed tree.
 #[derive(Debug, Clone, Serialize)]
@@ -806,6 +870,8 @@ fn write_claim_meta(
         acquired_at: now,
         expires_at: now.saturating_add(ttl_ms),
     };
+    #[cfg(test)]
+    before_claim_meta_hook();
     let _lock = workspace::registry_lock().map_err(PoolError::other)?;
     workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
     let state = replica.state.clone();
@@ -1594,6 +1660,8 @@ pub fn reaccept_root(
         }
     }
 
+    #[cfg(test)]
+    before_reaccept_write_hook();
     {
         let _lock = workspace::registry_lock().map_err(PoolError::other)?;
         workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
@@ -1667,6 +1735,8 @@ pub fn claim(
         let _lock = workspace::registry_lock().map_err(PoolError::other)?;
         workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
     }
+    #[cfg(test)]
+    claim_entry_hook();
     let max = clamp_max(request.max_replicas.unwrap_or(policy.max_replicas));
     let ttl_ms = workspace::DEFAULT_LEASE_MS;
     let now = now_ms();
@@ -1886,6 +1956,8 @@ pub fn claim(
             if exists(workspace, id) {
                 None
             } else {
+                #[cfg(test)]
+                before_create_hook();
                 Some(create_replica_locked(workspace, id)?)
             }
         };
@@ -4712,6 +4784,92 @@ mod tests {
             ("FREE".into(), Some("ROOT_MISMATCH"))
         );
         drop(zero);
+    }
+
+    #[test]
+    fn claim_entry_requires_a_registration_before_enumeration() {
+        let (base, _guard) = temp("claim-entry-guard");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        fs::remove_dir_all(&ws.state).unwrap();
+        let mut request = request("entry");
+        request.create_derived = false;
+        let error = claim(&ws, &request, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_UNMANAGED", "{error:?}");
+        assert!(!ws.state.exists());
+    }
+
+    #[test]
+    fn claim_does_not_create_after_removal_between_entry_and_creation() {
+        let (base, _guard) = temp("claim-create-guard");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let hook_state = ws.state.clone();
+        set_claim_entry_hook(move || fs::remove_dir_all(&hook_state).unwrap());
+
+        let error = claim(&ws, &request("create"), load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_UNMANAGED", "{error:?}");
+        assert!(
+            !ws.state.exists(),
+            "the claim recreated the state directory"
+        );
+        assert!(!workspace::replica_root(&ws.root, 1).exists());
+    }
+
+    #[test]
+    fn claim_metadata_write_requires_a_registration() {
+        let (base, _guard) = temp("claim-meta-guard");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        seed_derived(&ws, 1, 1, &Manifest::empty());
+        let mut request = request("meta");
+        request.prefer = Some(1);
+        request.create_derived = false;
+        let hook_state = ws.state.clone();
+        set_before_claim_meta_hook(move || fs::remove_dir_all(&hook_state).unwrap());
+
+        let error = claim(&ws, &request, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_UNMANAGED", "{error:?}");
+        assert!(
+            !ws.state.exists(),
+            "claim.json recreated the state directory"
+        );
+    }
+
+    #[test]
+    fn reaccept_write_requires_a_registration() {
+        let (base, _guard) = temp("reaccept-write-guard");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let recorded = workspace::RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        set_root_identity(&state1, recorded);
+        let digest = workspace::root_consent_digest(&state1, &root1, Some(&recorded), &current);
+        let mut replica = Replica::load(&ws.id, 1, root1, state1).unwrap();
+        let hook_state = ws.state.clone();
+        set_before_reaccept_write_hook(move || fs::remove_dir_all(&hook_state).unwrap());
+
+        let error = reaccept_root(&ws, &mut replica, &digest).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_UNMANAGED", "{error:?}");
+        assert!(!ws.state.exists(), "consent recreated the state directory");
+    }
+
+    #[test]
+    fn mark_released_skips_a_removed_registration() {
+        let (base, _guard) = temp("mark-released-guard");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        fs::remove_dir_all(&ws.state).unwrap();
+        mark_released(&ws.state, 0, &ws.root).unwrap();
+        assert!(
+            !ws.state.exists(),
+            "release metadata recreated the state directory"
+        );
     }
 
     #[test]

@@ -602,6 +602,9 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.equal(fs.existsSync(stateDirEntry), false);
     assert.equal(fs.existsSync(remoteRoot), false);
 
+    const tombstone = path.join(stateDir, '.remove-ghost@123');
+    fs.mkdirSync(tombstone);
+
     const unknown = spawnSync(process.execPath, [
       cli, 'workspaces', 'remove', 'ghost', '--host', 'local', '--json', '--config-dir', configDir,
     ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
@@ -610,5 +613,13 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.equal(parsed.workspaceId, 'ghost');
     assert.equal(parsed.removed, false);
     assert.equal(parsed.reason, 'unknown');
+    assert.equal(fs.existsSync(tombstone), true, 'a dry run must not collect the tombstone');
+
+    const healed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'ghost', '--host', 'local', '--yes', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(healed.status, 0, healed.stderr);
+    assert.equal(JSON.parse(healed.stdout).reason, 'unknown');
+    assert.equal(fs.existsSync(tombstone), false, 'the CLI must call the agent to heal a tombstone');
   });
 });

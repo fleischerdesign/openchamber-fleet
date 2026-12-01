@@ -859,41 +859,30 @@ async function cmdWorkspacesRemove(parsed) {
     try {
         const listed = await listWorkspaces(client);
         const target = listed.workspaces.find((entry) => entry.workspaceId === id);
-        if (!target) {
-            if (flagSet(parsed.flags, 'json')) {
-                process.stdout.write(`${JSON.stringify({
-                    workspaceId: id,
-                    dryRun: !flagSet(parsed.flags, 'yes'),
-                    removed: false,
-                    reason: 'unknown',
-                    rootKept: true,
-                    replicas: [],
-                }, null, 2)}\n`);
-            }
-            else {
-                process.stdout.write(`workspace ${id}: unknown\n`);
-            }
-            return;
-        }
-        if (!target.root) {
-            throw new FleetError('usage', `workspace ${id} has no readable root; run fleet workspaces list`);
-        }
-        const plan = await removeWorkspace(client, id, target.root, true);
+        const root = target?.root ?? undefined;
+        // Always call the agent: an unregistered id may still have a crash tombstone to collect.
+        const plan = await removeWorkspace(client, id, root, true);
+        const planUnknown = plan.removed === false && plan.reason === 'unknown';
         if (flagSet(parsed.flags, 'json') && !flagSet(parsed.flags, 'yes')) {
             process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
             return;
         }
-        if (!flagSet(parsed.flags, 'json'))
+        if (!flagSet(parsed.flags, 'json') && !planUnknown)
             printRemovePlan(plan, host.alias);
         if (!flagSet(parsed.flags, 'yes')) {
             if (!flagSet(parsed.flags, 'json')) {
-                process.stdout.write('not removed; run again with --yes to delete exactly this plan\n');
+                process.stdout.write(planUnknown
+                    ? `workspace ${id}: unknown\n`
+                    : 'not removed; run again with --yes to delete exactly this plan\n');
             }
             return;
         }
-        const applied = await removeWorkspace(client, id, target.root, false);
+        const applied = await removeWorkspace(client, id, root, false);
         if (flagSet(parsed.flags, 'json')) {
             process.stdout.write(`${JSON.stringify(applied, null, 2)}\n`);
+        }
+        else if (applied.removed === false && applied.reason === 'unknown') {
+            process.stdout.write(`workspace ${id}: unknown\n`);
         }
         else {
             printRemovePlan(applied, host.alias);

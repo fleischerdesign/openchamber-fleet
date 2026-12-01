@@ -152,7 +152,8 @@ Rules:
 
 `workspace.open {workspaceId, root, adopt?, readOnly?, unmanaged?, expectedRoot?, expectedManifestDigest?, expectedState?}`
 
-- `workspaceId` matches `^[a-z0-9][a-z0-9._-]*$`.
+- `workspaceId` matches `^[a-z0-9][a-z0-9._-]*$` and MUST NOT end in `.managed-legacy`; that
+  suffix is reserved for the scratch conversion backup.
 - `root` MUST pass the root guard: not `/`, not a system directory, not the user's home, at least
   two segments. It is canonicalized before use.
 - The agent owns `<stateRoot>/<workspaceId>/` (default `~/.local/state/fleet-agent/workspaces`), containing
@@ -171,6 +172,8 @@ Rules:
   exclusive. The scratch entry reserves its root: a managed or scratch open of the same root under
   another id is `WORKSPACE_ROOT_CONFLICT`. `transfer.put`, `transfer.get` and a claim-less
   `exec.start` work against it; `replica.claim`, `store.*` and `sync.*` refuse it as unmanaged.
+  A managed `workspace.open` with `adopt:true` for an id that still has `scratch.json` writes
+  `state.json` beside it; the entry becomes managed and the scratch file is left in place.
 - A scratch id (`scratch-` prefix) may have been created as managed state by an older
   controller/agent. `unmanaged: true` may convert it once when the recorded root matches and the
   state has no journal and no held claim (including derived replicas): the state directory is renamed to
@@ -404,7 +407,8 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 
 `workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim
 and holds no lock beyond a momentary shared probe of each replica's claim lock file; it creates no
-directory or lock file and never materializes a replica. Each entry is
+directory or lock file and never materializes a replica. A concurrent claim may make the probe
+report a replica as `HELD`/`SYNCING`; the next call sees the settled state. Each entry is
 `{workspaceId, root, kind:"managed"|"scratch", origin, generation, manifestDigest, state,
 replicas:[{replicaId, root, state, origin, generation, manifestDigest}], retained?, error?}`.
 Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch entry has
@@ -419,12 +423,15 @@ reported as one `UNREADABLE` row but is skipped by the root-conflict checks: scr
 prove ownership, so it must not block an unrelated open. An unreadable `state.json` still blocks,
 because ownership cannot be proven without it.
 
-`workspace.remove {workspaceId, root, dryRun?}` → `{workspaceId, dryRun, removed, rootKept,
+`workspace.remove {workspaceId, root?, dryRun?}` → `{workspaceId, dryRun, removed, rootKept,
 stateDir, replicas:[{replicaId, root, state, reason?}], retained?, rootIdentity?, deletedBytes?,
-reason?, remains?}`. `dryRun`
+reason?, remains?}`. `root` is optional: a registered workspace supplies its stored root, and an
+unregistered id is only asked to collect its crash tombstone. `dryRun`
 defaults to **true**; only `dryRun:false` mutates. The request refuses with:
 
-- `ROOT_MISMATCH` when the stored root does not name `root`;
+- `WORKSPACE_ROOT_CONFLICT` when `<root>.fleet`, its `replicas`/`trash` children, or
+  `<state>/replicas` is a symlink or not a real directory; the call deletes nothing;
+- `ROOT_MISMATCH` when an explicit root does not name the stored root;
 - `WORKSPACE_BUSY` with `data:{holders:[{replicaId,lock,claim?}]}` when replica 0's `lease.lock`
   or any derived `claim.lock` is held;
 - `RECOVERY_REQUIRED` with `data:{cause:[{replicaId,state,root}]}` when replica 0 or a derived
@@ -447,18 +454,23 @@ Under the registry lock, after the claim/journal recheck, every doomed path is r
 filesystem before the lock is released: a derived root to `<root>.fleet/trash/<k>-<stamp>`, its
 state to `<stateRoot>/<workspaceId>/replicas/.trash-<k>-<stamp>`, a created replica-0 root to
 `<root>.fleet/trash/0-<stamp>` (the `<root>.fleet` directory is a sibling, created before the move),
-and the workspace state directory to `<stateRoot>/.remove-<workspaceId>-<stamp>`. If any rename
+and the workspace state directory to `<stateRoot>/.remove-<workspaceId>@<stamp>`. If any rename
 fails, completed renames are rolled back in reverse order and the call fails without deleting
 anything. Fleet leftovers are collected under the lock whether or not a root is being deleted:
-old `.remove-<workspaceId>-*` tombstones for this id, every entry under a real
+old `.remove-<workspaceId>@*` tombstones for this id, every entry under a real
 `<root>.fleet/trash`, and every `<state>/replicas/.trash-*`. They are deleted with the staged
 paths outside the lock. The state directory and its registration are rechecked while the lock is
 held immediately before staging; if either disappeared (a concurrent remove won) the call returns
 `removed:false` with `reason:"unknown"` and deletes nothing. Deletion of the tombstones happens
-outside the lock. An unknown id succeeds with `removed:false` and `reason:"unknown"`; a remove of
-such an id also collects any crashed `.remove-<id>-*` tombstone, so a failed delete heals on the
-next call. A second remove is therefore a no-op. A partial deletion reports `remains` rather than
-claiming success for paths that are still present.
+outside the lock. An unknown id succeeds with `removed:false` and `reason:"unknown"`; with
+`dryRun:false` it also collects any crashed `.remove-<id>@*` state tombstone, so a failed delete
+heals on the next call. It does not guess a root or collect `<root>.fleet/trash`; that needs a
+registered root. A second remove is therefore a no-op. A partial deletion reports `remains` rather
+than claiming success for paths that are still present.
+
+Removing a scratch entry deletes only its state directory and keeps the root. A claim-less job
+that is already running keeps running in the surviving root; its next job-record write is dropped
+when the state directory is gone, and a new id may `adopt:true` that root.
 
 A workspace object is bound to its registration. A cached object whose `state.json` is gone or
 names another root is `WORKSPACE_UNMANAGED`; policy, claim, lease and metadata writes recheck that
@@ -1057,7 +1069,9 @@ cwd?, env?, timeoutMs?, output?}`
   the same identity before repairing and reports `ROOT_MISMATCH`, never `INTERNAL`.
 - An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
   claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
-  manifest. This is the only exception; a managed workspace always requires one.
+  manifest. A claim-less start rechecks the entry: `state.json` is `LEASE_UNKNOWN`, `scratch.json`
+  allows the run, and neither is `WORKSPACE_UNMANAGED`. A cached workspace object is not proof of a
+  surviving registration. This is the only exception; a managed workspace always requires a claim.
 - One claim cannot run two jobs concurrently (`WORKSPACE_BUSY`); another replica runs in parallel.
 - `env` replaces the base environment except `HOME`, `PATH`, `LANG=C.UTF-8`, `TZ=UTC`. `PATH` is the
   agent process PATH (node-local); declared entries may override any of them.
@@ -1078,6 +1092,9 @@ cwd?, env?, timeoutMs?, output?}`
 - On connection loss the agent MUST cancel all jobs of that connection (v1 policy), record the
   outcome, and flush the final state to the job record. A crash of the agent leaves `unknown`; the
   record is never rewritten to a guess.
+- A job record is advisory persistence. If the workspace entry is removed while a claim-less job
+  runs, the job continues in the surviving root and its next record write is dropped instead of
+  recreating the state directory; `exec.status` still reports the in-memory job on that session.
 - Exit codes are the process's own. The agent maps a signal to `signal` and `exitCode: null`.
 
 ## 9. Artifacts and transfers

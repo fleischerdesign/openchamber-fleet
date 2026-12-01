@@ -352,10 +352,17 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Persist a job record next to the workspace state.
+/// Persist a job record next to the workspace state. The record is advisory: if the workspace
+/// entry was removed while the job runs, drop the record instead of recreating the state
+/// directory.
 pub fn persist(state: &std::path::Path, record: &JobRecord) -> Result<(), String> {
     let directory = state.join("jobs");
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    match std::fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    }
     let file = directory.join(format!("{}.json", record.job_id));
     let text = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
     let temporary = file.with_extension("tmp");
@@ -426,9 +433,35 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir_all(&state).unwrap();
         persist(&state, &record).unwrap();
         assert!(state.join("jobs/job1.json").exists());
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn persist_does_not_recreate_a_removed_state_directory() {
+        let state = std::env::temp_dir().join(format!(
+            "fleet-agent-jobs-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let record = JobRecord {
+            job_id: "job1".into(),
+            workspace: "ws".into(),
+            state: JobState::Running,
+            pid: None,
+            exit_code: None,
+            signal: None,
+            started_at: 0,
+            ended_at: None,
+            command: "true".into(),
+        };
+        persist(&state, &record).unwrap();
+        assert!(!state.exists());
     }
 
     #[test]

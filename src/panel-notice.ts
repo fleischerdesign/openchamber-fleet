@@ -14,17 +14,20 @@ export interface PanelNotice {
   readonly tone: 'warning' | 'error' | 'info' | 'success';
 }
 
-const NO_PROJECT = 'No Fleet project yet. Run `fleet init` in the project, then reload.';
+const NO_PROJECT =
+  'No Fleet project yet. Run `fleet init` in the project, or save this form to create it here.';
+
+/** The notice for an editor view with no project file yet; saving the form creates it. */
+export function panelProjectNotice(configMissing: boolean | undefined): PanelNotice | null {
+  return configMissing ? { message: NO_PROJECT, tone: 'warning' } : null;
+}
 
 /**
- * The notice for a failed configuration-document load. A missing project is a normal first-run
- * state, not an error; every other failure keeps the generic error path.
+ * The notice for a failed configuration-document load. Only the explicit `config-missing` code
+ * is treated as a first-run state; any other failure keeps the generic error path.
  */
 export function panelLoadNotice(error: unknown): PanelNotice | null {
   if (error instanceof PanelRequestError && error.code === 'config-missing') {
-    return { message: NO_PROJECT, tone: 'warning' };
-  }
-  if (error instanceof Error && /not found/i.test(error.message)) {
     return { message: NO_PROJECT, tone: 'warning' };
   }
   return null;

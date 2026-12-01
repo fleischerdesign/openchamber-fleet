@@ -121,7 +121,11 @@ export async function listWorkspaces(client, options = {}) {
     }));
 }
 export async function removeWorkspace(client, workspaceId, root, dryRun = true) {
-    return (await client.request('workspace.remove', { workspaceId, root, dryRun }));
+    return (await client.request('workspace.remove', {
+        workspaceId,
+        ...(root === undefined ? {} : { root }),
+        dryRun,
+    }));
 }
 export async function probeWorkspace(client, workspaceId, root, signal) {
     throwIfAborted(signal);

@@ -1,6 +1,6 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
-import { PanelRequestError, panelLoadNotice } from '../../../src/panel-notice.js';
+import { PanelRequestError, panelLoadNotice, panelProjectNotice } from '../../../src/panel-notice.js';
 
 interface HostEntry {
   ssh: string;
@@ -34,6 +34,7 @@ interface ConfigDocuments {
   hosts: HostsFile;
   project: ProjectFile;
   legacy: boolean;
+  configMissing?: boolean;
   configSource?: 'file' | 'legacy';
   revision: string;
 }
@@ -266,7 +267,14 @@ function fill(documents: ConfigDocuments, directory: string): void {
       : '';
   const legacy = documents.legacy ? ' Legacy fleet.json detected; saving migrates it to local configuration.' : '';
   const warning = explicit !== undefined && (explicit.length === 0 || problems > 0);
-  showNotice(`${count} host(s), ${scope}${requirement}${attention}.${legacy}`, warning ? 'warning' : 'success');
+  const missing = panelProjectNotice(documents.configMissing);
+  if (missing) {
+    // The editors are already filled with the default project and the existing host registry;
+    // saving this form creates the project file without dropping hosts used by other projects.
+    showNotice(missing.message, missing.tone);
+  } else {
+    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${legacy}`, warning ? 'warning' : 'success');
+  }
 }
 
 async function load(): Promise<void> {

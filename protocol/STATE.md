@@ -36,25 +36,34 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - `workspace.open {unmanaged:true}` creates the root `0700` if absent and writes
   `<stateRoot>/<workspaceId>/scratch.json` (`{root, createdAt, installationId?}`). It creates no
   `state.json`, manifest, claim or journal and returns `UNMANAGED`. A scratch entry reserves its
-  root; another workspace id with the same root is `WORKSPACE_ROOT_CONFLICT`. Managed open of an
-  unregistered root is `WORKSPACE_UNMANAGED` unless adopted. A managed scratch id (`scratch-`
+  root; another workspace id with the same root is `WORKSPACE_ROOT_CONFLICT`. An id must not end
+  in `.managed-legacy`; that suffix is reserved for the conversion backup. Managed open of an
+  unregistered root is `WORKSPACE_UNMANAGED` unless adopted; `adopt:true` on an id that still has
+  `scratch.json` writes `state.json` beside it and makes the entry managed. A managed scratch id (`scratch-`
   prefix) with the same root and an idle state is converted once: the state directory is renamed
   to `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed, then the
   scratch entry is written. Other ids stay `WORKSPACE_MANAGED`.
 - Scratch (`UNMANAGED`) has no claim: `transfer.put` and `exec.start` without a claim work against
-  it. `replica.claim`, `store.*` and sync refuse it. `workspace.list` reports it with
-  `kind:"scratch"` and `state:"UNMANAGED"`; `workspace.remove` deletes only its state directory and
-  keeps the root.
+  it. A claim-less `exec.start` requires the live entry: `state.json` is `LEASE_UNKNOWN`,
+  `scratch.json` allows the run, and neither is `WORKSPACE_UNMANAGED`. `replica.claim`, `store.*`
+  and sync refuse scratch. `workspace.list` reports it with `kind:"scratch"` and
+  `state:"UNMANAGED"`; `workspace.remove` deletes only its state directory and keeps the root. A
+  running claim-less job continues in the surviving root; its later record write is dropped, and a
+  new id may adopt that root.
 - `workspace.list` is read-only. A managed entry with a free journal is `RECOVERY`, a held journal
   is `SYNCING`, a human-retained cause is `RETAINED`, and a registered-looking directory that
   cannot be read is `UNREADABLE` with an error rather than a failed list. It takes no claim and
-  holds no lock beyond a momentary shared probe of each claim lock file. A name starting with `.`
-  or ending in `.managed-legacy` is Fleet-internal and is never a listed workspace.
+  holds no lock beyond a momentary shared probe of each claim lock file; a concurrent claim may
+  make that probe report `HELD`/`SYNCING`, and the next call sees the settled state. A name
+  starting with `.` or ending in `.managed-legacy` is Fleet-internal and is never a listed
+  workspace.
 - An unreadable `scratch.json` is listed as `UNREADABLE` but skipped by the root-conflict checks:
   scratch is unmanaged bookkeeping and cannot prove ownership, so it must not block an unrelated
   open. An unreadable `state.json` still blocks, because ownership cannot be proven without it.
-- `workspace.remove` defaults to a dry run. It refuses `ROOT_MISMATCH`, `WORKSPACE_BUSY` with
-  holders, and `RECOVERY_REQUIRED` with journal causes. Replica 0's tree survives for `adopted` and
+- `workspace.remove` defaults to a dry run and accepts an omitted root: a registered workspace
+  supplies its stored root. It refuses `WORKSPACE_ROOT_CONFLICT` when `<root>.fleet`, its
+  `replicas`/`trash` children, or `<state>/replicas` is a symlink or not a real directory;
+  `ROOT_MISMATCH`, `WORKSPACE_BUSY` with holders, and `RECOVERY_REQUIRED` with journal causes. Replica 0's tree survives for `adopted` and
   scratch, and is deleted for `created` only when its recorded identity still compares
   `Same`/`Renumbered`; otherwise it stays and the result names `unverifiable`, `replaced` or
   `missing`. A derived root is deleted only with loadable state and manifest at the expected
@@ -62,13 +71,14 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   identity — the same proof idle eviction uses; otherwise it is retained with
   `not-owned`/`weak-root-identity` (or `state-missing`/`state-unreadable`/`root-mismatch`), listed
   with its cause, and left as an orphan while the state entry is removed. All doomed paths are
-  renamed to `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-` tombstones under the registry lock
-  and deleted outside it. Old `.remove-<workspaceId>-*` tombstones and every `.fleet/trash` and
-  `replicas/.trash-*` leftover are collected under the lock whether or not a root is deleted, and a
-  failed rename rolls back the earlier moves. The state directory is rechecked under the lock
-  immediately before staging; if it is gone, the call reports `removed:false, reason:"unknown"`
-  and deletes nothing. An unknown id is a successful `removed:false` and also collects any crashed
-  tombstone for that id.
+  renamed to `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-@` tombstones under the registry
+  lock and deleted outside it. Old `.remove-<workspaceId>@*` tombstones and every
+  `.fleet/trash`/`replicas/.trash-*` leftover are collected under the lock whether or not a root is
+  deleted, and a failed rename rolls back the earlier moves. The state directory is rechecked
+  under the lock immediately before staging; if it is gone, the call reports
+  `removed:false, reason:"unknown"` and deletes nothing. An unknown id is a successful
+  `removed:false` and, with `dryRun:false`, collects its crashed state tombstone; root trash needs
+  a registered root and is not guessed.
 
 ## Ownership
 
@@ -496,7 +506,9 @@ agent crash ──▶ UNKNOWN (recorded, never rewritten)
 - `UNKNOWN` is terminal for the agent instance; `exec.status` after restart reports `unknown` with
   the last known timestamp.
 - A job record is written before the process is spawned (`STARTING`); a crash after spawn but
-  before `RUNNING` yields `UNKNOWN`, which is honest.
+  before `RUNNING` yields `UNKNOWN`, which is honest. If the workspace entry is removed while the
+  job runs, the record write is dropped rather than recreating the state directory; the job
+  continues in the surviving root.
 - A claim runs at most one job at a time; another replica runs concurrently.
 
 ## Stream

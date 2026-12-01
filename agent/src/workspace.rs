@@ -514,9 +514,14 @@ pub fn validate_workspace_id(id: &str) -> Result<(), String> {
                 || "._-".contains(character)
         });
     if valid {
+        if id.ends_with(".managed-legacy") {
+            return Err(format!(
+                "INVALID_REQUEST invalid workspace id {id:?}: the .managed-legacy suffix is reserved for Fleet's conversion backup"
+            ));
+        }
         Ok(())
     } else {
-        Err(format!("invalid workspace id {id:?}"))
+        Err(format!("INVALID_REQUEST invalid workspace id {id:?}"))
     }
 }
 
@@ -783,6 +788,21 @@ pub fn assert_fleet_dir_safe(root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A replica state container must be a real directory. A symlink at `<state>/replicas` would let
+/// removal enumerate and delete paths outside the workspace state root.
+pub fn assert_replica_state_dir_safe(state: &Path) -> Result<(), String> {
+    let path = state.join(REPLICA_STATE_DIR);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => Err(format!(
+            "WORKSPACE_ROOT_CONFLICT replica state directory {} must be a real directory",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_message(error)),
+    }
 }
 
 /// A derived replica root must not overlap another workspace's real root, its `.fleet`, or the

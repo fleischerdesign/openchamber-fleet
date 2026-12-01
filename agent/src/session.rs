@@ -745,8 +745,10 @@ impl Session {
         let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
         };
-        let Some(root) = request.params.get("root").and_then(Value::as_str) else {
-            return usage_error(request, "root is required");
+        let root = match request.params.get("root") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(root)) => Some(root.as_str()),
+            Some(_) => return usage_error(request, "root must be an absolute path"),
         };
         let dry_run = request
             .params
@@ -2702,12 +2704,21 @@ impl Session {
             (claim.to_string(), binding.replica.clone())
         } else {
             // Scratch and other unmanaged roots have no apply and therefore no claim. A managed
-            // workspace always requires one.
+            // workspace always requires one. A missing state.json is not proof of scratch: the
+            // entry must still be registered, or a removed workspace would run claim-less.
             if workspace.state.join("state.json").exists() {
                 return Action::Reply(rpc::error(
                     &request.id,
                     "LEASE_UNKNOWN",
                     "a claimId is required for a managed workspace",
+                    false,
+                ));
+            }
+            if !workspace.state.join("scratch.json").exists() {
+                return Action::Reply(rpc::error(
+                    &request.id,
+                    "WORKSPACE_UNMANAGED",
+                    "workspace has no registered scratch entry",
                     false,
                 ));
             }
@@ -4415,6 +4426,76 @@ mod tests {
         assert_eq!(
             managed_unmanaged["error"]["code"], "WORKSPACE_MANAGED",
             "{managed_unmanaged}"
+        );
+    }
+
+    #[test]
+    fn exec_start_refuses_a_removed_managed_workspace_without_a_claim() {
+        let (root, state, _env) = pool_workspace("exec-removed");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-removed","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"exec-removed","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        let state_dir = state.join("exec-removed");
+        assert!(!state_dir.exists());
+
+        let exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":"exec-removed","argv":["sh","-c","touch started"]}}),
+        );
+        assert_eq!(exec["error"]["code"], "WORKSPACE_UNMANAGED", "{exec}");
+        assert!(!root.join("started").exists(), "the command was started");
+        assert!(
+            !state_dir.exists(),
+            "exec.start recreated the state directory"
+        );
+    }
+
+    #[test]
+    fn a_scratch_job_outliving_its_entry_does_not_recreate_state() {
+        let (root, state, _env) = pool_workspace("scratch-outlives");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"scratch-outlives","root":root.to_string_lossy(),
+                "unmanaged":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let state_dir = state.join("scratch-outlives");
+        assert!(state_dir.join("scratch.json").exists());
+
+        let exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":"scratch-outlives","argv":["sh","-c","sleep 0.15; touch finished"]}}),
+        );
+        assert!(exec.get("result").is_some(), "{exec}");
+        let job_id = exec["result"]["jobId"].as_str().unwrap().to_string();
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"scratch-outlives","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(!state_dir.exists());
+        wait_terminal(&mut session, &job_id);
+        assert!(root.join("finished").exists(), "the job did not continue");
+        assert!(
+            !state_dir.exists(),
+            "the completion write recreated the state directory"
         );
     }
 

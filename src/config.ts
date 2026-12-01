@@ -108,6 +108,8 @@ export interface ConfigDocuments {
   readonly legacy: boolean;
   /** file: an explicit project file; legacy: fleet.json. */
   readonly configSource?: 'file' | 'legacy';
+  /** The editor view has no project file yet; saving the form creates it. */
+  readonly configMissing?: boolean;
   /** Content hash of both local documents; a save must present the revision it loaded. */
   readonly revision: string;
 }
@@ -370,26 +372,23 @@ export function loadConfigDocuments(
   if (legacy && !fs.existsSync(paths.projectFile)) {
     return documentsFromConfig(loadLegacyConfig(legacy), paths, legacy);
   }
-  if (!fs.existsSync(paths.projectFile)) {
-    // There is nothing to edit yet. The panel shows the `fleet init` hint from this code instead
-    // of rendering a default project that was never written.
-    throw new FleetError('config-missing', `no Fleet project configuration at ${paths.projectFile}`, {
-      file: paths.projectFile,
-      hint: 'run `fleet init` in the project to create it',
-    });
-  }
 
   // An editor view: each file is validated on its own so a project can be repaired while the
-  // host registry is missing.
+  // host registry is missing, and a missing project file gets a default form that saves into a
+  // new project without discarding the shared registry.
   const hosts = fs.existsSync(paths.hostsFile)
     ? readHostRegistry(paths.hostsFile, false)
     : emptyHostRegistry();
-  const project = readProjectConfig(paths.projectFile, false, name);
+  const hasProject = fs.existsSync(paths.projectFile);
+  const project = hasProject
+    ? readProjectConfig(paths.projectFile, false, name)
+    : defaultProjectConfig(name);
   return {
     ...paths,
     hosts,
     project,
     legacy: false,
+    configMissing: !hasProject,
     configSource: 'file',
     revision: configRevision(paths),
   };
@@ -426,6 +425,7 @@ export function saveConfigDocuments(
     hosts: registry,
     project: projectConfig,
     legacy: false,
+    configMissing: false,
     configSource: 'file',
     revision: configRevision(paths),
   };

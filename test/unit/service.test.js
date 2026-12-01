@@ -185,25 +185,22 @@ describe('Fleet service configuration route', () => {
   test('reads and saves the split documents outside the project', async () => {
     const service = await startService();
     const workspace = fs.mkdtempSync(path.join(tmp, 'workspace-'));
+    fs.writeFileSync(path.join(service.configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { mob: { ssh: 'u@h' } },
+    }));
     try {
       const initial = await request(service, 'GET', `/config?directory=${encodeURIComponent(workspace)}`);
-      assert.equal(initial.status, 400);
-      assert.equal(initial.body.error.code, 'config-missing');
-      assert.match(initial.body.error.message, /fleet init/);
+      assert.equal(initial.status, 200);
+      assert.equal(initial.body.ok, true);
+      assert.equal(initial.body.result.configMissing, true);
+      assert.deepEqual(Object.keys(initial.body.result.hosts.hosts), ['mob']);
 
-      const project = {
-        version: 1,
-        name: 'service-test',
-        hosts: ['mob'],
-        roots: {},
-        excludes: ['target/'],
-        env: {},
-        shell: 'bash',
-      };
       const saved = await request(service, 'POST', '/config', {
         directory: workspace,
-        hosts: { version: 1, hosts: { mob: { ssh: 'u@h' } } },
-        project,
+        hosts: initial.body.result.hosts,
+        project: { ...initial.body.result.project, name: 'service-test', hosts: ['mob'], excludes: ['target/'] },
+        revision: initial.body.result.revision,
       });
       assert.equal(saved.status, 200);
       assert.equal(saved.body.ok, true);
@@ -214,6 +211,8 @@ describe('Fleet service configuration route', () => {
       const edited = await request(service, 'GET', `/config?directory=${encodeURIComponent(workspace)}`);
       assert.equal(edited.status, 200);
       assert.equal(edited.body.result.project.name, 'service-test');
+      assert.equal(edited.body.result.configMissing, false);
+      assert.deepEqual(Object.keys(edited.body.result.hosts.hosts), ['mob']);
 
       const invalid = await request(service, 'POST', '/config', {
         directory: workspace,

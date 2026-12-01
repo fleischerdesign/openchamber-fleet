@@ -67,7 +67,9 @@ its excludes and optional replica-root overrides.
 
 A project file is **required**. Without one the controller reports `CONFIG_MISSING` (the wire code
 is `CONFIG_MISSING`); run `fleet init` in the project. There is no synthesized project and no
-default exclude list.
+default exclude list. The panel's editor view is the exception: it opens a default project form
+with the existing host registry so the first save can create the project file without dropping
+hosts other projects use.
 
 `fleet init` writes `workspaces.json` and the shared host registry in the local XDG configuration
 directory. A fresh project with no legacy configuration and no existing host registry keeps the

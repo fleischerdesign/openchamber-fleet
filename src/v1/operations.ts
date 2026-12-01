@@ -255,10 +255,14 @@ export async function listWorkspaces(
 export async function removeWorkspace(
   client: AgentClient,
   workspaceId: string,
-  root: string,
+  root?: string,
   dryRun = true,
 ): Promise<AdminWorkspaceRemove> {
-  return (await client.request('workspace.remove', { workspaceId, root, dryRun })) as AdminWorkspaceRemove;
+  return (await client.request('workspace.remove', {
+    workspaceId,
+    ...(root === undefined ? {} : { root }),
+    dryRun,
+  })) as AdminWorkspaceRemove;
 }
 
 export async function probeWorkspace(

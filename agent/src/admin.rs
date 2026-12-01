@@ -264,7 +264,9 @@ pub fn list(include_retained: bool) -> Result<Value, PoolError> {
     Ok(json!({"workspaces": workspaces}))
 }
 
-fn replica_ids(state_dir: &Path, root: &Path) -> Vec<u64> {
+fn replica_ids(state_dir: &Path, root: &Path) -> Result<Vec<u64>, PoolError> {
+    workspace::assert_fleet_dir_safe(root).map_err(PoolError::from_message)?;
+    workspace::assert_replica_state_dir_safe(state_dir).map_err(PoolError::from_message)?;
     let mut ids = BTreeSet::new();
     for base in [
         state_dir.join(workspace::REPLICA_STATE_DIR),
@@ -284,7 +286,7 @@ fn replica_ids(state_dir: &Path, root: &Path) -> Vec<u64> {
             }
         }
     }
-    ids.into_iter().collect()
+    Ok(ids.into_iter().collect())
 }
 
 fn holder_json(state_dir: &Path, id: u64) -> Value {
@@ -616,31 +618,40 @@ fn stored_root_of(state_dir: &Path, state: &Option<WorkspaceState>) -> Result<Pa
     }
 }
 
+/// A registered workspace snapshot used by removal: the managed state (or `None` for scratch),
+/// its stored root, and every derived replica id.
+type RegisteredState = Option<(Option<WorkspaceState>, PathBuf, Vec<u64>)>;
+
 /// Read one registration and run the same root and claim/journal guards. `None` means the state
 /// directory is gone; a concurrent remove already won.
 fn registered_state(
     id: &str,
     state_dir: &Path,
-    requested: &Path,
-) -> Result<Option<(Option<WorkspaceState>, PathBuf, Vec<u64>)>, PoolError> {
+    requested: Option<&Path>,
+) -> Result<RegisteredState, PoolError> {
     if !state_dir.is_dir() {
         return Ok(None);
     }
     let state = read_entry(state_dir)?;
     let stored_root = stored_root_of(state_dir, &state)?;
-    if !workspace::root_path_matches(&stored_root.to_string_lossy(), requested) {
-        return Err(PoolError::new(
-            "ROOT_MISMATCH",
-            format!(
-                "workspace {id} is registered at {} not {}",
-                stored_root.display(),
-                requested.display()
-            ),
-            false,
-        )
-        .with_data(json!({"workspaceId": id, "root": requested, "registered": stored_root})));
+    if let Some(requested) = requested {
+        if !workspace::root_path_matches(&stored_root.to_string_lossy(), requested) {
+            return Err(PoolError::new(
+                "ROOT_MISMATCH",
+                format!(
+                    "workspace {id} is registered at {} not {}",
+                    stored_root.display(),
+                    requested.display()
+                ),
+                false,
+            )
+            .with_data(json!({"workspaceId": id, "root": requested, "registered": stored_root})));
+        }
     }
-    let ids = replica_ids(state_dir, &stored_root);
+    // The `.fleet` namespace and the replica state container are Fleet-owned. Check them before
+    // any planning can enumerate or delete through a symlink.
+    workspace::assert_fleet_dir_safe(&stored_root).map_err(PoolError::from_message)?;
+    let ids = replica_ids(state_dir, &stored_root)?;
     guard(state_dir, &stored_root, &ids)?;
     Ok(Some((state, stored_root, ids)))
 }
@@ -657,18 +668,28 @@ fn unknown_removal(id: &str, state_dir: &Path, dry_run: bool) -> Value {
     })
 }
 
-/// A real `<root>.fleet/trash` directory. Never follows a symlink: deleting through one could
-/// remove a third party's tree.
-fn existing_trash_dir(root: &Path) -> Option<PathBuf> {
+/// A real `<root>.fleet/trash` directory. The caller gets `WORKSPACE_ROOT_CONFLICT` for a
+/// symlinked or non-directory `.fleet`/`trash`; no trash is ever read through a link.
+fn existing_trash_dir(root: &Path) -> Result<Option<PathBuf>, PoolError> {
+    workspace::assert_fleet_dir_safe(root).map_err(PoolError::from_message)?;
     let trash = workspace::fleet_dir(root).join("trash");
     match fs::symlink_metadata(&trash) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Some(trash),
-        _ => None,
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(Some(trash)),
+        Ok(_) => Err(PoolError::new(
+            "WORKSPACE_ROOT_CONFLICT",
+            format!(
+                "replica directory {} must be a real directory",
+                trash.display()
+            ),
+            false,
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(PoolError::other(error.to_string())),
     }
 }
 
 fn leftover_tombstones(state_root: &Path, id: &str) -> Vec<PathBuf> {
-    let prefix = format!(".remove-{id}-");
+    let prefix = format!(".remove-{id}@");
     let Ok(entries) = fs::read_dir(state_root) else {
         return Vec::new();
     };
@@ -679,7 +700,7 @@ fn leftover_tombstones(state_root: &Path, id: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A crashed remove leaves `<stateRoot>/.remove-<id>-<stamp>` behind. The state directory of the
+/// A crashed remove leaves `<stateRoot>/.remove-<id>@<stamp>` behind. The state directory of the
 /// old id is gone, so a later remove of the same id has nothing to plan; still collect the
 /// tombstone under the registry lock.
 fn collect_orphan_tombstones(id: &str) -> Result<(), PoolError> {
@@ -708,25 +729,33 @@ fn collect_orphan_tombstones(id: &str) -> Result<(), PoolError> {
     Ok(())
 }
 
-/// Remove one workspace. `dryRun` is the default at the call site; this function mutates only
-/// when it is explicitly false.
-pub fn remove(id: &str, root_input: &str, dry_run: bool) -> Result<Value, PoolError> {
-    workspace::validate_workspace_id(id)
-        .map_err(|error| PoolError::new("INVALID_REQUEST", error, false))?;
-    let requested = PathBuf::from(root_input);
-    if !requested.is_absolute() {
-        return Err(PoolError::new(
-            "INVALID_REQUEST",
-            "root must be absolute",
-            false,
-        ));
-    }
+/// Remove one workspace. `root` is optional: a registered workspace supplies its stored root, and
+/// an unregistered id is only asked to collect its crash tombstone. `dryRun` is the default at the
+/// call site; this function mutates only when it is explicitly false.
+pub fn remove(id: &str, root_input: Option<&str>, dry_run: bool) -> Result<Value, PoolError> {
     let state_dir = state_dir_of(id);
     if workspace::is_internal_state_name(id) {
-        // A `*.managed-legacy` conversion backup is Fleet bookkeeping, not a workspace.
+        // A `*.managed-legacy` conversion backup is Fleet bookkeeping, not a workspace. Check it
+        // before id validation, which reserves that suffix.
         return Ok(unknown_removal(id, &state_dir, dry_run));
     }
-    let Some((state, stored_root, ids)) = registered_state(id, &state_dir, &requested)? else {
+    workspace::validate_workspace_id(id).map_err(PoolError::from_message)?;
+    let requested = match root_input {
+        Some(root) => {
+            let path = PathBuf::from(root);
+            if !path.is_absolute() {
+                return Err(PoolError::new(
+                    "INVALID_REQUEST",
+                    "root must be absolute",
+                    false,
+                ));
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    let Some((state, stored_root, ids)) = registered_state(id, &state_dir, requested.as_deref())?
+    else {
         // No registration. Collect a crash tombstone for this id so a failed remove heals on the
         // next call; the response stays the documented unknown-id answer.
         if !dry_run {
@@ -747,19 +776,21 @@ pub fn remove(id: &str, root_input: &str, dry_run: bool) -> Result<Value, PoolEr
         let _lock = workspace::registry_lock().map_err(internal)?;
         // Recheck the whole registration under the registry lock: a claim taken, a journal
         // written or a concurrent remove after the initial guard must not be overwritten.
-        if registered_state(id, &state_dir, &requested)?.is_none() {
+        if registered_state(id, &state_dir, requested.as_deref())?.is_none() {
             return Ok(unknown_removal(id, &state_dir, dry_run));
         }
         #[cfg(test)]
         under_remove_lock();
         // The hook may have taken a claim or staged the directory. Recheck once more before any
         // path is moved.
-        let Some((state, stored_root, ids)) = registered_state(id, &state_dir, &requested)? else {
+        let Some((state, stored_root, ids)) =
+            registered_state(id, &state_dir, requested.as_deref())?
+        else {
             return Ok(unknown_removal(id, &state_dir, dry_run));
         };
         let plan = plan_removal(&state_dir, &stored_root, state.as_ref(), &ids);
         let stamp = stamp();
-        let state_tombstone = workspace::state_root().join(format!(".remove-{id}-{stamp}"));
+        let state_tombstone = workspace::state_root().join(format!(".remove-{id}@{stamp}"));
         let trash = if plan
             .replicas
             .iter()
@@ -767,7 +798,7 @@ pub fn remove(id: &str, root_input: &str, dry_run: bool) -> Result<Value, PoolEr
         {
             Some(ensure_trash_dir(&stored_root)?)
         } else {
-            existing_trash_dir(&stored_root)
+            existing_trash_dir(&stored_root)?
         };
         // Collect every Fleet leftover, whether or not a root is being deleted: crash tombstones
         // for this id, earlier eviction/removal trash under the root, and staged replica state.
@@ -983,7 +1014,7 @@ mod tests {
         write_state(&state_dir, &root, Origin::Adopted);
         seed_derived(&state_dir, &root, 1);
 
-        let plan = remove("ws", root.to_str().unwrap(), true).unwrap();
+        let plan = remove("ws", Some(root.to_str().unwrap()), true).unwrap();
         assert_eq!(plan["dryRun"], true);
         assert_eq!(plan["removed"], false);
         assert_eq!(plan["rootKept"], true);
@@ -1004,7 +1035,7 @@ mod tests {
                 )
             })
             .collect();
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["removed"], true);
         assert_eq!(applied["rootKept"], true);
         assert!(root.exists());
@@ -1056,7 +1087,7 @@ mod tests {
         let leftover_state = state_dir.join("replicas/.trash-leftover");
         fs::create_dir_all(&leftover_state).unwrap();
 
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["removed"], true);
         assert_eq!(applied["rootKept"], false);
         assert!(!leftover_trash.exists());
@@ -1085,11 +1116,11 @@ mod tests {
         )
         .unwrap();
 
-        let applied = remove("scratch-id", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("scratch-id", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["rootKept"], true);
         assert!(root.exists());
         assert!(!state_dir.exists());
-        let again = remove("scratch-id", root.to_str().unwrap(), true).unwrap();
+        let again = remove("scratch-id", Some(root.to_str().unwrap()), true).unwrap();
         assert_eq!(again["removed"], false);
         assert_eq!(again["reason"], "unknown");
     }
@@ -1126,12 +1157,12 @@ mod tests {
                 fs::write(&state_file, serde_json::to_string(&state).unwrap()).unwrap();
             }
 
-            let plan = remove("ws", root.to_str().unwrap(), true).unwrap();
+            let plan = remove("ws", Some(root.to_str().unwrap()), true).unwrap();
             assert_eq!(plan["rootKept"], true, "{label}: {plan}");
             assert_eq!(plan["rootIdentity"], label, "{plan}");
             assert_eq!(root.exists(), label != "missing");
 
-            let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+            let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
             assert_eq!(applied["rootKept"], true, "{label}: {applied}");
             assert_eq!(applied["rootIdentity"], label, "{applied}");
             assert_eq!(root.exists(), label != "missing");
@@ -1150,7 +1181,7 @@ mod tests {
         fs::create_dir_all(&foreign).unwrap();
         fs::write(foreign.join("precious.txt"), "third party\n").unwrap();
 
-        let plan = remove("ws", root.to_str().unwrap(), true).unwrap();
+        let plan = remove("ws", Some(root.to_str().unwrap()), true).unwrap();
         assert_eq!(plan["retained"][0]["replicaId"], 7);
         assert_eq!(plan["retained"][0]["reason"], "state-missing");
         let plan_state = plan["replicas"]
@@ -1164,7 +1195,7 @@ mod tests {
             .to_string();
         assert_eq!(plan_state, "retain");
 
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["retained"][0]["replicaId"], 7);
         let applied_state = applied["replicas"]
             .as_array()
@@ -1203,7 +1234,7 @@ mod tests {
         });
         fs::write(&replica_state, serde_json::to_string(&state).unwrap()).unwrap();
 
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["retained"][0]["replicaId"], 1);
         assert_eq!(applied["retained"][0]["reason"], "weak-root-identity");
         assert!(workspace::replica_root(&root, 1).exists());
@@ -1227,7 +1258,7 @@ mod tests {
             fs::create_dir_all(&hook_derived).unwrap();
             fs::write(hook_derived.join("SENTINEL"), "new owner\n").unwrap();
         });
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["removed"], true, "{applied}");
         assert!(root.join("SENTINEL").exists());
         assert!(workspace::replica_root(&root, 1).join("SENTINEL").exists());
@@ -1261,7 +1292,7 @@ mod tests {
         write_state(&state_dir, &root, Origin::Adopted);
 
         let held = workspace::acquire_claim_lock(&state_dir.join("lease.lock")).unwrap();
-        let error = remove("ws", root.to_str().unwrap(), true).unwrap_err();
+        let error = remove("ws", Some(root.to_str().unwrap()), true).unwrap_err();
         assert_eq!(error.code, "WORKSPACE_BUSY", "{error:?}");
         assert!(!error.data.as_ref().unwrap()["holders"]
             .as_array()
@@ -1274,13 +1305,13 @@ mod tests {
         drop(held);
 
         fs::write(state_dir.join("journal.json"), "{}").unwrap();
-        let error = remove("ws", root.to_str().unwrap(), true).unwrap_err();
+        let error = remove("ws", Some(root.to_str().unwrap()), true).unwrap_err();
         assert_eq!(error.code, "RECOVERY_REQUIRED", "{error:?}");
         fs::remove_file(state_dir.join("journal.json")).unwrap();
 
         let other = base.join("other");
         fs::create_dir_all(&other).unwrap();
-        let error = remove("ws", other.to_str().unwrap(), true).unwrap_err();
+        let error = remove("ws", Some(other.to_str().unwrap()), true).unwrap_err();
         assert_eq!(error.code, "ROOT_MISMATCH", "{error:?}");
     }
 
@@ -1294,7 +1325,7 @@ mod tests {
 
         // Simulate a crash after staging the removal: the whole state directory survives as the
         // tombstone, including state.json and manifest.json.
-        let tombstone = state_root.join(format!(".remove-old-{}", stamp()));
+        let tombstone = state_root.join(format!(".remove-old@{}", stamp()));
         fs::rename(&first.state, &tombstone).unwrap();
         assert!(tombstone.join("state.json").exists());
 
@@ -1318,7 +1349,7 @@ mod tests {
 
         // The failed remove heals on the next call: the old id has no state directory, but its
         // tombstone is collected and reported as an unknown id.
-        let removed = remove("old", &root_text, false).unwrap();
+        let removed = remove("old", Some(root_text.as_str()), false).unwrap();
         assert_eq!(removed["removed"], false);
         assert_eq!(removed["reason"], "unknown");
         assert!(!tombstone.exists());
@@ -1349,7 +1380,7 @@ mod tests {
                 .unwrap();
         assert_eq!(opened.id, "new");
 
-        let removed = remove("old.managed-legacy", root.to_str().unwrap(), false).unwrap();
+        let removed = remove("old.managed-legacy", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(removed["removed"], false);
         assert_eq!(removed["reason"], "unknown");
         assert!(legacy.join("state.json").exists());
@@ -1368,7 +1399,7 @@ mod tests {
         let leftover_state = state_dir.join("replicas/.trash-leftover");
         fs::create_dir_all(&leftover_state).unwrap();
 
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["removed"], true);
         assert_eq!(applied["rootKept"], true);
         assert!(root.exists());
@@ -1462,7 +1493,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            let plan = remove("ws", root.to_str().unwrap(), true).unwrap();
+            let plan = remove("ws", Some(root.to_str().unwrap()), true).unwrap();
             let reason = plan["retained"][0]["reason"].as_str().unwrap();
             let expected = if label == "root-mismatch" {
                 "root-mismatch"
@@ -1474,7 +1505,7 @@ mod tests {
             assert_eq!(reason, expected, "{label}: {plan}");
             assert!(fs::symlink_metadata(&replica_root).is_ok(), "{label}");
 
-            let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+            let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
             assert_eq!(applied["retained"][0]["reason"], expected, "{label}");
             assert!(fs::symlink_metadata(&replica_root).is_ok(), "{label}");
             assert!(!state_dir.exists());
@@ -1498,7 +1529,7 @@ mod tests {
             *hook_held.lock().unwrap() = Some(file);
         });
 
-        let error = remove("ws", root.to_str().unwrap(), false).unwrap_err();
+        let error = remove("ws", Some(root.to_str().unwrap()), false).unwrap_err();
         assert_eq!(error.code, "WORKSPACE_BUSY", "{error:?}");
         assert!(state_dir.exists());
         assert!(root.exists());
@@ -1520,11 +1551,11 @@ mod tests {
 
         let hook_root = root.clone();
         set_before_remove_lock_hook(move || {
-            let inner = remove("ws", hook_root.to_str().unwrap(), false).unwrap();
+            let inner = remove("ws", Some(hook_root.to_str().unwrap()), false).unwrap();
             assert_eq!(inner["removed"], true);
         });
 
-        let outer = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let outer = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(outer["removed"], false, "{outer}");
         assert_eq!(outer["reason"], "unknown", "{outer}");
         assert!(!state_dir.exists());
@@ -1545,7 +1576,7 @@ mod tests {
             fs::rename(&hook_state, &hook_moved).unwrap();
         });
 
-        let outer = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let outer = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(outer["removed"], false, "{outer}");
         assert_eq!(outer["reason"], "unknown", "{outer}");
         assert!(!state_dir.exists());
@@ -1579,8 +1610,114 @@ mod tests {
             );
         });
 
-        let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
+        let applied = remove("ws", Some(root.to_str().unwrap()), false).unwrap();
         assert_eq!(applied["removed"], true);
+    }
+
+    #[test]
+    fn symlinked_fleet_or_replica_state_namespaces_refuse_removal() {
+        for label in ["fleet", "replicas", "trash", "state-replicas"] {
+            let (base, state_root, _guard) = temp(&format!("symlink-{label}"));
+            let root = base.join("root");
+            fs::create_dir_all(&root).unwrap();
+            let state_dir = state_root.join("ws");
+            write_state(&state_dir, &root, Origin::Adopted);
+            let victim = base.join("victim");
+            fs::create_dir_all(victim.join("trash/precious")).unwrap();
+            fs::write(victim.join("trash/precious/data"), "precious").unwrap();
+            match label {
+                "fleet" => {
+                    std::os::unix::fs::symlink(&victim, workspace::fleet_dir(&root)).unwrap();
+                }
+                "replicas" => {
+                    fs::create_dir_all(workspace::fleet_dir(&root)).unwrap();
+                    std::os::unix::fs::symlink(
+                        &victim,
+                        workspace::fleet_dir(&root).join("replicas"),
+                    )
+                    .unwrap();
+                }
+                "trash" => {
+                    fs::create_dir_all(workspace::fleet_dir(&root)).unwrap();
+                    std::os::unix::fs::symlink(&victim, workspace::fleet_dir(&root).join("trash"))
+                        .unwrap();
+                }
+                "state-replicas" => {
+                    std::os::unix::fs::symlink(&victim, state_dir.join("replicas")).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            for dry_run in [true, false] {
+                let error = remove("ws", Some(root.to_str().unwrap()), dry_run).unwrap_err();
+                assert_eq!(error.code, "WORKSPACE_ROOT_CONFLICT", "{label}: {error:?}");
+                assert!(
+                    victim.join("trash/precious/data").exists(),
+                    "{label} dry_run={dry_run}: victim was deleted"
+                );
+                assert!(state_dir.exists(), "{label} dry_run={dry_run}");
+                assert!(!state_root
+                    .read_dir()
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(".remove-")));
+            }
+        }
+    }
+
+    #[test]
+    fn remove_matches_only_its_own_tombstone() {
+        let (base, state_root, _guard) = temp("tombstone-prefix");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let own = state_root.join(".remove-a@123");
+        let sibling = state_root.join(".remove-a-b@123");
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("keep"), "keep").unwrap();
+
+        let removed = remove("a", None, false).unwrap();
+        assert_eq!(removed["removed"], false);
+        assert_eq!(removed["reason"], "unknown");
+        assert!(!own.exists());
+        assert!(sibling.join("keep").exists(), "a-b tombstone was collected");
+    }
+
+    #[test]
+    fn remove_uses_the_stored_root_when_the_root_is_omitted() {
+        let (base, state_root, _guard) = temp("omitted-root");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+
+        let applied = remove("ws", None, false).unwrap();
+        assert_eq!(applied["removed"], true);
+        assert_eq!(applied["rootKept"], true);
+        assert!(root.exists());
+        assert!(!state_dir.exists());
+    }
+
+    #[test]
+    fn the_managed_legacy_suffix_is_not_a_valid_workspace_id() {
+        let (base, _state_root, _guard) = temp("reserved-suffix");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let error = match workspace::open_workspace(
+            "proj.managed-legacy",
+            root.to_str().unwrap(),
+            true,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("the reserved suffix must not open as a workspace"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "INVALID_REQUEST", "{error:?}");
+        let removed = remove("proj.managed-legacy", None, false).unwrap();
+        assert_eq!(removed["removed"], false);
+        assert_eq!(removed["reason"], "unknown");
     }
 
     #[test]
@@ -1589,7 +1726,7 @@ mod tests {
         let root = base.join("root");
         let root_text = root.to_string_lossy().to_string();
         let stale = workspace::open_workspace("ws", &root_text, false, None, None, None).unwrap();
-        let removed = remove("ws", &root_text, false).unwrap();
+        let removed = remove("ws", Some(root_text.as_str()), false).unwrap();
         assert_eq!(removed["removed"], true);
         assert!(!state_root.join("ws").exists());
 
