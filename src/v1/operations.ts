@@ -1010,11 +1010,11 @@ export interface RecoveryInfo {
   readonly generation?: number;
   readonly manifestDigest?: string;
   readonly recovered?: boolean;
-  /** Every replica the pool refuses to wipe, claim or evict, replica 0 included. */
+  /** Every replica a human must resolve, replica 0 included. Live and self-healing journals are not blocked. */
   readonly blocked?: readonly BlockedReplica[];
 }
 
-/** Read the pool's retained replicas. A pool read is advisory here and never fails recovery. */
+/** Read the pool's human-blocked replicas. A pool read is advisory here and never fails recovery. */
 async function blockedReplicas(
   client: AgentClient,
   workspaceId: string,

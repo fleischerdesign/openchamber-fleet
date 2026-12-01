@@ -416,9 +416,11 @@ unlink or rename of one hardlink changes the ctime of the other link, and a dire
 changes whenever a child changes. Two identities match when type, `dev` and `ino` are equal, a
 recorded birth time is present and equal on the current object (a missing current value fails
 closed) while an unrecorded one is not checked, and — for a non-directory — `size` and `mtimeNs`
-are also equal. This is an object identity, not a content hash: an in-place rewrite that preserves
-`(dev, ino, birthNs, size, mtimeNs)` is not a replacement; content changes are found by drift
-verification, not by `pre`. On a case-
+are also equal. This is an object identity, not a content hash. On an unchanged managed path, an
+in-place rewrite that preserves `(dev, ino, birthNs, size, mtimeNs)` is not a replacement; drift
+verification finds the content change. On a planned path whose identity still matches `pre`, resume
+treats the object as the recorded one and applies the plan; an in-place rewrite that preserves the
+full identity is outside the resume guarantee. On a case-
 or normalization-folding destination, a disk name that folds to a managed sibling is an alias, is
 the same entry, and is never deleted; a parent directory implied by a managed path counts as a
 managed sibling. Alias detection is a read-only per-pair check, independent of the root probe: a
@@ -496,9 +498,10 @@ Ownership semantics:
 The **ownership set** is the full list of foreign paths a plan would delete (`delete`) or write
 over (`overwrite`), sorted by the byte order of path. Its canonical digest is SHA-256 over
 `action\0type\0path\n`, prefix `sha256:`; `protocol/fixtures/ownership.json` is the shared example.
-`type` is `file`, `dir`, `symlink` or `other`. The object identity is an agent-local guard: it is
-recorded in the journal and `state.json`, is not part of the digest, and is never sent to the
-controller; `foreign` list items are `{path,type,action}`.
+`type` is `file`, `dir`, `symlink` or `other`. The planned object identity is an agent-local guard:
+it is recorded in the journal's `pre` and is not part of the digest or sent to the controller;
+`foreign` list items are `{path,type,action}`. The replica root identity is separate: it is
+recorded in `state.json` as `rootIdentity` and appears in `ROOT_MISMATCH` diagnostics.
 
 Only a path the apply can actually remove is scheduled. A non-excluded foreign directory is
 deletable exactly when it is not in M_new and no excluded, aliased, mounted or still managed path

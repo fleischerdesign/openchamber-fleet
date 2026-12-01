@@ -276,9 +276,11 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   and root `(dev, ino)`.
 - A swept or recreated replica is therefore skipped, never claimed empty. A slot that still exists
   remains a candidate when it fails to load, but a load failure does not by itself make it damage:
-  a derived replica with a journal, unloadable authoritative state, a stored root that differs from
-  the replica root or a missing/replaced root is retained (see the healing table) and selection
-  moves past it. Only a never-committed materialization (no journal, no state) is wiped and claimed.
+  a derived replica that fails to load and has a journal, unloadable authoritative state, a stored
+  root that differs from the replica root or a missing/replaced root is retained (see the healing
+  table) and selection moves past it. A readable replica with a current-schema journal is not
+  skipped here; its claim heals it. Only a never-committed materialization (no journal, no state)
+  is wiped and claimed.
   When selection reaches an unloadable replica 0, the claim returns `STORE_CORRUPT` and does not
   continue to the next candidate. `Changed` makes the claim re-enumerate the candidates once and
   retry.
