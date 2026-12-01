@@ -886,6 +886,25 @@ pub fn assert_replica_root_available(
 
 #[cfg(test)]
 thread_local! {
+    static CLAIM_LOCK_RETRY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_failed_claim_attempt() {
+    let hook = CLAIM_LOCK_RETRY_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_claim_lock_retry_hook(hook: impl FnOnce() + 'static) {
+    CLAIM_LOCK_RETRY_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+thread_local! {
     static TEST_STATE_ROOT: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1606,22 +1625,33 @@ pub fn preview_replica(id: &str, root_input: &str, replica_id: u64) -> Result<Re
 /// Take an exclusive claim lock. `flock` is released by the kernel when the process dies.
 /// Replica 0's lock is `lease.lock`, the admin/recovery lock; it and a replica claim contend on the
 /// same primitive.
+///
+/// A momentary shared probe (`claim_is_free`) can collide with this exclusive attempt. That is not
+/// a held claim; retry briefly while the probe still says free, exactly like `pool::acquire_existing`.
 pub fn acquire_claim_lock(lock_path: &Path) -> Result<File, String> {
     if let Some(parent) = lock_path.parent() {
         ensure_dir(parent)?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(io_message)?;
-    let _ = set_mode(lock_path, 0o600);
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result != 0 {
-        return Err("claim is held".into());
+    for attempt in 0..5 {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(io_message)?;
+        let _ = set_mode(lock_path, 0o600);
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(file);
+        }
+        if attempt == 4 || !claim_is_free(lock_path) {
+            return Err("claim is held".into());
+        }
+        #[cfg(test)]
+        after_failed_claim_attempt();
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    Ok(file)
+    Err("claim is held".into())
 }
 
 pub fn write_json_atomic<T: Serialize>(file: &Path, value: &T) -> Result<(), String> {
@@ -1860,5 +1890,39 @@ mod tests {
     fn a_missing_claim_lock_is_free() {
         let state = temp_state("missing-lock");
         assert!(claim_is_free(&state.join("lease.lock")));
+    }
+
+    #[test]
+    fn acquire_claim_lock_retries_a_shared_probe() {
+        let state = temp_state("claim-retry-shared");
+        let lock = state.join("lease.lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        let result = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        assert_eq!(result, 0, "the test could not take a shared probe");
+        // The hook runs after the first exclusive attempt failed while `claim_is_free` still
+        // reported a probe: releasing it here proves the retry, not a timing delay.
+        set_claim_lock_retry_hook(move || drop(holder));
+        let acquired = acquire_claim_lock(&lock).unwrap();
+        drop(acquired);
+    }
+
+    #[test]
+    fn acquire_claim_lock_does_not_wait_for_an_exclusive_holder() {
+        let state = temp_state("claim-exclusive-holder");
+        let lock = state.join("lease.lock");
+        let held = acquire_claim_lock(&lock).unwrap();
+        let started = std::time::Instant::now();
+        let error = acquire_claim_lock(&lock).unwrap_err();
+        assert!(error.contains("claim is held"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "an exclusive holder must fail without waiting out the retry budget"
+        );
+        drop(held);
     }
 }

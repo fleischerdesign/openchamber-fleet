@@ -53,10 +53,11 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - `workspace.list` is read-only. A managed entry with a free journal is `RECOVERY`, a held journal
   is `SYNCING`, a human-retained cause is `RETAINED`, and a registered-looking directory that
   cannot be read is `UNREADABLE` with an error rather than a failed list. It takes no claim and
-  holds no lock beyond a momentary shared probe of each claim lock file; a concurrent claim may
-  make that probe report `HELD`/`SYNCING`, and the next call sees the settled state. A name
-  starting with `.` or ending in `.managed-legacy` is Fleet-internal and is never a listed
-  workspace.
+  holds only a momentary shared, non-blocking `flock` probe of each claim lock file. Shared probes
+  never conflict with each other; an exclusive claim acquisition that collides with a probe retries
+  briefly (bounded), so a probe cannot fail a claim or a recovery lease. A probe during a genuinely
+  held claim reports `HELD`/`SYNCING`, and the next call sees the settled state. A name starting
+  with `.` or ending in `.managed-legacy` is Fleet-internal and is never a listed workspace.
 - An unreadable `scratch.json` is listed as `UNREADABLE` but skipped by the root-conflict checks:
   scratch is unmanaged bookkeeping and cannot prove ownership, so it must not block an unrelated
   open. An unreadable `state.json` still blocks, because ownership cannot be proven without it.
@@ -349,6 +350,8 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   write, `workspace.lease`, derived creation and claim metadata recheck under the registry lock
   that `state.json` exists and records this root; otherwise they refuse `WORKSPACE_UNMANAGED` and
   never recreate the state directory. Advisory `lastUsedAt` writes skip silently.
+- The claim lock is never waited on beyond the bounded retry for a shared probe; an exclusive
+  holder fails immediately.
 - Candidate enumeration captures state `(dev, ino)` (required), optional root `(dev, ino)`
   (absent when the root is missing), and optional content `(generation, state.json manifestDigest)`
   (absent when an existing `state.json` cannot be read or parsed; a derived replica without one

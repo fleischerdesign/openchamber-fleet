@@ -405,10 +405,12 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 
 ### 6.4 Workspace administration
 
-`workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim
-and holds no lock beyond a momentary shared probe of each replica's claim lock file; it creates no
-directory or lock file and never materializes a replica. A concurrent claim may make the probe
-report a replica as `HELD`/`SYNCING`; the next call sees the settled state. Each entry is
+`workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim and
+holds only a momentary shared, non-blocking `flock` probe of each replica's claim lock file. Shared
+probes never conflict with each other; an exclusive claim acquisition that collides with one
+retries briefly (bounded, at most about 10 ms), so a list probe cannot fail a claim or a recovery
+lease. A probe during a genuinely held claim reports `HELD`/`SYNCING`, and the next call sees the
+settled state. It creates no directory or lock file and never materializes a replica. Each entry is
 `{workspaceId, root, kind:"managed"|"scratch", origin, generation, manifestDigest, state,
 replicas:[{replicaId, root, state, origin, generation, manifestDigest}], retained?, error?}`.
 Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch entry has

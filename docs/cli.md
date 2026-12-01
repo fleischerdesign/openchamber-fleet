@@ -114,9 +114,10 @@ non-excluded area and needs no grant.
 `fleet workspaces list --host <alias>` reads the agent's workspace state root. It prints one row
 per managed or scratch entry: id, kind, state, origin, replica count and root. `--json` returns the
 same fields plus per-replica state and any retained cause. The call is read-only: it creates no
-state, lock file or replica. It takes no claim; its only lock is a momentary shared probe of a
-claim file, so a concurrent claim may briefly show `HELD` and the next call sees the settled
-state.
+state, lock file or replica. It takes no claim; its only lock is a momentary shared, non-blocking
+probe of a claim file. Shared probes do not conflict with each other, and a claim acquisition that
+collides with one retries briefly, so a probe cannot fail a claim or a recovery lease. A probe
+during a genuinely held claim shows `HELD`/`SYNCING`, and the next call sees the settled state.
 
 `fleet workspaces remove <workspaceId> --host <alias>` first requests a dry run and prints the plan:
 the state directory, replica 0's root and every derived replica root, whether the root is kept and
