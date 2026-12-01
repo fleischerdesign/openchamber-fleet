@@ -395,6 +395,7 @@ export async function syncWorkspace(client, options) {
                 foreign,
                 ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
                 ownershipRequired: plan.ownershipRequired === true,
+                ...(plan.metrics === undefined ? {} : { metrics: plan.metrics }),
                 replicaId: begin.replicaId ?? replicaId ?? 0,
             };
         }
@@ -423,6 +424,7 @@ export async function syncWorkspace(client, options) {
             foreign: result.foreign,
             ...(result.foreignDigest === undefined ? {} : { foreignDigest: result.foreignDigest }),
             ownershipRequired: result.ownershipRequired,
+            ...(result.metrics === undefined ? {} : { metrics: result.metrics }),
             ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
             source: scanned.source,
         };
@@ -623,6 +625,7 @@ export async function syncWorkspace(client, options) {
             foreign,
             ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
             ownershipRequired: plan.ownershipRequired === true,
+            ...(plan.metrics === undefined ? {} : { metrics: plan.metrics }),
             ...(committed.sweepSkipped === undefined ? {} : { sweepSkipped: committed.sweepSkipped }),
             generation: committed.generation,
             manifestDigest: committed.manifestDigest,

@@ -319,7 +319,14 @@ describe('read-only planning', () => {
         if (method === 'replica.list') return { replicas: [], store: { blobs: 0, bytes: 0, manifests: 0 }, maxReplicas: 4, idleMs: 1 };
         if (method === 'sync.previewBegin') return { txnId: 'preview-1', generation: 0, state: 'ABSENT' };
         if (method === 'sync.previewEntries') return { accepted: true };
-        if (method === 'sync.previewPlan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.previewPlan') {
+          return {
+            planDigest: 'sha256:plan',
+            changes: 0,
+            needed: 0,
+            metrics: { bytes: { desired: 3, changed: 1, needed: 2 }, topPrefixes: [], exposed: null },
+          };
+        }
         if (method === 'sync.previewPage') return { items: [], total: 0, offset: 0 };
         if (method === 'sync.previewEnd') return { ok: true };
         throw new Error(`unexpected ${method}`);
@@ -335,6 +342,11 @@ describe('read-only planning', () => {
     });
     assert.equal(result.changes.length, 0);
     assert.ok(result.planToken);
+    assert.deepEqual(result.metrics, {
+      bytes: { desired: 3, changed: 1, needed: 2 },
+      topPrefixes: [],
+      exposed: null,
+    });
     const methods = calls.map(([method]) => method);
     assert.deepEqual(methods, [
       'policy.compile',
@@ -456,7 +468,14 @@ describe('supplied claim lifecycle', () => {
         if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { txnId: 'txn-1', mode: 'entries' };
         if (method === 'sync.entries') return { accepted: true };
-        if (method === 'sync.plan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.plan') {
+          return {
+            planDigest: 'sha256:plan',
+            changes: 0,
+            needed: 0,
+            metrics: { bytes: { desired: 9, changed: 0, needed: 0 }, topPrefixes: [], exposed: 0 },
+          };
+        }
         if (method === 'sync.planPage') return { items: [], more: false };
         if (method === 'sync.commit') return { generation: 1, manifestDigest: 'sha256:committed' };
         throw new Error(`unexpected ${method}`);
@@ -474,6 +493,11 @@ describe('supplied claim lifecycle', () => {
     assert.equal(result.mode, 'entries');
     assert.equal(result.replicaId, 1);
     assert.equal(result.manifestDigest, 'sha256:committed');
+    assert.deepEqual(result.metrics, {
+      bytes: { desired: 9, changed: 0, needed: 0 },
+      topPrefixes: [],
+      exposed: 0,
+    });
     assert.equal(active.synced, true);
     assert.equal(active.generation, 1);
     const methods = calls.map(([method]) => method);

@@ -742,6 +742,7 @@ export async function syncWorkspace(
     foreignDigest?: string;
     ownershipRequired: boolean;
     replicaId?: number;
+    metrics?: PlanMetrics;
   }> => {
     requireCapability(client, 'workspace.preview');
     const replicaId = await previewReplicaId(client, options, desiredManifestDigest);
@@ -779,6 +780,7 @@ export async function syncWorkspace(
         foreign?: number;
         foreignDigest?: string;
         ownershipRequired?: boolean;
+        metrics?: PlanMetrics;
       };
       const changes = (await fetchPreviewPages(client, txnId, 'changes', options.signal)) as { action: string; path: string }[];
       const needed = (await fetchPreviewPages(client, txnId, 'needed', options.signal)) as string[];
@@ -790,6 +792,7 @@ export async function syncWorkspace(
         foreign,
         ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
         ownershipRequired: plan.ownershipRequired === true,
+        ...(plan.metrics === undefined ? {} : { metrics: plan.metrics }),
         replicaId: begin.replicaId ?? replicaId ?? 0,
       };
     } finally {
@@ -815,6 +818,7 @@ export async function syncWorkspace(
       foreign: result.foreign,
       ...(result.foreignDigest === undefined ? {} : { foreignDigest: result.foreignDigest }),
       ownershipRequired: result.ownershipRequired,
+      ...(result.metrics === undefined ? {} : { metrics: result.metrics }),
       ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
       source: scanned.source,
     };
@@ -953,6 +957,7 @@ export async function syncWorkspace(
       foreign?: number;
       foreignDigest?: string;
       ownershipRequired?: boolean;
+      metrics?: PlanMetrics;
     };
     const transactionClaim = claimTransactionParams(activeClaim);
     const changes = (await fetchPlanPages(client, txnId, 'changes', options.signal, transactionClaim)) as { action: string; path: string }[];
@@ -1028,6 +1033,7 @@ export async function syncWorkspace(
       foreign,
       ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
       ownershipRequired: plan.ownershipRequired === true,
+      ...(plan.metrics === undefined ? {} : { metrics: plan.metrics }),
       ...(committed.sweepSkipped === undefined ? {} : { sweepSkipped: committed.sweepSkipped }),
       generation: committed.generation,
       manifestDigest: committed.manifestDigest,
