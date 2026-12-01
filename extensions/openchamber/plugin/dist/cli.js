@@ -10,7 +10,7 @@ import { runWorkspace } from './run.js';
 import { processOwner } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
-import { connectSsh, downloadFile, execCommand, openWorkspaceReadOnly, poolStatus, recoverWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
+import { connectSsh, downloadFile, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
 const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes']);
 export async function main(argv) {
     try {
@@ -790,14 +790,117 @@ async function cmdDownload(parsed) {
         client.close();
     }
 }
+function printWorkspaceEntry(entry) {
+    const root = entry.root ?? '-';
+    process.stdout.write(`${entry.workspaceId}\t${entry.kind}\t${entry.state}\t${entry.origin ?? '-'}\t${entry.replicas.length}\t${root}\n`);
+    if (entry.retained)
+        process.stdout.write(`  retained: ${entry.retained.code}: ${entry.retained.message}\n`);
+    if (entry.error)
+        process.stdout.write(`  error: ${entry.error}\n`);
+}
+async function cmdWorkspacesList(parsed) {
+    if (parsed.positional.length > 1) {
+        throw new FleetError('usage', `fleet workspaces list does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
+    }
+    const config = configOf(parsed.flags, true);
+    const host = hostOf(config, parsed.flags, 'workspace');
+    const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+    try {
+        const result = await listWorkspaces(client);
+        if (flagSet(parsed.flags, 'json')) {
+            process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+            return;
+        }
+        if (result.workspaces.length === 0) {
+            process.stdout.write('no workspaces\n');
+            return;
+        }
+        process.stdout.write('workspace\tkind\tstate\torigin\treplicas\troot\n');
+        for (const entry of result.workspaces)
+            printWorkspaceEntry(entry);
+    }
+    finally {
+        client.close();
+    }
+}
+function printRemovePlan(plan, host) {
+    process.stdout.write(`workspace ${plan.workspaceId} on ${host}: ${plan.dryRun ? 'plan' : 'removal'}\n`);
+    if (plan.stateDir)
+        process.stdout.write(`  state dir ${plan.stateDir}\n`);
+    for (const replica of plan.replicas ?? []) {
+        process.stdout.write(`  replica ${replica.replicaId}: ${replica.state} ${replica.root}\n`);
+    }
+    if (plan.deletedBytes !== undefined)
+        process.stdout.write(`  ${plan.dryRun ? 'planned' : 'deleted'} bytes: ${plan.deletedBytes}\n`);
+    for (const remain of plan.remains ?? [])
+        process.stdout.write(`  remains: ${remain.path} (${remain.error})\n`);
+}
+async function cmdWorkspacesRemove(parsed) {
+    if (parsed.positional.length !== 2) {
+        throw new FleetError('usage', 'fleet workspaces remove needs exactly one workspace id: fleet workspaces remove <workspaceId> --host <alias>');
+    }
+    if (parsed.flags.has('dry-run')) {
+        throw new FleetError('usage', 'fleet workspaces remove plans by default; --yes is the only execution switch');
+    }
+    const id = parsed.positional[1];
+    if (id === undefined) {
+        throw new FleetError('usage', 'fleet workspaces remove needs exactly one workspace id: fleet workspaces remove <workspaceId> --host <alias>');
+    }
+    const config = configOf(parsed.flags, true);
+    const host = hostOf(config, parsed.flags, 'workspace');
+    const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+    try {
+        const listed = await listWorkspaces(client);
+        const target = listed.workspaces.find((entry) => entry.workspaceId === id);
+        if (!target) {
+            process.stdout.write(`workspace ${id}: unknown\n`);
+            return;
+        }
+        if (!target.root) {
+            throw new FleetError('usage', `workspace ${id} has no readable root; run fleet workspaces list`);
+        }
+        const plan = await removeWorkspace(client, id, target.root, true);
+        if (flagSet(parsed.flags, 'json') && !flagSet(parsed.flags, 'yes')) {
+            process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+            return;
+        }
+        if (!flagSet(parsed.flags, 'json'))
+            printRemovePlan(plan, host.alias);
+        if (!flagSet(parsed.flags, 'yes')) {
+            if (!flagSet(parsed.flags, 'json')) {
+                process.stdout.write('not removed; run again with --yes to delete exactly this plan\n');
+            }
+            return;
+        }
+        const applied = await removeWorkspace(client, id, target.root, false);
+        if (flagSet(parsed.flags, 'json')) {
+            process.stdout.write(`${JSON.stringify(applied, null, 2)}\n`);
+        }
+        else {
+            printRemovePlan(applied, host.alias);
+            process.stdout.write(`workspace ${id}: ${applied.removed ? 'removed' : 'not fully removed'}${applied.rootKept ? '; root kept' : '; root deleted'}\n`);
+        }
+    }
+    finally {
+        client.close();
+    }
+}
 /**
  * `fleet workspaces own` plans, shows the foreign paths, and only then — with `--yes` — commits
  * the grant. The list is never skipped: a grant is consent to the exact set the plan reported.
  */
 async function cmdWorkspaces(parsed) {
     const subcommand = parsed.positional[0];
+    if (subcommand === 'list') {
+        await cmdWorkspacesList(parsed);
+        return;
+    }
+    if (subcommand === 'remove') {
+        await cmdWorkspacesRemove(parsed);
+        return;
+    }
     if (subcommand !== 'own') {
-        throw new FleetError('usage', 'workspaces supports the own subcommand');
+        throw new FleetError('usage', 'workspaces supports the list, remove and own subcommands');
     }
     if (parsed.positional.length > 1) {
         throw new FleetError('usage', `fleet workspaces own does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
@@ -886,6 +989,10 @@ function printHelp() {
         '  fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
         '               accept an unverifiable replica-0 root explicitly; the digest comes from status/recover output',
         '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
+        '  fleet workspaces list --host <alias> [--json]',
+        '               lists managed and scratch workspaces on the host',
+        '  fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
+        '               plans the removal, and deletes exactly that plan only with --yes',
         '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
         '               plans, lists the foreign paths, and grants them only with --yes',
         '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',

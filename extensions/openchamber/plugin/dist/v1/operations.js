@@ -115,7 +115,14 @@ export async function openWorkspaceUnmanaged(client, workspaceId, root, signal) 
     throwIfAborted(signal);
     return result;
 }
-/** Inspect a workspace without provisioning its root or state. */
+export async function listWorkspaces(client, options = {}) {
+    return (await client.request('workspace.list', {
+        ...(options.includeRetained === undefined ? {} : { includeRetained: options.includeRetained }),
+    }));
+}
+export async function removeWorkspace(client, workspaceId, root, dryRun = true) {
+    return (await client.request('workspace.remove', { workspaceId, root, dryRun }));
+}
 export async function probeWorkspace(client, workspaceId, root, signal) {
     throwIfAborted(signal);
     requireCapability(client, 'workspace.probe');

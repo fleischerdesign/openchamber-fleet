@@ -224,11 +224,15 @@ export function loadConfig(cwd = process.cwd(), options = {}) {
     if (explicit)
         return loadLegacyConfig(path.resolve(cwd, explicit), options);
     const paths = configPaths(cwd, options);
-    if (fs.existsSync(paths.projectFile))
-        return loadSplitConfig(paths);
-    const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
-    if (fs.existsSync(legacy))
-        return loadLegacyConfig(legacy, options);
+    if (!fs.existsSync(paths.projectFile)) {
+        const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
+        if (fs.existsSync(legacy))
+            return loadLegacyConfig(legacy, options);
+        throw new FleetError('config-missing', `no Fleet project configuration at ${paths.projectFile}`, {
+            file: paths.projectFile,
+            hint: 'run `fleet init` in the project to create it',
+        });
+    }
     return loadSplitConfig(paths);
 }
 export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
@@ -251,15 +255,13 @@ export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
     const hasProject = fs.existsSync(paths.projectFile);
     const project = hasProject
         ? readProjectConfig(paths.projectFile, false, name)
-        : Object.keys(hosts.hosts).length > 0 && !isOpenChamberInternalDirectory(paths.workspaceRoot)
-            ? derivedProjectConfig(paths)
-            : defaultProjectConfig(name);
+        : defaultProjectConfig(name);
     return {
         ...paths,
         hosts,
         project,
         legacy: false,
-        configSource: hasProject ? 'file' : Object.keys(hosts.hosts).length > 0 ? 'derived' : 'file',
+        configSource: 'file',
         revision: configRevision(paths),
     };
 }
@@ -358,9 +360,9 @@ export function initProjectConfig(cwd, options) {
         else if (options.scope !== 'name'
             && !isOpenChamberInternalDirectory(paths.workspaceRoot)
             && (options.scope === 'checkout' || Object.keys(registryHosts).length > 0)) {
-            // `fleet init` on a project that was using the safe derived view must
-            // persist that view, including checkout identity and default excludes.
-            project = { ...derivedProjectConfig(paths), name, scope: 'checkout' };
+            // A project without a project file that already has a host registry used the
+            // A host registry without a project file used the old implicit checkout identity.
+            project = { ...defaultProjectConfig(name), scope: 'checkout' };
         }
         else {
             project = defaultProjectConfig(name);
@@ -501,7 +503,7 @@ function selectedAliases(project, registry) {
         return requires.every((tag) => (entry.tags ?? []).includes(tag));
     });
 }
-function derivedWorkspaceName(paths) {
+function checkoutWorkspaceName(paths) {
     const base = defaultWorkspaceName(paths.workspaceRoot).slice(0, 48);
     const digest = crypto
         .createHash('sha256')
@@ -510,28 +512,12 @@ function derivedWorkspaceName(paths) {
         .slice(0, 10);
     return `${base}-${digest}`;
 }
-/** A project that was never explicitly configured still gets safe, isolated defaults. */
-function derivedProjectConfig(paths) {
-    return {
-        version: CONFIG_VERSION,
-        name: derivedWorkspaceName(paths),
-        roots: {},
-        excludes: ['.git', '.direnv/', 'result*'],
-        env: {},
-        shell: 'bash',
-    };
-}
 function loadSplitConfig(paths) {
     const registry = readHostRegistry(paths.hostsFile, false);
-    const explicit = fs.existsSync(paths.projectFile);
-    const project = explicit
-        ? readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot))
-        : isOpenChamberInternalDirectory(paths.workspaceRoot)
-            ? readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot))
-            : derivedProjectConfig(paths);
+    const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
     validateProjectSelection(project, registry, paths);
     const scoped = project.scope === 'checkout';
-    const workspaceName = scoped ? derivedWorkspaceName(paths) : project.name;
+    const workspaceName = scoped ? checkoutWorkspaceName(paths) : project.name;
     const hosts = {};
     for (const alias of selectedAliases(project, registry)) {
         const entry = registry.hosts[alias];
@@ -540,7 +526,7 @@ function loadSplitConfig(paths) {
             ? defaultRemoteRoot(workspaceName)
             : scoped
                 // A checkout-scoped project shares settings, never a replica root.
-                // An explicit root is a base directory; the derived identity is
+                // An explicit root is a base directory; the checkout identity is
                 // appended so two clones cannot claim the same tree.
                 ? `${configuredRoot.replace(/\/+$/, '')}/${workspaceName}`
                 : configuredRoot;
@@ -557,7 +543,7 @@ function loadSplitConfig(paths) {
     }
     return {
         name: workspaceName,
-        label: scoped || !explicit ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
+        label: scoped ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
         dir: paths.workspaceRoot,
         file: paths.projectFile,
         hosts,
@@ -565,7 +551,7 @@ function loadSplitConfig(paths) {
         env: project.env,
         shell: project.shell,
         projectId: paths.projectId,
-        source: explicit ? 'project' : 'derived',
+        source: 'project',
     };
 }
 function loadLegacyConfig(file, options = {}, allowConflict = false) {
