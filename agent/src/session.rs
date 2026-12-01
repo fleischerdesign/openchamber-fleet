@@ -265,6 +265,8 @@ impl Session {
             )),
             "workspace.open" => self.workspace_open(&request),
             "workspace.status" => self.workspace_status(&request),
+            "workspace.list" => self.workspace_list(&request),
+            "workspace.remove" => self.workspace_remove(&request),
             "workspace.probe" => self.workspace_probe(&request),
             "workspace.lease" => self.workspace_lease(&request),
             "workspace.release" => self.workspace_release(&request),
@@ -438,7 +440,7 @@ impl Session {
             // A reader must never create a state directory, a root or a manifest.
             workspace::preview_workspace(id, root, false).map_err(workspace::OpenError::from)
         } else if unmanaged {
-            // Scratch has no managed tree and therefore no state, journal or manifest.
+            // Scratch has bookkeeping but no managed state, journal or manifest.
             workspace::open_unmanaged(id, root).map_err(workspace::OpenError::from)
         } else {
             workspace::open_workspace(
@@ -725,6 +727,36 @@ impl Session {
         }
         self.claims.remove(claim);
         Action::Reply(rpc::response(&request.id, json!({"ok": true})))
+    }
+
+    fn workspace_list(&mut self, request: &Request) -> Action {
+        let include_retained = request
+            .params
+            .get("includeRetained")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        match crate::admin::list(include_retained) {
+            Ok(value) => Action::Reply(rpc::response(&request.id, value)),
+            Err(error) => Action::Reply(pool_error_response(&request.id, error)),
+        }
+    }
+
+    fn workspace_remove(&mut self, request: &Request) -> Action {
+        let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
+            return usage_error(request, "workspaceId is required");
+        };
+        let Some(root) = request.params.get("root").and_then(Value::as_str) else {
+            return usage_error(request, "root is required");
+        };
+        let dry_run = request
+            .params
+            .get("dryRun")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        match crate::admin::remove(id, root, dry_run) {
+            Ok(value) => Action::Reply(rpc::response(&request.id, value)),
+            Err(error) => Action::Reply(pool_error_response(&request.id, error)),
+        }
     }
 
     fn workspace_probe(&mut self, request: &Request) -> Action {
@@ -3680,6 +3712,51 @@ mod tests {
     }
 
     #[test]
+    fn workspace_list_and_remove_default_to_a_dry_run() {
+        let (root, state, _guard) = pool_workspace("admin-rpc");
+        let workspace_id = "admin-rpc";
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":workspace_id,"root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        let listed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.list","params":{}}),
+        );
+        let rows = listed["result"]["workspaces"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["workspaceId"] == workspace_id)
+            .unwrap();
+        assert_eq!(row["state"], "READY");
+        assert_eq!(row["replicas"][0]["replicaId"], 0);
+
+        let dry = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"d","method":"workspace.remove","params":{
+                "workspaceId":workspace_id,"root":root.to_string_lossy()}}),
+        );
+        assert_eq!(dry["result"]["dryRun"], true);
+        assert_eq!(dry["result"]["removed"], false);
+        assert!(state.join(workspace_id).join("state.json").exists());
+
+        let applied = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":workspace_id,"root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(applied["result"]["removed"], true, "{applied}");
+        assert_eq!(applied["result"]["rootKept"], true);
+        assert!(root.exists());
+        assert!(!state.join(workspace_id).exists());
+    }
+
+    #[test]
     fn replica_pool_wire_modes_and_lease() {
         let (root, _state, _env) = pool_workspace("wire");
         let mut session = Session::new().unwrap();
@@ -4025,6 +4102,7 @@ mod tests {
         );
         assert_eq!(opened["result"]["state"], "UNMANAGED", "{opened}");
         assert!(!state.join("scratch-migrate/state.json").exists());
+        assert!(state.join("scratch-migrate/scratch.json").exists());
         assert!(state.join("scratch-migrate.managed-legacy").is_dir());
         assert!(!state
             .join("scratch-migrate.managed-legacy/state.json")
@@ -4236,10 +4314,13 @@ mod tests {
             fs::metadata(&scratch).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(
-            !scratch_state.exists(),
-            "unmanaged open must not create state"
-        );
+        assert!(scratch_state.join("scratch.json").exists());
+        assert!(!scratch_state.join("state.json").exists());
+        assert!(!scratch_state.join("manifest.json").exists());
+        let scratch_book: Value =
+            serde_json::from_str(&fs::read_to_string(scratch_state.join("scratch.json")).unwrap())
+                .unwrap();
+        assert_eq!(scratch_book["root"], scratch.to_string_lossy().as_ref());
 
         // transfer.put works without managed state.
         let content = b"scratch payload";
@@ -4264,14 +4345,14 @@ mod tests {
         assert!(end.get("result").is_some(), "{end}");
         assert_eq!(fs::read(scratch.join("input.txt")).unwrap(), content);
 
-        // A managed open of the same root still reports it as unmanaged.
+        // A managed open of a scratch root under another id is a root conflict.
         let managed_error = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"mo","method":"workspace.open","params":{
                 "workspaceId":"scratch-managed","root":scratch.to_string_lossy()}}),
         );
         assert_eq!(
-            managed_error["error"]["code"], "WORKSPACE_UNMANAGED",
+            managed_error["error"]["code"], "WORKSPACE_ROOT_CONFLICT",
             "{managed_error}"
         );
 

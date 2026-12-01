@@ -170,6 +170,17 @@ pub struct WorkspaceState {
     pub root_identity: Option<RootIdentity>,
 }
 
+/// Bookkeeping for an unmanaged scratch workspace. It is not managed state: there is no
+/// manifest, generation, claim or journal, and sync/preview/exec still refuse scratch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScratchState {
+    pub root: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: u64,
+    #[serde(default, rename = "installationId")]
+    pub installation_id: Option<String>,
+}
+
 /// One materialized tree: replica 0 (the configured root, whose state lives in the workspace
 /// state directory) or a derived replica (`<root>.fleet/replicas/<id>`).
 #[derive(Clone)]
@@ -645,22 +656,39 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             continue;
         }
         let state_file = entry.path().join("state.json");
-        if !state_file.exists() {
+        let scratch_file = entry.path().join("scratch.json");
+        let stored_root = if state_file.exists() {
+            let text = fs::read_to_string(&state_file).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT cannot verify workspace {other} at {}: {error}",
+                    state_file.display()
+                )
+            })?;
+            let value = serde_json::from_str::<WorkspaceState>(&text).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT workspace {other} has a corrupt state file {}: {error}",
+                    state_file.display()
+                )
+            })?;
+            value.root
+        } else if scratch_file.exists() {
+            let text = fs::read_to_string(&scratch_file).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT cannot verify scratch workspace {other} at {}: {error}",
+                    scratch_file.display()
+                )
+            })?;
+            let value = serde_json::from_str::<ScratchState>(&text).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT scratch workspace {other} has a corrupt scratch file {}: {error}",
+                    scratch_file.display()
+                )
+            })?;
+            value.root
+        } else {
             continue;
-        }
-        let text = fs::read_to_string(&state_file).map_err(|error| {
-            format!(
-                "WORKSPACE_ROOT_CONFLICT cannot verify workspace {other} at {}: {error}",
-                state_file.display()
-            )
-        })?;
-        let value = serde_json::from_str::<WorkspaceState>(&text).map_err(|error| {
-            format!(
-                "WORKSPACE_ROOT_CONFLICT workspace {other} has a corrupt state file {}: {error}",
-                state_file.display()
-            )
-        })?;
-        let other_root = canonicalize_lenient(Path::new(&value.root))?;
+        };
+        let other_root = canonicalize_lenient(Path::new(&stored_root))?;
         let other_fleet = fleet_dir(&other_root);
         let overlaps = |left: &Path, right: &Path| {
             left == right || left.starts_with(right) || right.starts_with(left)
@@ -1323,8 +1351,9 @@ pub fn preview_workspace(
     })
 }
 
-/// Register an existing or absent root as an unmanaged scratch workspace. No state directory,
-/// `state.json`, manifest or journal is created; the root itself is created private if absent.
+/// Register an existing or absent root as an unmanaged scratch workspace. A `scratch.json`
+/// bookkeeping entry is created, but no `state.json`, manifest, claim or journal; the root itself
+/// is created private if absent.
 pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
     validate_workspace_id(id)?;
     let _lock = registry_lock()?;
@@ -1387,6 +1416,33 @@ pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
         Err(error) => return Err(io_message(error)),
     }
     let root_identity = current_root_identity(&root);
+    let scratch_file = state.join("scratch.json");
+    if scratch_file.exists() {
+        let value: ScratchState =
+            serde_json::from_str(&fs::read_to_string(&scratch_file).map_err(io_message)?)
+                .map_err(|error| format!("STORE_CORRUPT scratch state is corrupt: {error}"))?;
+        if !same_root(&value.root, &root) {
+            return Err(format!(
+                "WORKSPACE_ROOT_CONFLICT scratch workspace {id} is registered at {} not {}",
+                value.root,
+                root.display()
+            ));
+        }
+    } else {
+        ensure_dir(&state)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0);
+        write_json_atomic(
+            &scratch_file,
+            &ScratchState {
+                root: root.to_string_lossy().to_string(),
+                created_at: now,
+                installation_id: None,
+            },
+        )?;
+    }
     Ok(Workspace {
         id: id.to_string(),
         root,
