@@ -1421,8 +1421,8 @@ pub fn preview_replica(id: &str, root_input: &str, replica_id: u64) -> Result<Re
 }
 
 /// Take an exclusive claim lock. `flock` is released by the kernel when the process dies.
-/// Replica 0's lock is the legacy `lease.lock`, so old and new controllers contend on the same
-/// primitive.
+/// Replica 0's lock is `lease.lock`, the admin/recovery lock; it and a replica claim contend on the
+/// same primitive.
 pub fn acquire_claim_lock(lock_path: &Path) -> Result<File, String> {
     if let Some(parent) = lock_path.parent() {
         ensure_dir(parent)?;

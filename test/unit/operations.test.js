@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, ownershipDigest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, ownershipDigest, recoverWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
 import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
@@ -119,6 +119,65 @@ describe('root consent claim parameters', () => {
         preferReplica: 0,
       }),
       (error) => error.code === 'INVALID_REQUEST',
+    );
+  });
+
+  test('syncWorkspace rejects acceptRoot with a plan or planToken', async () => {
+    const digest = `sha256:${'0'.repeat(64)}`;
+    for (const options of [
+      { mode: 'plan', acceptRoot: { replicaId: 1, consentDigest: digest } },
+      { mode: 'apply', planToken: 'token', acceptRoot: { replicaId: 1, consentDigest: digest } },
+    ]) {
+      await assert.rejects(
+        syncWorkspace({}, {
+          workspaceId: 'workspace',
+          source: base,
+          root: '/replica',
+          excludes: [],
+          ...options,
+        }),
+        (error) => error.code === 'INVALID_REQUEST' && /re-accept the root first/.test(error.message),
+      );
+    }
+  });
+});
+
+describe('recover accept-root without a journal', () => {
+  test('names the sync form instead of silently dropping consent', async () => {
+    const digest = `sha256:${'1'.repeat(64)}`;
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method) => {
+        if (method === 'sync.inspect') return { state: 'RECOVERY' };
+        if (method === 'replica.list') {
+          return {
+            replicas: [{
+              replicaId: 0,
+              root: '/replica',
+              state: 'FREE',
+              generation: 0,
+              manifestDigest: `sha256:${'0'.repeat(64)}`,
+              lastUsedAt: 0,
+              recovery: {
+                code: 'ROOT_MISMATCH',
+                message: 'unverifiable',
+                data: { reaccept: true, consentDigest: digest },
+              },
+              entries: 0,
+            }],
+            store: { blobs: 0, bytes: 0, manifests: 0 },
+            maxReplicas: 4,
+            idleMs: 1,
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await assert.rejects(
+      recoverWorkspace(client, 'workspace', '/replica', 'recover', undefined, digest),
+      (error) => error.code === 'INVALID_REQUEST'
+        && error.message.includes(`fleet sync --apply --accept-root 0:${digest}`),
     );
   });
 });

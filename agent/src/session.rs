@@ -3465,7 +3465,110 @@ mod tests {
     }
 
     #[test]
-    fn replica_pool_wire_modes_and_legacy_lease() {
+    fn workspace_lease_consent_clears_the_journal_grant() {
+        let (root, state, _guard) = pool_workspace("lease-consent-grant");
+        let workspace_id = "lease-consent-grant";
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"open","method":"workspace.open","params":{
+                "workspaceId":workspace_id,"root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        let state_dir = state.join(workspace_id);
+        let current = workspace::current_root_identity(&root).unwrap();
+        let recorded = workspace::RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        let state_file = state_dir.join("state.json");
+        let mut state_value: Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        state_value["rootIdentity"] = serde_json::to_value(recorded).unwrap();
+        fs::write(&state_file, state_value.to_string()).unwrap();
+        let journal = json!({
+            "schema": 3,
+            "rootIdentity": current,
+            "txnId": "grant-txn",
+            "workspace": workspace_id,
+            "baseGeneration": 0,
+            "phase": "applying",
+            "policy": {"excludes": []},
+            "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "claimId": "claim",
+            "replicaId": 0,
+            "entries": [],
+            "changes": [],
+            "needed": [],
+            "ownership": [],
+            "ownershipGrant": {
+                "matcherDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "foreignDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "grantedAt": 1
+            },
+            "retained": [],
+            "transitions": [],
+            "pre": [],
+            "startedAt": 0
+        });
+        workspace::write_journal(&state_dir, &journal).unwrap();
+        let digest = workspace::root_consent_digest(&state_dir, &root, Some(&recorded), &current);
+
+        let lease = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"lease","method":"workspace.lease","params":{
+                "workspaceId":workspace_id,"operationId":"consent","ttlMs":60000,
+                "recovery":true,"txnId":"grant-txn",
+                "acceptRoot":{"consentDigest":digest}}}),
+        );
+        assert!(lease.get("result").is_some(), "{lease}");
+        let lease_id = lease["result"]["leaseId"].as_str().unwrap().to_string();
+        let recovered = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"recover","method":"sync.recover","params":{
+                "txnId":"grant-txn","leaseId":lease_id}}),
+        );
+        assert!(recovered.get("result").is_some(), "{recovered}");
+        assert!(!state_dir.join("journal.json").exists());
+        let after: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(after["ownership"], Value::Null);
+        assert_eq!(after["origin"], "adopted");
+        let generation = after["generation"].as_u64().unwrap();
+
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"release","method":"workspace.release","params":{
+                "leaseId": lease_id}}),
+        );
+        fs::write(root.join("foreign.txt"), b"foreign\n").unwrap();
+        let claim_id = claim_replica_zero(&mut session, workspace_id);
+        let begin = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"begin","method":"sync.begin","params":{
+                "workspaceId":workspace_id,"claimId":claim_id,
+                "baseGeneration":generation,"policy":{"excludes":[]},
+                "matcherDigest":empty_matcher()}}),
+        );
+        let txn_id = begin["result"]["txnId"].as_str().unwrap().to_string();
+        let plan = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"plan","method":"sync.plan","params":{
+                "txnId":txn_id,"claimId":claim_id}}),
+        );
+        let plan_digest = plan["result"]["planDigest"].as_str().unwrap().to_string();
+        let commit = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"commit","method":"sync.commit","params":{
+                "txnId":txn_id,"claimId":claim_id,"planDigest":plan_digest}}),
+        );
+        assert_eq!(commit["error"]["code"], "OWNERSHIP_REQUIRED", "{commit}");
+    }
+
+    #[test]
+    fn replica_pool_wire_modes_and_lease() {
         let (root, _state, _env) = pool_workspace("wire");
         let mut session = Session::new().unwrap();
         init(&mut session);

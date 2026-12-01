@@ -99,6 +99,18 @@ describe('fail-closed command flags', () => {
     ], { cwd: root, encoding: 'utf8' });
     assert.equal(conflict.status, 2);
     assert.match(conflict.stderr, /different replicas/);
+    const plan = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--plan', '--accept-root', `0:sha256:${'0'.repeat(64)}`,
+      '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(plan.status, 2);
+    assert.match(plan.stderr, /re-accept the root first/);
+    const token = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--apply', '--plan-token', 'token',
+      '--accept-root', `0:sha256:${'0'.repeat(64)}`, '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(token.status, 2);
+    assert.match(token.stderr, /re-accept the root first/);
   });
 
   test('run treats --apply=false as invalid instead of falling back to auto', () => {

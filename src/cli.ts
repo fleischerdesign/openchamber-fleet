@@ -394,9 +394,10 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
       process.stdout.write(`  replica ${replica.replicaId}: ${replica.code}: ${replica.message}\n`);
       const digest = (replica.data as { consentDigest?: unknown } | undefined)?.consentDigest;
       if (typeof digest === 'string') {
-        process.stdout.write(
-          `  consent: fleet sync --host ${host.alias} --apply --accept-root ${replica.replicaId}:${digest} (derived); fleet recover --host ${host.alias} --accept-root ${digest} (replica 0)\n`,
-        );
+        const command = replica.replicaId === 0 && result.txnId !== undefined
+          ? `fleet recover --host ${host.alias} --accept-root ${digest}`
+          : `fleet sync --host ${host.alias} --apply --accept-root ${replica.replicaId}:${digest}`;
+        process.stdout.write(`  consent: ${command}\n`);
       }
     }
   } finally {
@@ -444,8 +445,11 @@ async function cmdSync(parsed: Parsed): Promise<void> {
   if (acceptRoot !== undefined && replica !== undefined && replica !== acceptRoot.replicaId) {
     throw new FleetError('usage', '--accept-root and --replica name different replicas');
   }
-  if (acceptRoot !== undefined && plan) {
-    throw new FleetError('usage', '--accept-root is only valid with sync --apply');
+  if (acceptRoot !== undefined && (plan || typeof tokenFlag === 'string')) {
+    throw new FleetError(
+      'usage',
+      're-accept the root first, then plan and apply; --accept-root cannot be combined with --plan or --plan-token',
+    );
   }
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {

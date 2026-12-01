@@ -4,8 +4,8 @@
 //! contended replica is never waited for: the selector moves to another free replica, creates one
 //! below the pool policy, or fails with `REPLICA_POOL_EXHAUSTED` and the current holders.
 //!
-//! Replica 0 is the configured/adopted root and uses the legacy `lease.lock`, so an old controller
-//! and a new controller contend on the same primitive. Replicas 1..N-1 are roots below
+//! Replica 0 is the configured/adopted root and uses `lease.lock`, the admin/recovery lock; a
+//! recovery lock and a replica claim contend on the same primitive. Replicas 1..N-1 are roots below
 //! `<root>.fleet/replicas/<id>` and state below `<state>/<ws>/replicas/<id>`.
 
 use std::collections::{HashMap, HashSet};
@@ -1554,6 +1554,9 @@ pub fn reaccept_root(
             RootComparison::Same | RootComparison::Renumbered | RootComparison::Unverifiable => {
                 value["rootIdentity"] = serde_json::to_value(current)
                     .map_err(|error| PoolError::other(error.to_string()))?;
+                // The grant was shown for the previous root. A resumed transaction must not
+                // restore it into the new state; ownership starts from null.
+                value["ownershipGrant"] = Value::Null;
                 if let Some(pre) = value.get_mut("pre").and_then(Value::as_array_mut) {
                     for entry in pre {
                         if entry.get("dev").and_then(Value::as_u64) == Some(journal_root.dev) {
@@ -1608,6 +1611,18 @@ fn lock_for_consent(workspace: &Workspace, id: u64) -> PoolResult<(File, Replica
     drop(registry);
     let replica = Replica::load(&workspace.id, id, root, state).map_err(PoolError::from_message)?;
     Ok((file, replica))
+}
+
+fn consent_target_busy(workspace: &Workspace, target: u64) -> PoolError {
+    PoolError::new(
+        "WORKSPACE_BUSY",
+        format!("replica {target} was taken after consent"),
+        true,
+    )
+    .with_data(json!({
+        "replicaId": target,
+        "holders": holders(workspace, HARD_MAX_REPLICAS),
+    }))
 }
 
 /// Select, claim, heal and optionally verify one replica. Never waits for a held replica.
@@ -1774,6 +1789,12 @@ pub fn claim(
                 .map_err(|error| PoolError::from_sync(&error))?;
             verified = true;
         }
+        if let Some(target) = request.accept_root.as_ref().map(|accept| accept.replica_id) {
+            if id != target {
+                drop(file);
+                return Err(consent_target_busy(workspace, target));
+            }
+        }
         let claim_id = unique("claim");
         write_claim_meta(workspace, &replica, &claim_id, request, ttl_ms, now)?;
         return Ok(ClaimHandle {
@@ -1847,6 +1868,12 @@ pub fn claim(
                 .map_err(|error| PoolError::from_sync(&error))?;
             verified = true;
         }
+        if let Some(target) = request.accept_root.as_ref().map(|accept| accept.replica_id) {
+            if id != target {
+                drop(file);
+                return Err(consent_target_busy(workspace, target));
+            }
+        }
         let claim_id = unique("claim");
         write_claim_meta(workspace, &replica, &claim_id, request, ttl_ms, now)?;
         return Ok(ClaimHandle {
@@ -1902,8 +1929,7 @@ pub fn busy_error(workspace: &Workspace) -> PoolError {
     }))
 }
 
-/// Legacy `workspace.lease`: always replica 0, on `lease.lock`, with `WORKSPACE_BUSY` on
-/// contention so an old controller sees its original error.
+/// The admin/recovery lock: replica 0 on `lease.lock`, with `WORKSPACE_BUSY` on contention.
 pub fn claim_replica_zero(
     workspace: &Workspace,
     operation_id: &str,
@@ -2205,6 +2231,57 @@ pub struct ReplicaList {
     pub idle_ms: u64,
 }
 
+/// A first materialization (journal, no state.json) whose journal root identity cannot be
+/// accepted automatically. It is never wiped and has no consent path; the root and its state
+/// directory are moved aside deliberately.
+fn no_state_journal_root_retention(state: &Path, root: &Path, id: u64) -> Option<Retention> {
+    if entry_exists(&state.join("state.json")) {
+        return None;
+    }
+    let journal = state.join("journal.json");
+    if !entry_exists(&journal) {
+        return None;
+    }
+    let value: Value = fs::read_to_string(&journal)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())?;
+    if journal_schema_retention(&value).is_some()
+        || value.get("phase").and_then(Value::as_str) != Some("applying")
+    {
+        return None;
+    }
+    let journal_root: RootIdentity = value
+        .get("rootIdentity")
+        .cloned()
+        .and_then(|identity| serde_json::from_value(identity).ok())?;
+    let current = workspace::current_root_identity(root);
+    let class = match current {
+        Some(current) => match journal_root.compare(&current) {
+            RootComparison::Same | RootComparison::Renumbered => return None,
+            RootComparison::Unverifiable => "unverifiable",
+            RootComparison::Replaced => "replaced",
+        },
+        None => "missing",
+    };
+    let mut data = json!({
+        "root": root.to_string_lossy(),
+        "replicaId": id,
+        "expected": journal_root,
+        "reaccept": false,
+    });
+    if let Some(current) = current {
+        data["actual"] = json!(current);
+    }
+    Some(Retention::with_data(
+        "ROOT_MISMATCH",
+        format!(
+            "the first materialization's journal root identity at {} is {class}; move the root and state directory aside deliberately per SPEC 7.7",
+            root.display()
+        ),
+        data,
+    ))
+}
+
 fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
     if !exists(workspace, id) {
         return None;
@@ -2232,9 +2309,13 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
     } else {
         None
     };
-    // Consent is the first action for an unverifiable root, so the list prefers the root cause
-    // over a journal's generic RECOVERY_REQUIRED. `retained` keeps its own wipe-guard order.
-    let retained_cause = root_identity_retention(&state, &root).or_else(|| retained(&state, &root));
+    // An unresumable journal is more actionable than a root identity, so the candidate filter
+    // wins. Then consent is the first action for an unverifiable root, ahead of a journal's
+    // generic RECOVERY_REQUIRED. `retained` keeps its own wipe-guard order.
+    let retained_cause = candidate_retention(&state)
+        .or_else(|| root_identity_retention(&state, &root))
+        .or_else(|| no_state_journal_root_retention(&state, &root, id))
+        .or_else(|| retained(&state, &root));
     let recovery = retained_cause
         .clone()
         .filter(|cause| cause.code != "RECOVERY_REQUIRED");
@@ -2553,7 +2634,7 @@ mod tests {
         assert_eq!(error.data.as_ref().unwrap()["replicaId"], 0);
         drop(busy);
 
-        // Legacy workspace.lease behavior is unchanged: it claims c0 and reports recovery.
+        // The admin/recovery lock is the only lease path: it needs a journal and a txnId.
         let error =
             claim_replica_zero(&ws, "op", "owner-legacy", "conn", 60_000, false).unwrap_err();
         assert_eq!(error.code, "RECOVERY_REQUIRED");
@@ -3042,6 +3123,247 @@ mod tests {
         assert_eq!(cause.code, "ROOT_MISMATCH");
         assert_eq!(cause.data.as_ref().unwrap()["reaccept"], true);
         assert!(cause.data.as_ref().unwrap()["consentDigest"].is_string());
+    }
+
+    fn write_grant_journal(state: &Path, replica_id: u64, root_identity: RootIdentity) {
+        let grant = json!({
+            "matcherDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "foreignDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "grantedAt": 1,
+        });
+        let value = json!({
+            "schema": 3,
+            "rootIdentity": root_identity,
+            "txnId": "grant-txn",
+            "workspace": "test",
+            "baseGeneration": 0,
+            "phase": "applying",
+            "policy": {"excludes": []},
+            "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "claimId": "claim",
+            "replicaId": replica_id,
+            "entries": [],
+            "changes": [],
+            "needed": [],
+            "ownership": [],
+            "ownershipGrant": grant,
+            "retained": [],
+            "transitions": [],
+            "pre": [],
+            "startedAt": 0,
+        });
+        workspace::write_journal(state, &value).unwrap();
+    }
+
+    #[test]
+    fn reaccept_root_clears_the_journal_grant() {
+        let base = temp("consent-clears-grant");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                dev: current.dev + 1,
+                ino: current.ino,
+                birth_ns: None,
+            },
+        );
+        write_grant_journal(&state1, 1, current);
+        let before: Value =
+            serde_json::from_str(&fs::read_to_string(state1.join("state.json")).unwrap()).unwrap();
+        let digest = workspace::root_consent_digest(
+            &state1,
+            &root1,
+            Some(&workspace::RootIdentity {
+                dev: current.dev + 1,
+                ino: current.ino,
+                birth_ns: None,
+            }),
+            &current,
+        );
+        let mut replica = Replica::load(&ws.id, 1, root1.clone(), state1.clone()).unwrap();
+        reaccept_root(&ws, &mut replica, &digest).unwrap();
+
+        let journal: Value =
+            serde_json::from_str(&fs::read_to_string(state1.join("journal.json")).unwrap())
+                .unwrap();
+        assert_eq!(journal["ownershipGrant"], Value::Null);
+        assert_eq!(journal["pre"].as_array().unwrap().len(), 0);
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(state1.join("state.json")).unwrap()).unwrap();
+        assert_eq!(after["ownership"], Value::Null);
+        assert_eq!(after["root"], before["root"]);
+        assert_eq!(after["generation"], before["generation"]);
+        assert_eq!(after["manifestDigest"], before["manifestDigest"]);
+        assert_eq!(after["policyDigest"], before["policyDigest"]);
+        assert_eq!(after["policy"], before["policy"]);
+        assert_eq!(after["origin"], "adopted");
+    }
+
+    #[test]
+    fn claim_consent_clears_the_journal_grant_before_resume() {
+        let base = temp("consent-claim-grant");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                dev: current.dev + 1,
+                ino: current.ino,
+                birth_ns: None,
+            },
+        );
+        write_grant_journal(&state1, 1, current);
+        let digest = workspace::root_consent_digest(
+            &state1,
+            &root1,
+            Some(&workspace::RootIdentity {
+                dev: current.dev + 1,
+                ino: current.ino,
+                birth_ns: None,
+            }),
+            &current,
+        );
+        let mut request = request("claim-consent-grant");
+        request.prefer = Some(1);
+        request.create_derived = false;
+        request.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: digest,
+        });
+        let claimed = claim(&ws, &request, load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        drop(claimed);
+        assert!(!state1.join("journal.json").exists());
+        let state: workspace::WorkspaceState =
+            serde_json::from_str(&fs::read_to_string(state1.join("state.json")).unwrap()).unwrap();
+        assert!(
+            state.ownership.is_none(),
+            "the journal grant is not restored"
+        );
+
+        // A following sync must ask for a fresh grant for a foreign path.
+        fs::write(root1.join("foreign.txt"), b"foreign\n").unwrap();
+        let mut loaded = Replica::load(&ws.id, 1, root1.clone(), state1.clone()).unwrap();
+        let base_generation = loaded.generation;
+        let mut txn = sync::begin_with_entries(
+            &loaded,
+            crate::model::Policy::default(),
+            base_generation,
+            "after-consent",
+            "claim",
+            None,
+            crate::model::matcher_digest_for(&[]).unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let plan = sync::plan(&mut txn, &loaded).unwrap();
+        let error = sync::commit(&mut txn, &mut loaded, &plan.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+    }
+
+    #[test]
+    fn an_unresumable_journal_wins_over_root_consent_in_the_list() {
+        let base = temp("root-consent-schema2-list");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                dev: current.dev + 1,
+                ino: current.ino,
+                birth_ns: None,
+            },
+        );
+        fs::write(
+            state1.join("journal.json"),
+            json!({
+                "schema": 2,
+                "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "txnId": "old",
+                "phase": "applying"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let info = listed(&ws, 1);
+        let cause = info.recovery.as_ref().unwrap();
+        assert_eq!(cause.code, "STATE_TOO_OLD");
+        assert!(
+            cause.data.is_none(),
+            "a schema refusal is not a consent offer"
+        );
+    }
+
+    #[test]
+    fn a_first_materialization_with_a_replaced_journal_root_is_reported() {
+        let base = temp("first-materialization-root");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::remove_file(state1.join("state.json")).unwrap();
+        fs::remove_file(state1.join("manifest.json")).unwrap();
+        fs::write(root1.join("keep"), b"keep\n").unwrap();
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let birth = current
+            .birth_ns
+            .expect("the first-materialization test needs a filesystem birth time");
+        let journal_root = workspace::RootIdentity {
+            birth_ns: Some(birth + 1),
+            ..current
+        };
+        workspace::write_journal(
+            &state1,
+            &json!({
+                "schema": 3,
+                "rootIdentity": journal_root,
+                "txnId": "first",
+                "workspace": ws.id,
+                "baseGeneration": 0,
+                "phase": "applying",
+                "policy": {"excludes": []},
+                "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "claimId": "claim",
+                "replicaId": 1,
+                "entries": [],
+                "changes": [],
+                "needed": [],
+                "ownership": [],
+                "ownershipGrant": null,
+                "retained": [],
+                "transitions": [],
+                "pre": [],
+                "startedAt": 0
+            }),
+        )
+        .unwrap();
+
+        let info = listed(&ws, 1);
+        let cause = info
+            .recovery
+            .as_ref()
+            .expect("the materialization is reported");
+        assert_eq!(cause.code, "ROOT_MISMATCH");
+        assert_eq!(cause.data.as_ref().unwrap()["reaccept"], false);
+        assert_eq!(cause.data.as_ref().unwrap()["replicaId"], 1);
+        assert_eq!(
+            cause.data.as_ref().unwrap()["expected"],
+            json!(journal_root)
+        );
+        assert_eq!(cause.data.as_ref().unwrap()["actual"], json!(current));
+        let mut prefer = request("first-materialization-victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(fs::read(root1.join("keep")).unwrap(), b"keep\n");
+        assert!(state1.join("journal.json").exists());
     }
 
     #[test]
@@ -4083,7 +4405,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_claim_maps_to_replica_zero() {
+    fn admin_lock_maps_to_replica_zero() {
         let base = temp("legacy");
         let ws = workspace(&base);
         seed_state(&ws, 3, &Manifest::empty());
