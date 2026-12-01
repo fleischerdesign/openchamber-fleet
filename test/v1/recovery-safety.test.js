@@ -360,7 +360,8 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         (error) => {
           assert.equal(error.code, 'ROOT_MISMATCH', String(error));
           assert.doesNotMatch(error.message, /^ROOT_MISMATCH:/, String(error));
-          assert.match(error.message, /root inode/, String(error));
+          assert.match(error.message, /root identity/, String(error));
+          assert.equal(error.details.reaccept, false, String(error));
           return true;
         },
         'the claim reports ROOT_MISMATCH, not INTERNAL with a prefixed message',
@@ -760,6 +761,147 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
       if (claim) await claim.release().catch(() => {});
       if (derived) await derived.release().catch(() => {});
       if (zero) await zero.release().catch(() => {});
+      client.close();
+    }
+  });
+
+  test('a claim re-accepts an unverifiable derived root only with the reported digest', { timeout: 120_000 }, async () => {
+    const name = 'root-consent-derived';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
+    let zero;
+    let derived;
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      zero = await acquireClaim(client, { ...options, prefer: 0 });
+      derived = await acquireClaim(client, { ...options, prefer: 1 });
+      assert.equal(derived.replicaId, 1);
+      await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
+      const derivedRoot = derived.root;
+      await derived.release();
+      derived = undefined;
+      await zero.release();
+      zero = undefined;
+      fs.writeFileSync(path.join(derivedRoot, 'third-party.txt'), 'third party\n');
+
+      const stateFile = path.join(replicaStateOf(name, 1), 'state.json');
+      const stat = fs.statSync(derivedRoot, { bigint: true });
+      const before = fs.readFileSync(stateFile, 'utf8');
+      const replaced = before.replace(
+        /"rootIdentity":\s*\{[^}]*\}/,
+        `"rootIdentity":{"dev":${stat.dev + 1n},"ino":${stat.ino},"birthNs":null}`,
+      );
+      assert.notEqual(replaced, before, 'the fixture rewrites only rootIdentity');
+      fs.writeFileSync(stateFile, replaced);
+
+      const pool = await poolStatus(client, name, root);
+      const info = pool.replicas.find((replica) => replica.replicaId === 1);
+      assert.ok(info, 'the derived replica is listed');
+      assert.equal(info.recovery.code, 'ROOT_MISMATCH', JSON.stringify(pool));
+      assert.equal(info.recovery.data.reaccept, true, JSON.stringify(pool));
+      assert.match(info.recovery.data.consentDigest, /^sha256:[0-9a-f]{64}$/);
+
+      await assert.rejects(
+        acquireClaim(client, {
+          ...options,
+          prefer: 1,
+          acceptRoot: { replicaId: 1, consentDigest: `sha256:${'0'.repeat(64)}` },
+        }),
+        (error) => error.code === 'PLAN_STALE',
+        'a wrong digest is a stale preview',
+      );
+
+      const claimed = await acquireClaim(client, {
+        ...options,
+        prefer: 1,
+        acceptRoot: { replicaId: 1, consentDigest: info.recovery.data.consentDigest },
+      });
+      try {
+        assert.equal(claimed.replicaId, 1);
+      } finally {
+        await claimed.release();
+      }
+      const after = fs.readFileSync(stateFile, 'utf8');
+      assert.match(after, /"origin":\s*"adopted"/, after);
+      assert.match(after, /"ownership":\s*null/, after);
+      assert.match(
+        after,
+        new RegExp(`"dev":\\s*${stat.dev},\\s*"ino":\\s*${stat.ino}`),
+        'the state records the current identity',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(derivedRoot, 'third-party.txt'), 'utf8'),
+        'third party\n',
+        'consent never wipes the root',
+      );
+    } finally {
+      if (derived) await derived.release().catch(() => {});
+      if (zero) await zero.release().catch(() => {});
+      client.close();
+    }
+  });
+
+  test('recover re-accepts an unverifiable replica-0 root with the reported digest', { timeout: 120_000 }, async () => {
+    const name = 'root-consent-replica-zero';
+    const root = rootFor(name);
+    const firstSource = sourceTree(`${name}-1`, { 'k.txt': 'one\n' });
+    const secondSource = sourceTree(`${name}-2`, { 'k.txt': 'two\n' });
+    let client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: name, source: firstSource, root, excludes: [], mode: 'apply',
+      });
+    } finally {
+      client.close();
+    }
+    process.env.FLEET_AGENT_FAULT = 'crash:applying';
+    client = await connectProcess(binary);
+    try {
+      await assert.rejects(syncWorkspace(client, {
+        workspaceId: name, source: secondSource, root, excludes: [], mode: 'apply',
+      }));
+    } finally {
+      client.close();
+      delete process.env.FLEET_AGENT_FAULT;
+    }
+
+    const stateFile = path.join(stateOf(name), 'state.json');
+    const stat = fs.statSync(root, { bigint: true });
+    const before = fs.readFileSync(stateFile, 'utf8');
+    const replaced = before.replace(
+      /"rootIdentity":\s*\{[^}]*\}/,
+      `"rootIdentity":{"dev":${stat.dev + 1n},"ino":${stat.ino},"birthNs":null}`,
+    );
+    assert.notEqual(replaced, before, 'the fixture rewrites only rootIdentity');
+    fs.writeFileSync(stateFile, replaced);
+
+    client = await connectProcess(binary);
+    try {
+      const inspected = await inspectRecovery(client, name, root);
+      const blocked = inspected.blocked.find((entry) => entry.replicaId === 0);
+      assert.ok(blocked, JSON.stringify(inspected));
+      assert.equal(blocked.code, 'ROOT_MISMATCH');
+      assert.equal(blocked.data.reaccept, true, JSON.stringify(blocked));
+      assert.match(blocked.data.consentDigest, /^sha256:[0-9a-f]{64}$/);
+
+      await assert.rejects(
+        recoverWorkspace(client, name, root),
+        (error) => error.code === 'ROOT_MISMATCH',
+        'replica 0 is not re-accepted without the digest',
+      );
+      const recovered = await recoverWorkspace(
+        client, name, root, 'recover', undefined, blocked.data.consentDigest,
+      );
+      assert.equal(recovered.generation, 2, JSON.stringify(recovered));
+      assert.equal(recovered.recovered, true, JSON.stringify(recovered));
+      assert.equal(fs.readFileSync(path.join(root, 'k.txt'), 'utf8'), 'two\n');
+      const after = fs.readFileSync(stateFile, 'utf8');
+      assert.match(after, /"origin":\s*"adopted"/, after);
+      assert.match(after, /"ownership":\s*null/, after);
+    } finally {
       client.close();
     }
   });

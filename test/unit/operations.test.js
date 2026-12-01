@@ -71,6 +71,58 @@ describe('sync cancellation cleanup', () => {
   });
 });
 
+describe('root consent claim parameters', () => {
+  test('acquireClaim sends prefer and acceptRoot together', async () => {
+    const calls = [];
+    const digest = `sha256:${'0'.repeat(64)}`;
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'replica.claim') {
+          return {
+            claimId: 'claim',
+            replicaId: 1,
+            root: '/replica',
+            generation: 1,
+            manifestDigest: digest,
+            matcherDigest: digest,
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await acquireClaim(client, {
+      workspaceId: 'workspace',
+      root: '/replica',
+      matcherDigest: digest,
+      excludes: [],
+      prefer: 1,
+      acceptRoot: { replicaId: 1, consentDigest: digest },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'replica.claim');
+    assert.equal(calls[0][1].prefer, 1);
+    assert.deepEqual(calls[0][1].acceptRoot, { replicaId: 1, consentDigest: digest });
+  });
+
+  test('syncWorkspace refuses acceptRoot with a conflicting preferReplica', async () => {
+    await assert.rejects(
+      syncWorkspace({}, {
+        workspaceId: 'workspace',
+        source: base,
+        root: '/replica',
+        excludes: [],
+        mode: 'apply',
+        acceptRoot: { replicaId: 1, consentDigest: `sha256:${'0'.repeat(64)}` },
+        preferReplica: 0,
+      }),
+      (error) => error.code === 'INVALID_REQUEST',
+    );
+  });
+});
+
 describe('transfer path policy', () => {
   test('rejects a symlinked source and a symlinked destination parent', () => {
     const real = path.join(base, 'real-file.txt');

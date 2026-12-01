@@ -81,6 +81,26 @@ describe('fail-closed command flags', () => {
     assert.match(fetch.stderr, /--replica needs a non-negative integer/);
   });
 
+  test('sync and recover reject a malformed --accept-root before SSH', () => {
+    const { root, configDir } = configured();
+    const badSync = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--apply', '--accept-root', '1:nope', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(badSync.status, 2);
+    assert.match(badSync.stderr, /accept-root/);
+    const badRecover = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'mob', '--accept-root', 'nope', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(badRecover.status, 2);
+    assert.match(badRecover.stderr, /accept-root/);
+    const conflict = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--apply', '--replica', '0',
+      '--accept-root', `1:sha256:${'0'.repeat(64)}`, '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(conflict.status, 2);
+    assert.match(conflict.stderr, /different replicas/);
+  });
+
   test('run treats --apply=false as invalid instead of falling back to auto', () => {
     const { root, configDir } = configured();
     const result = spawnSync(process.execPath, [cli, 'run', '--host', 'mob', '--apply=false', '--config-dir', configDir, '--', 'true'], { cwd: root, encoding: 'utf8' });

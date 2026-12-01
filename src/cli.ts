@@ -366,6 +366,7 @@ async function cmdGc(parsed: Parsed): Promise<void> {
 async function cmdRecover(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
+  const acceptRoot = acceptRootDigestOf(parsed.flags);
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {
     const result = await recoverWorkspace(
@@ -373,6 +374,8 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
       config.name,
       host.root,
       flagSet(parsed.flags, 'abort') ? 'abort' : 'recover',
+      undefined,
+      acceptRoot,
     );
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -389,6 +392,12 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
     }
     for (const replica of blocked) {
       process.stdout.write(`  replica ${replica.replicaId}: ${replica.code}: ${replica.message}\n`);
+      const digest = (replica.data as { consentDigest?: unknown } | undefined)?.consentDigest;
+      if (typeof digest === 'string') {
+        process.stdout.write(
+          `  consent: fleet sync --host ${host.alias} --apply --accept-root ${replica.replicaId}:${digest} (derived); fleet recover --host ${host.alias} --accept-root ${digest} (replica 0)\n`,
+        );
+      }
     }
   } finally {
     client.close();
@@ -430,6 +439,14 @@ async function cmdSync(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
   const excludes = excludesOf(config, parsed.flags);
+  const replica = replicaIdOf(parsed.flags);
+  const acceptRoot = acceptRootOf(parsed.flags);
+  if (acceptRoot !== undefined && replica !== undefined && replica !== acceptRoot.replicaId) {
+    throw new FleetError('usage', '--accept-root and --replica name different replicas');
+  }
+  if (acceptRoot !== undefined && plan) {
+    throw new FleetError('usage', '--accept-root is only valid with sync --apply');
+  }
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {
     const result = await syncWorkspace(client, {
@@ -441,6 +458,8 @@ async function cmdSync(parsed: Parsed): Promise<void> {
       mode: plan ? 'plan' : 'apply',
       adopt: flagSet(parsed.flags, 'adopt'),
       owner: processOwner(),
+      ...(replica === undefined ? {} : { preferReplica: replica }),
+      ...(acceptRoot === undefined ? {} : { acceptRoot }),
       ...hostPolicy(host),
       ...(typeof tokenFlag === 'string' ? { planToken: tokenFlag } : {}),
     });
@@ -490,6 +509,32 @@ function replicaIdOf(flags: Map<string, string | boolean>): number | undefined {
     throw new FleetError('usage', '--replica needs a non-negative integer');
   }
   return Number(value);
+}
+
+const CONSENT_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+function acceptRootOf(flags: Map<string, string | boolean>): { replicaId: number; consentDigest: string } | undefined {
+  const value = flags.get('accept-root');
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new FleetError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
+  }
+  const separator = value.indexOf(':');
+  const replica = separator < 0 ? '' : value.slice(0, separator);
+  const digest = separator < 0 ? '' : value.slice(separator + 1);
+  if (!/^\d+$/.test(replica) || !CONSENT_DIGEST.test(digest)) {
+    throw new FleetError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
+  }
+  return { replicaId: Number(replica), consentDigest: digest };
+}
+
+function acceptRootDigestOf(flags: Map<string, string | boolean>): string | undefined {
+  const value = flags.get('accept-root');
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !CONSENT_DIGEST.test(value)) {
+    throw new FleetError('usage', '--accept-root needs sha256:<hex>');
+  }
+  return value;
 }
 
 async function cmdRun(parsed: Parsed): Promise<void> {
@@ -830,11 +875,13 @@ function printHelp(): void {
     '  fleet doctor [--host <alias>] [--agent-path PATH]',
     '  fleet hosts [--tag a,b] [--json]',
     '  fleet status --host <alias> [--json]',
-    '  fleet recover --host <alias> [--abort] [--json]',
+    '  fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
+    '               accept an unverifiable replica-0 root explicitly; the digest comes from status/recover output',
     '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
     '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
     '               plans, lists the foreign paths, and grants them only with --yes',
-    '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt]',
+    '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',
+    '               --accept-root accepts an unverifiable root for the preferred replica',
     '  fleet run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
     '            [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>',
     '  fleet exec --host <alias> [--cwd P] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>',

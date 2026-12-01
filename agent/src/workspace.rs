@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -43,13 +44,35 @@ pub struct RootIdentity {
     pub birth_ns: Option<i64>,
 }
 
+/// How a recorded root identity compares with the object at the root path now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootComparison {
+    /// Same device, inode and a compatible birth time.
+    Same,
+    /// Same inode and a recorded, equal birth time; the device number changed (reboot/remount).
+    Renumbered,
+    /// Not enough evidence to prove either identity; a human may consent to the current root.
+    Unverifiable,
+    /// Birth times prove a different object.
+    Replaced,
+}
+
 impl RootIdentity {
-    /// Whether the current root is still the recorded one. A recorded birth time must be present
-    /// and equal; an unrecorded one is not checked. See [`crate::stat::birth_matches`].
-    pub fn matches(&self, current: &Self) -> bool {
-        self.dev == current.dev
-            && self.ino == current.ino
-            && crate::stat::birth_matches(self.birth_ns, current.birth_ns)
+    /// Classify the recorded identity against the current one. Birth time is decisive when both
+    /// sides report one; an unrecorded birth time falls back to the remaining fields.
+    pub fn compare(&self, current: &Self) -> RootComparison {
+        if let (Some(recorded), Some(actual)) = (self.birth_ns, current.birth_ns) {
+            if recorded != actual {
+                return RootComparison::Replaced;
+            }
+        }
+        if self.dev == current.dev && self.ino == current.ino {
+            return RootComparison::Same;
+        }
+        if self.ino == current.ino && self.birth_ns.is_some() && self.birth_ns == current.birth_ns {
+            return RootComparison::Renumbered;
+        }
+        RootComparison::Unverifiable
     }
 }
 
@@ -74,16 +97,53 @@ pub struct AppliedPolicy {
     pub matcher_digest: String,
 }
 
+/// The identity of the object at `root`: a real directory, never a symlink or a file. A missing,
+/// unreadable or symlinked root is `None`, which every caller treats as `Missing`.
 pub fn current_root_identity(root: &Path) -> Option<RootIdentity> {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata(root)
+    fs::symlink_metadata(root)
         .ok()
-        .filter(|metadata| metadata.is_dir())
+        .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         .map(|metadata| RootIdentity {
             dev: metadata.dev(),
             ino: metadata.ino(),
             birth_ns: crate::stat::birth_ns(&metadata),
         })
+}
+
+fn consent_identity(identity: Option<&RootIdentity>) -> String {
+    match identity {
+        Some(identity) => format!(
+            "{}:{}:{}",
+            identity.dev,
+            identity.ino,
+            identity
+                .birth_ns
+                .map(|birth| birth.to_string())
+                .unwrap_or_else(|| "-".into())
+        ),
+        None => "-".into(),
+    }
+}
+
+/// Opaque consent token for accepting an unverifiable root identity. The controller never parses
+/// it; it is recomputed by the agent from the same paths and identities.
+pub fn root_consent_digest(
+    state: &Path,
+    root: &Path,
+    expected: Option<&RootIdentity>,
+    actual: &RootIdentity,
+) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"fleet-root-consent\0");
+    bytes.extend_from_slice(state.as_os_str().as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(root.as_os_str().as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(consent_identity(expected).as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(consent_identity(Some(actual)).as_bytes());
+    format!("sha256:{}", crate::model::sha256_hex(&bytes))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,16 +400,14 @@ pub fn journal_exists(state: &Path) -> bool {
     state.join("journal.json").exists()
 }
 
-/// The journal schema this agent writes and resumes. A journal without it is from a pre-0.13
-/// agent and is never resumed, wiped or deleted by this agent.
-pub const JOURNAL_SCHEMA: u64 = 2;
+/// The journal schema this agent writes and resumes. `sync::SCHEMA` aliases this value; there is
+/// one source of truth for the number.
+pub const JOURNAL_SCHEMA: u64 = 3;
 
 /// Refuse a journal from another protocol contract before any caller can resume or discard it.
 ///
-/// The clean break has one sync contract; an older or newer journal encodes a different one. The
-/// only safe outcomes are finishing or aborting an old journal with 0.12, upgrading the agent for a
-/// newer one, or removing/re-adopting the workspace deliberately. This function never mutates the
-/// state directory.
+/// An older or newer journal is finished with the agent that wrote it or moved aside deliberately
+/// per SPEC 7.7. This function never mutates the state directory and never advises deleting it.
 pub fn ensure_journal_schema(value: &serde_json::Value) -> Result<(), String> {
     let schema = value
         .get("schema")
@@ -361,12 +419,12 @@ pub fn ensure_journal_schema(value: &serde_json::Value) -> Result<(), String> {
         .is_some_and(|digest| !digest.is_empty());
     if schema < JOURNAL_SCHEMA || (schema == JOURNAL_SCHEMA && !has_matcher) {
         return Err(format!(
-            "STATE_TOO_OLD this journal was written before protocol 1.3 (schema {schema}, matcher {has_matcher}); finish or abort it with fleet-agent 0.12 before upgrading, or remove the workspace state and re-adopt the root"
+            "STATE_TOO_OLD this journal uses schema {schema}, older than this agent's schema {JOURNAL_SCHEMA}; finish it with the agent that wrote it or move it aside deliberately per SPEC 7.7"
         ));
     }
     if schema > JOURNAL_SCHEMA {
         return Err(format!(
-            "STATE_TOO_NEW this journal uses schema {schema}, newer than this agent's schema {JOURNAL_SCHEMA}; upgrade fleet-agent to resume or abort it"
+            "STATE_TOO_NEW this journal uses schema {schema}, newer than this agent's schema {JOURNAL_SCHEMA}; finish it with the newer agent or move it aside deliberately per SPEC 7.7"
         ));
     }
     Ok(())
@@ -1522,6 +1580,85 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[test]
+    fn root_identity_compare_cases() {
+        let base = RootIdentity {
+            dev: 10,
+            ino: 20,
+            birth_ns: Some(30),
+        };
+        assert_eq!(
+            base.compare(&RootIdentity {
+                dev: 10,
+                ino: 20,
+                birth_ns: Some(30)
+            }),
+            RootComparison::Same
+        );
+        assert_eq!(
+            base.compare(&RootIdentity {
+                dev: 10,
+                ino: 20,
+                birth_ns: None
+            }),
+            RootComparison::Same,
+            "a missing current birth time is not evidence of a replacement"
+        );
+        assert_eq!(
+            RootIdentity {
+                birth_ns: None,
+                ..base
+            }
+            .compare(&base),
+            RootComparison::Same,
+            "an unrecorded birth time falls back to dev and ino"
+        );
+        assert_eq!(
+            base.compare(&RootIdentity {
+                dev: 11,
+                ino: 20,
+                birth_ns: Some(30)
+            }),
+            RootComparison::Renumbered,
+            "same inode and birth on a new device is a reboot/remount"
+        );
+        assert_eq!(
+            base.compare(&RootIdentity {
+                dev: 10,
+                ino: 20,
+                birth_ns: Some(31)
+            }),
+            RootComparison::Replaced,
+            "a different birth time is decisive even with the same dev/ino"
+        );
+        assert_eq!(
+            RootIdentity {
+                birth_ns: None,
+                ..base
+            }
+            .compare(&RootIdentity {
+                dev: 11,
+                ino: 20,
+                birth_ns: None
+            }),
+            RootComparison::Unverifiable,
+            "no birth time and a different device cannot be proven"
+        );
+        assert_eq!(
+            RootIdentity {
+                birth_ns: None,
+                ..base
+            }
+            .compare(&RootIdentity {
+                dev: 10,
+                ino: 21,
+                birth_ns: None
+            }),
+            RootComparison::Unverifiable,
+            "no birth time and a different inode cannot be proven"
+        );
     }
 
     #[test]

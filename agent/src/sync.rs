@@ -19,11 +19,12 @@ use crate::ownership::{self, OwnershipEntry, OwnershipScan, RetainedEntry, Trans
 use crate::probe::{self, FsProbe};
 use crate::stat;
 use crate::store;
-use crate::workspace::{self, AppliedPolicy, OwnershipGrant, Replica, RootIdentity};
+use crate::workspace::{
+    self, AppliedPolicy, OwnershipGrant, Replica, RootComparison, RootIdentity,
+};
 
-/// The journal schema this agent writes. A journal below it is from a pre-0.13 agent and is never
-/// resumed, discarded or wiped.
-pub const SCHEMA: u64 = 2;
+/// The journal schema this agent writes. One source of truth lives in `workspace`.
+pub const SCHEMA: u64 = crate::workspace::JOURNAL_SCHEMA;
 
 /// A transaction failure that may carry structured protocol data.
 ///
@@ -157,9 +158,12 @@ impl PreState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxnRecord {
-    /// Journal schema marker. Journals without schema 2 are refused before any operation.
+    /// Journal schema marker. A journal from another schema is refused before any operation.
     #[serde(default = "old_schema")]
     pub schema: u64,
+    /// The root identity at the `applying` record. A schema-3 `applying` journal must carry it.
+    #[serde(default, rename = "rootIdentity")]
+    pub root_identity: Option<RootIdentity>,
     #[serde(rename = "txnId")]
     pub txn_id: String,
     pub workspace: String,
@@ -167,7 +171,7 @@ pub struct TxnRecord {
     pub base_generation: u64,
     pub phase: String,
     pub policy: Policy,
-    /// Digest of the compiled exclude AST supplied by the controller. Required for schema 2.
+    /// Digest of the compiled exclude AST supplied by the controller. Required for schema 3.
     #[serde(default, rename = "matcherDigest")]
     pub matcher_digest: String,
     /// The pool claim that owns this transaction.
@@ -222,15 +226,18 @@ impl TxnRecord {
     pub fn ensure_current(&self) -> Result<(), String> {
         if self.schema < SCHEMA || (self.schema == SCHEMA && self.matcher_digest.is_empty()) {
             return Err(format!(
-                "STATE_TOO_OLD this journal was written before protocol 1.3 (schema {}, matcher {}); finish or abort it with fleet-agent 0.12 before upgrading, or remove the workspace state and re-adopt the root",
-                self.schema, self.matcher_digest
+                "STATE_TOO_OLD this journal uses schema {}, older than this agent's schema {SCHEMA}; finish it with the agent that wrote it or move it aside deliberately per SPEC 7.7",
+                self.schema
             ));
         }
         if self.schema > SCHEMA {
             return Err(format!(
-                "STATE_TOO_NEW this journal uses schema {}, newer than this agent's schema {SCHEMA}; upgrade fleet-agent to resume or abort it",
+                "STATE_TOO_NEW this journal uses schema {}, newer than this agent's schema {SCHEMA}; finish it with the newer agent or move it aside deliberately per SPEC 7.7",
                 self.schema
             ));
+        }
+        if self.phase == "applying" && self.root_identity.is_none() {
+            return Err("STORE_CORRUPT the applying journal has no rootIdentity; move it aside deliberately per SPEC 7.7".into());
         }
         Ok(())
     }
@@ -288,6 +295,7 @@ pub fn begin_with_entries(
         .unwrap_or(0);
     let record = TxnRecord {
         schema: SCHEMA,
+        root_identity: workspace::current_root_identity(&replica.root),
         txn_id: txn_id.to_string(),
         workspace: replica.workspace_id.clone(),
         base_generation,
@@ -660,52 +668,81 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn root_mismatch(replica: &Replica, expected: RootIdentity, actual: RootIdentity) -> SyncError {
-    SyncError::with_data(
-        "ROOT_MISMATCH",
-        format!(
-            "the root inode at {} changed; expected dev {} ino {} birthNs {:?}, found dev {} ino {} birthNs {:?}",
-            replica.root.display(),
-            expected.dev,
-            expected.ino,
-            expected.birth_ns,
-            actual.dev,
-            actual.ino,
-            actual.birth_ns
-        ),
-        json!({
-            "root": replica.root.to_string_lossy(),
-            "expected": expected,
-            "actual": actual,
-        }),
-    )
+fn root_mismatch(
+    replica: &Replica,
+    expected: Option<RootIdentity>,
+    actual: Option<RootIdentity>,
+    class: &str,
+    consent_digest: Option<String>,
+) -> SyncError {
+    let reaccept = consent_digest.is_some();
+    let mut data = json!({
+        "root": replica.root.to_string_lossy(),
+        "replicaId": replica.id,
+        "reaccept": reaccept,
+    });
+    if let Some(expected) = expected {
+        data["expected"] = json!(expected);
+    }
+    if let Some(actual) = actual {
+        data["actual"] = json!(actual);
+    }
+    if let Some(digest) = &consent_digest {
+        data["consentDigest"] = json!(digest);
+    }
+    let mut message = format!(
+        "the root identity at {} is {class}; re-accept is {}",
+        replica.root.display(),
+        if reaccept { "possible" } else { "not possible" }
+    );
+    if let Some(digest) = consent_digest {
+        message = format!("{message} with consent digest {digest}");
+    }
+    SyncError::with_data("ROOT_MISMATCH", message, data)
 }
 
-/// A recorded root identity is fatal before apply. A legacy state without one adopts the current
-/// identity at its next commit. `exec.start` calls this on every start, including a claim whose
-/// sync already established the invariant.
+/// A recorded root identity is fatal before apply unless it is the same object, possibly after a
+/// device renumbering. `Unverifiable` offers an explicit consent digest; `Replaced` and `Missing`
+/// are never re-accepted. A legacy state without one adopts the current identity at its next
+/// commit. `exec.start` calls this on every start, including a claim whose sync already established
+/// the invariant.
 pub(crate) fn check_root_identity(replica: &Replica) -> Result<Option<RootIdentity>, SyncError> {
     let current = workspace::current_root_identity(&replica.root);
+    let Some(actual) = current else {
+        return Err(root_mismatch(
+            replica,
+            replica.root_identity,
+            None,
+            "missing or not a readable directory",
+            None,
+        ));
+    };
     if let Some(expected) = replica.root_identity {
-        match current {
-            Some(actual) if !expected.matches(&actual) => {
-                return Err(root_mismatch(replica, expected, actual))
+        match expected.compare(&actual) {
+            RootComparison::Same | RootComparison::Renumbered => {}
+            RootComparison::Unverifiable => {
+                let digest = workspace::root_consent_digest(
+                    &replica.state,
+                    &replica.root,
+                    Some(&expected),
+                    &actual,
+                );
+                return Err(root_mismatch(
+                    replica,
+                    Some(expected),
+                    Some(actual),
+                    "unverifiable",
+                    Some(digest),
+                ));
             }
-            Some(_) => {}
-            // A recorded root that is missing, not a directory or unreadable is as fatal as a
-            // different inode: a point of use must refuse instead of failing later with ENOENT.
-            None => {
-                return Err(SyncError::with_data(
-                    "ROOT_MISMATCH",
-                    format!(
-                        "the replica root {} is missing or not a readable directory",
-                        replica.root.display()
-                    ),
-                    json!({
-                        "root": replica.root.to_string_lossy(),
-                        "expected": {"dev": expected.dev, "ino": expected.ino},
-                    }),
-                ))
+            RootComparison::Replaced => {
+                return Err(root_mismatch(
+                    replica,
+                    Some(expected),
+                    Some(actual),
+                    "replaced",
+                    None,
+                ));
             }
         }
     }
@@ -753,9 +790,12 @@ fn resolve_grant(
     let durable = match (&replica.ownership, current_root) {
         (Some(grant), Some(root))
             if grant.matcher_digest == current_matcher
-                && replica
-                    .root_identity
-                    .is_some_and(|recorded| recorded.matches(&root)) =>
+                && replica.root_identity.is_some_and(|recorded| {
+                    matches!(
+                        recorded.compare(&root),
+                        RootComparison::Same | RootComparison::Renumbered
+                    )
+                }) =>
         {
             Some(grant.clone())
         }
@@ -892,8 +932,9 @@ pub fn commit(
     }
     let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
     let accepted = resolve_grant(replica, &scan, grant, &current_matcher)?;
-    // A root replaced since the journal was written must not receive an apply.
-    check_root_identity(replica)?;
+    // A root replaced since the journal was written must not receive an apply. The same check
+    // returns the identity written into the applying record.
+    let current_root = check_root_identity(replica)?;
     // Keep the plan's entries: their recorded identity is the TOCTOU guard for the sweep. The
     // digest covers path/type/action only, so a replaced inode still matches the plan.
     record.retained = scan.retained.clone();
@@ -908,6 +949,7 @@ pub fn commit(
         &record.transitions,
         &record.ownership,
     );
+    record.root_identity = current_root;
 
     // The apply phase is recorded first: a crash from here on is recovered by completion.
     record.phase = "applying".into();
@@ -932,8 +974,46 @@ pub fn resume(
         ));
     }
     ensure_blobs(record, replica)?;
-    // A root replaced since the journal was written must not receive a resume.
+    // The state gate runs first: consent has already rewritten the state, so this is Same or
+    // Renumbered. A replaced/missing state root never reaches the journal comparison.
     check_root_identity(replica)?;
+    let Some(current) = workspace::current_root_identity(&replica.root) else {
+        return Err(root_mismatch(
+            replica,
+            record.root_identity,
+            None,
+            "missing or not a readable directory",
+            None,
+        ));
+    };
+    let Some(journal_root) = record.root_identity else {
+        return Err(SyncError::new(
+            "STORE_CORRUPT",
+            "the applying journal has no rootIdentity; move it aside deliberately per SPEC 7.7",
+        ));
+    };
+    match journal_root.compare(&current) {
+        RootComparison::Same => {}
+        RootComparison::Renumbered => {
+            // A reboot/remount renumbered the device. Every recorded pre entry on the old device
+            // follows the root to the new one; objects on other devices are untouched.
+            for pre in &mut record.pre {
+                if pre.identity.dev == journal_root.dev {
+                    pre.identity.dev = current.dev;
+                }
+            }
+            record.root_identity = Some(current);
+        }
+        RootComparison::Unverifiable | RootComparison::Replaced => {
+            return Err(root_mismatch(
+                replica,
+                Some(journal_root),
+                Some(current),
+                "journal and state disagree",
+                None,
+            ));
+        }
+    }
     // Resume never recomputes the foreign set, never resolves a grant and never raises
     // OWNERSHIP_REQUIRED: the journal's grant is the consent that was already accepted.
     let desired = Manifest::from_entries(record.entries.clone())?;
@@ -1074,8 +1154,7 @@ pub fn establish_invariant(
                 &pre,
                 input.mtime_watermark,
             )?;
-            verify_and_repair_manifest(replica, input.desired)
-                .map_err(|error| SyncError::from(error.to_string()))?;
+            verify_and_repair_manifest(replica, input.desired)?;
             Ok(skipped)
         }
         InvariantMode::Commit => {
@@ -1260,7 +1339,7 @@ fn repair_drift(
 /// never silently accepted. Returns how many paths were repaired. The root identity is checked
 /// first: a replaced root must fail before a point of use writes or repairs.
 #[allow(dead_code)]
-pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
+pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, SyncError> {
     let manifest = replica.manifest.clone();
     verify_and_repair_manifest(replica, &manifest)
 }
@@ -1270,12 +1349,15 @@ pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, String> {
 pub fn verify_and_repair_filtered(
     replica: &mut Replica,
     manifest: &Manifest,
-) -> Result<usize, String> {
+) -> Result<usize, SyncError> {
     verify_and_repair_manifest(replica, manifest)
 }
 
-fn verify_and_repair_manifest(replica: &mut Replica, manifest: &Manifest) -> Result<usize, String> {
-    check_root_identity(replica).map_err(|error| error.to_string())?;
+fn verify_and_repair_manifest(
+    replica: &mut Replica,
+    manifest: &Manifest,
+) -> Result<usize, SyncError> {
+    check_root_identity(replica)?;
     let cache_path = replica.stat_file();
     let cache = stat::read(&cache_path);
     let trusted = cache
@@ -1398,9 +1480,12 @@ pub fn establish_for_exec(
     let durable = match (&replica.ownership, current_root) {
         (Some(grant), Some(root)) => {
             grant.matcher_digest == matcher
-                && replica
-                    .root_identity
-                    .is_some_and(|recorded| recorded.matches(&root))
+                && replica.root_identity.is_some_and(|recorded| {
+                    matches!(
+                        recorded.compare(&root),
+                        RootComparison::Same | RootComparison::Renumbered
+                    )
+                })
         }
         _ => false,
     };
@@ -2423,6 +2508,7 @@ mod tests {
     fn applying_record(desired: Vec<Entry>, changes: Vec<Change>) -> TxnRecord {
         TxnRecord {
             schema: SCHEMA,
+            root_identity: None,
             txn_id: "txn-no-pre".into(),
             workspace: "test".into(),
             base_generation: 0,
@@ -2449,7 +2535,7 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_two_journal_without_pre_skips_deletes_instead_of_deleting() {
+    fn a_schema_three_journal_without_pre_skips_deletes_instead_of_deleting() {
         let (root, state) = temp_workspace("no-pre-delete");
         let mut replica = replica(&root, &state);
         fs::write(root.join("gone"), b"managed").unwrap();
@@ -2460,6 +2546,7 @@ mod tests {
                 path: "gone".into(),
             }],
         );
+        record.root_identity = workspace::current_root_identity(&root);
         let (generation, _, skipped) = resume(&mut record, &mut replica).unwrap();
         assert_eq!(generation, 1);
         assert_eq!(
@@ -2478,7 +2565,7 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_two_journal_without_pre_blocks_a_planned_write() {
+    fn a_schema_three_journal_without_pre_blocks_a_planned_write() {
         let (root, state) = temp_workspace("no-pre-write");
         let mut replica = replica(&root, &state);
         fs::write(root.join("up"), b"old").unwrap();
@@ -2490,6 +2577,7 @@ mod tests {
                 path: "up".into(),
             }],
         );
+        record.root_identity = workspace::current_root_identity(&root);
         let error = resume(&mut record, &mut replica).unwrap_err();
         assert_eq!(error.code, "PLAN_MISMATCH");
         assert_eq!(error.data.as_ref().unwrap()["reason"], "replaced");
@@ -3430,6 +3518,7 @@ mod tests {
             &record.transitions,
             &record.ownership,
         );
+        record.root_identity = workspace::current_root_identity(&replica.root);
         record.phase = "applying".into();
         persist(replica, record).unwrap();
     }
@@ -3498,6 +3587,169 @@ mod tests {
             "the filesystem did not reuse a fresh directory inode at {}; the inode-reuse test cannot run here",
             path.display()
         );
+    }
+
+    fn set_state_root_identity(state: &Path, identity: RootIdentity) {
+        let text = fs::read_to_string(state.join("state.json")).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["rootIdentity"] = serde_json::to_value(identity).unwrap();
+        fs::write(state.join("state.json"), value.to_string()).unwrap();
+    }
+
+    fn rewrite_journal_root(
+        state: &Path,
+        root_identity: RootIdentity,
+        pre_dev: Option<u64>,
+    ) -> Value {
+        let text = fs::read_to_string(state.join("journal.json")).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["rootIdentity"] = serde_json::to_value(root_identity).unwrap();
+        if let Some(dev) = pre_dev {
+            if let Some(pre) = value.get_mut("pre").and_then(Value::as_array_mut) {
+                for entry in pre {
+                    entry["dev"] = json!(dev);
+                }
+            }
+        }
+        workspace::write_journal(state, &value).unwrap();
+        value
+    }
+
+    fn consent_workspace(replica: &Replica) -> workspace::Workspace {
+        workspace::Workspace {
+            id: replica.workspace_id.clone(),
+            root: replica.root.clone(),
+            state: replica.state.clone(),
+            generation: replica.generation,
+            manifest: replica.manifest.clone(),
+            recovery: None,
+            state_label: "READY",
+            policy_digest: replica.policy_digest.clone(),
+            origin: replica.origin,
+            ownership: replica.ownership.clone(),
+            policy: replica.policy.clone(),
+            root_identity: replica.root_identity,
+        }
+    }
+
+    #[test]
+    fn consent_rewrites_a_renumbered_journal() {
+        let (root, state) = temp_workspace("consent-journal");
+        let policy = managed_policy();
+        let mut replica = replica(&root, &state);
+        let (old, old_digest) = file_entry("f", "old\n");
+        put_blob(&replica, &old_digest, b"old\n").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "consent-1", "lease").unwrap();
+        add_entries(&mut first, vec![old], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        let (new, new_digest) = file_entry("f", "new\n");
+        put_blob(&replica, &new_digest, b"new\n").unwrap();
+        let mut second = begin_sweep(&replica, policy, 1, "consent-2", "lease").unwrap();
+        add_entries(&mut second, vec![new], &replica).unwrap();
+        let planned = plan(&mut second, &replica).unwrap();
+        persist_applying(&mut second, &replica);
+
+        let current = workspace::current_root_identity(&root).unwrap();
+        let fake = RootIdentity {
+            dev: current.dev + 2,
+            ino: current.ino,
+            birth_ns: current.birth_ns,
+        };
+        rewrite_journal_root(&replica.state, fake, Some(fake.dev));
+        let recorded = RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        set_state_root_identity(&replica.state, recorded);
+        let digest =
+            workspace::root_consent_digest(&replica.state, &root, Some(&recorded), &current);
+        crate::pool::reaccept_root(&consent_workspace(&replica), &mut replica, &digest).unwrap();
+
+        let journal: Value =
+            serde_json::from_str(&fs::read_to_string(replica.state.join("journal.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            serde_json::from_value::<RootIdentity>(journal["rootIdentity"].clone()).unwrap(),
+            current
+        );
+        assert_eq!(journal["pre"][0]["dev"], json!(current.dev));
+
+        // Without the remap the mandatory pre identity names the old device and blocks.
+        let mut broken = journal.clone();
+        if let Some(pre) = broken.get_mut("pre").and_then(Value::as_array_mut) {
+            for entry in pre {
+                entry["dev"] = json!(fake.dev);
+            }
+        }
+        workspace::write_journal(&replica.state, &broken).unwrap();
+        let mut guard = replica.clone();
+        let error = recover_replica(&mut guard).unwrap_err();
+        assert_eq!(error.code, "PLAN_MISMATCH");
+        workspace::write_journal(&replica.state, &journal).unwrap();
+
+        let mut recovered = replica.clone();
+        recover_replica(&mut recovered).unwrap();
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"new\n");
+    }
+
+    #[test]
+    fn resume_remaps_a_renumbered_device_without_consent() {
+        let (root, state) = temp_workspace("resume-renumbered");
+        let policy = managed_policy();
+        let mut replica = replica(&root, &state);
+        let (old, old_digest) = file_entry("f", "old\n");
+        put_blob(&replica, &old_digest, b"old\n").unwrap();
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "renumber-1", "lease").unwrap();
+        add_entries(&mut first, vec![old], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        let (new, new_digest) = file_entry("f", "new\n");
+        put_blob(&replica, &new_digest, b"new\n").unwrap();
+        let mut second = begin_sweep(&replica, policy, 1, "renumber-2", "lease").unwrap();
+        add_entries(&mut second, vec![new], &replica).unwrap();
+        let planned = plan(&mut second, &replica).unwrap();
+        persist_applying(&mut second, &replica);
+
+        let current = workspace::current_root_identity(&root).unwrap();
+        let journal_root = RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: current.birth_ns,
+        };
+        rewrite_journal_root(&replica.state, journal_root, Some(journal_root.dev));
+        recover_replica(&mut replica).unwrap();
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"new\n");
+    }
+
+    #[test]
+    fn an_applying_journal_without_root_identity_is_corrupt() {
+        let (root, state) = temp_workspace("applying-no-root");
+        let mut replica = replica(&root, &state);
+        fs::write(root.join("keep"), b"keep\n").unwrap();
+        let mut record = applying_record(Vec::new(), Vec::new());
+        record.phase = "applying".into();
+        persist(&replica, &record).unwrap();
+        let error = resume(&mut record, &mut replica).unwrap_err();
+        assert_eq!(error.code, "STORE_CORRUPT");
+        assert!(replica.state.join("journal.json").exists());
+        assert!(root.join("keep").exists());
+    }
+
+    #[test]
+    fn a_schema_two_journal_is_state_too_old() {
+        let (root, state) = temp_workspace("schema-two-old");
+        let mut replica = replica(&root, &state);
+        let mut record = applying_record(Vec::new(), Vec::new());
+        record.schema = 2;
+        record.root_identity = workspace::current_root_identity(&root);
+        persist(&replica, &record).unwrap();
+        let error = resume(&mut record, &mut replica).unwrap_err();
+        assert_eq!(error.code, "STATE_TOO_OLD");
+        assert!(replica.state.join("journal.json").exists());
     }
 
     fn managed_policy() -> Policy {
@@ -4425,6 +4677,7 @@ mod tests {
             workspace: "test".into(),
             base_generation: 0,
             schema: SCHEMA,
+            root_identity: workspace::current_root_identity(&root),
             phase: "entries".into(),
             policy: policy.clone(),
             matcher_digest: crate::model::matcher_digest_for(&[]).unwrap(),

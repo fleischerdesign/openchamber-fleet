@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::model::Manifest;
 use crate::sync;
-use crate::workspace::{self, Replica, Workspace};
+use crate::workspace::{self, Replica, RootComparison, RootIdentity, Workspace};
 
 pub const DEFAULT_MAX_REPLICAS: u64 = 4;
 pub const HARD_MAX_REPLICAS: u64 = 16;
@@ -81,56 +81,61 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
     };
     // Compare the object at the path without following a symlink: a symlinked root is a different
     // object even when it resolves to the recorded directory, and wiping would replace it.
-    let current = fs::symlink_metadata(root)
-        .ok()
-        .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-        .map(|metadata| workspace::RootIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            birth_ns: crate::stat::birth_ns(&metadata),
-        });
+    let current = workspace::current_root_identity(root);
     let Some(expected) = value.root_identity else {
         // A legacy state without an identity cannot be compared. A root that is not a readable
         // directory is still not a safe wipe target: the committed state outlives it.
         return current.is_none().then(|| {
-            Retention::new(
+            Retention::with_data(
                 "ROOT_MISMATCH",
                 format!(
                     "the replica root {} is missing or not a readable directory",
                     root.display()
                 ),
+                json!({"root": root.to_string_lossy(), "reaccept": false}),
             )
         });
     };
-    match current {
-        Some(actual) if expected.matches(&actual) => None,
-        Some(actual) => Some(Retention::with_data(
+    let Some(actual) = current else {
+        return Some(Retention::with_data(
             "ROOT_MISMATCH",
             format!(
-                "the root inode at {} changed; expected dev {} ino {} birthNs {:?}, found dev {} ino {} birthNs {:?}",
-                root.display(),
-                expected.dev,
-                expected.ino,
-                expected.birth_ns,
-                actual.dev,
-                actual.ino,
-                actual.birth_ns
+                "the replica root {} is missing or not a readable directory; re-accept is not possible",
+                root.display()
             ),
-            json!({
-                "root": root.to_string_lossy(),
-                "expected": {"dev": expected.dev, "ino": expected.ino, "birthNs": expected.birth_ns},
-                "actual": {"dev": actual.dev, "ino": actual.ino, "birthNs": actual.birth_ns},
-            }),
-        )),
-        None => Some(Retention::with_data(
+            json!({"root": root.to_string_lossy(), "expected": expected, "reaccept": false}),
+        ));
+    };
+    match expected.compare(&actual) {
+        RootComparison::Same | RootComparison::Renumbered => None,
+        RootComparison::Unverifiable => {
+            let digest = workspace::root_consent_digest(state, root, Some(&expected), &actual);
+            Some(Retention::with_data(
+                "ROOT_MISMATCH",
+                format!(
+                    "the root identity at {} is unverifiable; re-accept with consent digest {digest}",
+                    root.display()
+                ),
+                json!({
+                    "root": root.to_string_lossy(),
+                    "expected": expected,
+                    "actual": actual,
+                    "reaccept": true,
+                    "consentDigest": digest,
+                }),
+            ))
+        }
+        RootComparison::Replaced => Some(Retention::with_data(
             "ROOT_MISMATCH",
             format!(
-                "the replica root {} is missing or not a readable directory",
+                "the root identity at {} is replaced; re-accept is not possible",
                 root.display()
             ),
             json!({
                 "root": root.to_string_lossy(),
-                "expected": {"dev": expected.dev, "ino": expected.ino, "birthNs": expected.birth_ns},
+                "expected": expected,
+                "actual": actual,
+                "reaccept": false,
             }),
         )),
     }
@@ -201,31 +206,8 @@ pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
                 "the replica journal is not valid JSON",
             ));
         };
-        let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
-        if schema < sync::SCHEMA {
-            return Some(Retention::new(
-                "STATE_TOO_OLD",
-                "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
-            ));
-        }
-        if schema > sync::SCHEMA {
-            return Some(Retention::new(
-                "STATE_TOO_NEW",
-                format!(
-                    "the replica journal uses schema {schema}, newer than this agent's schema {}",
-                    sync::SCHEMA
-                ),
-            ));
-        }
-        let has_matcher = value
-            .get("matcherDigest")
-            .and_then(Value::as_str)
-            .is_some_and(|digest| !digest.is_empty());
-        if !has_matcher {
-            return Some(Retention::new(
-                "STATE_TOO_OLD",
-                "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
-            ));
+        if let Some(cause) = journal_schema_retention(&value) {
+            return Some(cause);
         }
         return Some(Retention::new(
             "RECOVERY_REQUIRED",
@@ -287,6 +269,53 @@ pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     None
 }
 
+/// A journal this agent cannot resume, from its schema marker alone. A current-schema journal is
+/// left to `heal_derived`, which may still discard one that never reached `applying`.
+fn journal_schema_retention(value: &Value) -> Option<Retention> {
+    let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
+    if schema < sync::SCHEMA {
+        return Some(Retention::new(
+            "STATE_TOO_OLD",
+            format!(
+                "the replica journal uses schema {schema}, older than this agent's schema {}; finish it with the agent that wrote it or move it aside deliberately per SPEC 7.7",
+                sync::SCHEMA
+            ),
+        ));
+    }
+    if schema > sync::SCHEMA {
+        return Some(Retention::new(
+            "STATE_TOO_NEW",
+            format!(
+                "the replica journal uses schema {schema}, newer than this agent's schema {}; finish it with the newer agent or move it aside deliberately per SPEC 7.7",
+                sync::SCHEMA
+            ),
+        ));
+    }
+    let has_matcher = value
+        .get("matcherDigest")
+        .and_then(Value::as_str)
+        .is_some_and(|digest| !digest.is_empty());
+    if !has_matcher {
+        return Some(Retention::new(
+            "STATE_TOO_OLD",
+            format!(
+                "the replica journal uses schema {schema} without a matcherDigest; it predates this agent's contract and must be moved aside deliberately per SPEC 7.7"
+            ),
+        ));
+    }
+    if value.get("phase").and_then(Value::as_str) == Some("applying")
+        && value
+            .get("rootIdentity")
+            .is_none_or(|identity| identity.is_null())
+    {
+        return Some(Retention::new(
+            "STORE_CORRUPT",
+            "the applying replica journal has no rootIdentity; move it aside deliberately per SPEC 7.7",
+        ));
+    }
+    None
+}
+
 /// The cheap candidate filter: a journal this agent cannot resume at all. A current-schema journal
 /// is left to `heal_derived`, which may still discard one that never reached `applying`.
 fn candidate_retention(state: &Path) -> Option<Retention> {
@@ -306,33 +335,7 @@ fn candidate_retention(state: &Path) -> Option<Retention> {
             "the replica journal is not valid JSON",
         ));
     };
-    let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
-    if schema < sync::SCHEMA {
-        return Some(Retention::new(
-            "STATE_TOO_OLD",
-            "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
-        ));
-    }
-    if schema > sync::SCHEMA {
-        return Some(Retention::new(
-            "STATE_TOO_NEW",
-            format!(
-                "the replica journal uses schema {schema}, newer than this agent's schema {}",
-                sync::SCHEMA
-            ),
-        ));
-    }
-    if value
-        .get("matcherDigest")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Some(Retention::new(
-            "STATE_TOO_OLD",
-            "the replica journal predates protocol 1.3; finish or abort it with fleet-agent 0.12",
-        ));
-    }
-    None
+    journal_schema_retention(&value)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +475,50 @@ impl PoolError {
         Self::new("INTERNAL", message, false)
     }
 
+    /// Preserve a typed sync failure, including its structured data.
+    pub fn from_sync(error: &sync::SyncError) -> Self {
+        let code = match error.code.as_str() {
+            "WORKSPACE_UNKNOWN" => "WORKSPACE_UNKNOWN",
+            "WORKSPACE_BUSY" => "WORKSPACE_BUSY",
+            "WORKSPACE_ROOT_CONFLICT" => "WORKSPACE_ROOT_CONFLICT",
+            "WORKSPACE_UNMANAGED" => "WORKSPACE_UNMANAGED",
+            "PLAN_STALE" => "PLAN_STALE",
+            "RECOVERY_REQUIRED" => "RECOVERY_REQUIRED",
+            "GENERATION_MISMATCH" => "GENERATION_MISMATCH",
+            "LEASE_UNKNOWN" => "LEASE_UNKNOWN",
+            "LEASE_MISMATCH" => "LEASE_MISMATCH",
+            "LEASE_EXPIRED" => "LEASE_EXPIRED",
+            "PATH_UNSAFE" => "PATH_UNSAFE",
+            "UNSUPPORTED_METADATA" => "UNSUPPORTED_METADATA",
+            "PLAN_MISMATCH" => "PLAN_MISMATCH",
+            "BLOB_MISSING" => "BLOB_MISSING",
+            "BLOB_CORRUPT" => "BLOB_CORRUPT",
+            "DISK_FULL" => "DISK_FULL",
+            "PERMISSION_DENIED" => "PERMISSION_DENIED",
+            "RESOURCE_EXHAUSTED" => "RESOURCE_EXHAUSTED",
+            "OPERATION_UNKNOWN" => "OPERATION_UNKNOWN",
+            "INVALID_REQUEST" => "INVALID_REQUEST",
+            "REPLICA_POOL_EXHAUSTED" => "REPLICA_POOL_EXHAUSTED",
+            "REPLICA_UNKNOWN" => "REPLICA_UNKNOWN",
+            "MANIFEST_MISMATCH" => "MANIFEST_MISMATCH",
+            "STORE_CORRUPT" => "STORE_CORRUPT",
+            "WORKSPACE_MANAGED" => "WORKSPACE_MANAGED",
+            "POLICY_MISMATCH" => "POLICY_MISMATCH",
+            "OWNERSHIP_REQUIRED" => "OWNERSHIP_REQUIRED",
+            "NAME_COLLISION" => "NAME_COLLISION",
+            "ROOT_MISMATCH" => "ROOT_MISMATCH",
+            "STATE_TOO_OLD" => "STATE_TOO_OLD",
+            "STATE_TOO_NEW" => "STATE_TOO_NEW",
+            _ => "INTERNAL",
+        };
+        Self {
+            code,
+            message: error.message.clone(),
+            retryable: error.retryable,
+            data: error.data.clone(),
+        }
+    }
+
     /// Preserve a known `CODE message` prefix from the sync/store layer instead of flattening it
     /// to INTERNAL. The code moves into `code`; the message carries only the cause once.
     pub fn from_message(message: impl Into<String>) -> Self {
@@ -565,11 +612,21 @@ impl Drop for ClaimHandle {
     }
 }
 
+/// An explicit acceptance of an unverifiable root identity, bound to one replica.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AcceptRoot {
+    #[serde(rename = "replicaId")]
+    pub replica_id: u64,
+    #[serde(rename = "consentDigest")]
+    pub consent_digest: String,
+}
+
 pub struct ClaimRequest {
     pub operation_id: String,
     pub owner: String,
     pub connection_id: String,
     pub prefer: Option<u64>,
+    pub accept_root: Option<AcceptRoot>,
     pub desired_manifest_digest: Option<String>,
     pub max_replicas: Option<u64>,
     pub idle_ms: Option<u64>,
@@ -1358,6 +1415,201 @@ fn recovery_required_retained(workspace: &Workspace, id: u64, cause: &Retention)
     }))
 }
 
+fn reaccept_mismatch(
+    root: &Path,
+    expected: Option<RootIdentity>,
+    actual: Option<RootIdentity>,
+    class: &str,
+) -> PoolError {
+    let mut data = json!({"root": root.to_string_lossy(), "reaccept": false});
+    if let Some(expected) = expected {
+        data["expected"] = json!(expected);
+    }
+    if let Some(actual) = actual {
+        data["actual"] = json!(actual);
+    }
+    PoolError::new(
+        "ROOT_MISMATCH",
+        format!(
+            "the root identity at {} is {class}; re-accept is not possible",
+            root.display()
+        ),
+        false,
+    )
+    .with_data(data)
+}
+
+/// Accept an unverifiable root identity under a held claim/lease lock. The state is written only
+/// after the journal, so a crash between them retries with the same digest and finishes both.
+pub fn reaccept_root(
+    _workspace: &Workspace,
+    replica: &mut Replica,
+    consent_digest: &str,
+) -> PoolResult<()> {
+    if !crate::model::is_digest(consent_digest) {
+        return Err(PoolError::new(
+            "INVALID_REQUEST",
+            "consentDigest must be sha256:<hex>",
+            false,
+        ));
+    }
+    let state_file = replica.state.join("state.json");
+    let text = fs::read_to_string(&state_file).map_err(|_| {
+        PoolError::new(
+            "STORE_CORRUPT",
+            format!("replica state {} does not load", state_file.display()),
+            false,
+        )
+    })?;
+    let mut state: workspace::WorkspaceState = serde_json::from_str(&text).map_err(|error| {
+        PoolError::new(
+            "STORE_CORRUPT",
+            format!("replica state {} is corrupt: {error}", state_file.display()),
+            false,
+        )
+    })?;
+    let Some(current) = workspace::current_root_identity(&replica.root) else {
+        return Err(reaccept_mismatch(
+            &replica.root,
+            state.root_identity,
+            None,
+            "missing or not a readable directory",
+        ));
+    };
+    let Some(recorded) = state.root_identity else {
+        return Err(PoolError::new(
+            "PLAN_STALE",
+            "the replica has no recorded root identity; re-accept is not needed",
+            false,
+        ));
+    };
+    match recorded.compare(&current) {
+        RootComparison::Same | RootComparison::Renumbered => {
+            return Err(PoolError::new(
+                "PLAN_STALE",
+                "the root already matches; the preview is stale",
+                false,
+            ))
+        }
+        RootComparison::Replaced => {
+            return Err(reaccept_mismatch(
+                &replica.root,
+                Some(recorded),
+                Some(current),
+                "replaced",
+            ))
+        }
+        RootComparison::Unverifiable => {
+            let expected = workspace::root_consent_digest(
+                &replica.state,
+                &replica.root,
+                Some(&recorded),
+                &current,
+            );
+            if expected != consent_digest {
+                return Err(PoolError::new(
+                    "PLAN_STALE",
+                    "the consent digest does not match this root; the preview is stale",
+                    false,
+                ));
+            }
+        }
+    }
+
+    let journal_file = replica.state.join("journal.json");
+    let mut rewritten_journal = None;
+    if entry_exists(&journal_file) {
+        let text = fs::read_to_string(&journal_file).map_err(|_| {
+            PoolError::new("STORE_CORRUPT", "the replica journal cannot be read", false)
+        })?;
+        let mut value: Value = serde_json::from_str(&text).map_err(|_| {
+            PoolError::new(
+                "STORE_CORRUPT",
+                "the replica journal is not valid JSON",
+                false,
+            )
+        })?;
+        workspace::ensure_journal_schema(&value).map_err(PoolError::from_message)?;
+        let journal_root = value
+            .get("rootIdentity")
+            .cloned()
+            .and_then(|identity| serde_json::from_value::<RootIdentity>(identity).ok());
+        let Some(journal_root) = journal_root else {
+            return Err(reaccept_mismatch(
+                &replica.root,
+                None,
+                Some(current),
+                "journal has no rootIdentity",
+            ));
+        };
+        match journal_root.compare(&current) {
+            RootComparison::Replaced => {
+                return Err(reaccept_mismatch(
+                    &replica.root,
+                    Some(journal_root),
+                    Some(current),
+                    "replaced",
+                ))
+            }
+            RootComparison::Same | RootComparison::Renumbered | RootComparison::Unverifiable => {
+                value["rootIdentity"] = serde_json::to_value(current)
+                    .map_err(|error| PoolError::other(error.to_string()))?;
+                if let Some(pre) = value.get_mut("pre").and_then(Value::as_array_mut) {
+                    for entry in pre {
+                        if entry.get("dev").and_then(Value::as_u64) == Some(journal_root.dev) {
+                            entry["dev"] = json!(current.dev);
+                        }
+                    }
+                }
+                rewritten_journal = Some(value);
+            }
+        }
+    }
+
+    {
+        let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+        if let Some(value) = rewritten_journal {
+            workspace::write_journal(&replica.state, &value).map_err(PoolError::other)?;
+        }
+        state.root_identity = Some(current);
+        state.origin = workspace::Origin::Adopted;
+        state.ownership = None;
+        workspace::write_json_atomic(&state_file, &state).map_err(PoolError::other)?;
+    }
+    replica.root_identity = Some(current);
+    replica.origin = workspace::Origin::Adopted;
+    replica.ownership = None;
+    Ok(())
+}
+
+fn lock_for_consent(workspace: &Workspace, id: u64) -> PoolResult<(File, Replica)> {
+    let registry = workspace::registry_lock().map_err(PoolError::other)?;
+    let state = workspace::replica_state(&workspace.state, id);
+    let root = workspace::replica_root(&workspace.root, id);
+    if !exists(workspace, id) || !state.join("state.json").exists() {
+        return Err(PoolError::new(
+            "REPLICA_UNKNOWN",
+            format!("replica {id} does not exist"),
+            false,
+        )
+        .with_data(json!({"replicaId": id})));
+    }
+    let lock_path = state.join(if id == 0 { "lease.lock" } else { "claim.lock" });
+    let Some(file) = acquire_existing(&lock_path).map_err(PoolError::other)? else {
+        drop(registry);
+        return Err(if id == 0 {
+            busy_error(workspace)
+        } else {
+            PoolError::new("WORKSPACE_BUSY", format!("replica {id} is held"), true).with_data(
+                json!({"replicaId": id, "holders": holders(workspace, HARD_MAX_REPLICAS)}),
+            )
+        });
+    };
+    drop(registry);
+    let replica = Replica::load(&workspace.id, id, root, state).map_err(PoolError::from_message)?;
+    Ok((file, replica))
+}
+
 /// Select, claim, heal and optionally verify one replica. Never waits for a held replica.
 ///
 /// A stale replica 0 is a recovery obligation for replica 0 only: pool selection skips it and
@@ -1373,6 +1625,34 @@ pub fn claim(
     let now = now_ms();
     let explicit_zero = request.prefer == Some(0);
     let mut c0_stale = replica_zero_is_stale(workspace);
+    if let Some(accept) = &request.accept_root {
+        if request.prefer != Some(accept.replica_id) {
+            return Err(PoolError::new(
+                "INVALID_REQUEST",
+                "acceptRoot requires prefer to name the same replica",
+                false,
+            ));
+        }
+        if !crate::model::is_digest(&accept.consent_digest) {
+            return Err(PoolError::new(
+                "INVALID_REQUEST",
+                "acceptRoot.consentDigest must be sha256:<hex>",
+                false,
+            ));
+        }
+        if accept.replica_id == 0 && workspace::journal_exists(&workspace.state) {
+            return Err(PoolError::new(
+                "RECOVERY_REQUIRED",
+                "replica 0 has a pending journal; recover it with workspace.lease",
+                true,
+            )
+            .with_data(json!({"replicaId": 0})));
+        }
+        let (file, mut replica) = lock_for_consent(workspace, accept.replica_id)?;
+        let result = reaccept_root(workspace, &mut replica, &accept.consent_digest);
+        drop(file);
+        result?;
+    }
     if c0_stale && explicit_zero {
         return Err(recovery_required_zero());
     }
@@ -1491,7 +1771,7 @@ pub fn claim(
             let filtered = sync::filtered_manifest(&replica, &request.policy)
                 .map_err(PoolError::from_message)?;
             sync::verify_and_repair_filtered(&mut replica, &filtered)
-                .map_err(PoolError::from_message)?;
+                .map_err(|error| PoolError::from_sync(&error))?;
             verified = true;
         }
         let claim_id = unique("claim");
@@ -1564,7 +1844,7 @@ pub fn claim(
             let filtered = sync::filtered_manifest(&replica, &request.policy)
                 .map_err(PoolError::from_message)?;
             sync::verify_and_repair_filtered(&mut replica, &filtered)
-                .map_err(PoolError::from_message)?;
+                .map_err(|error| PoolError::from_sync(&error))?;
             verified = true;
         }
         let claim_id = unique("claim");
@@ -1662,6 +1942,7 @@ pub fn claim_replica_zero(
         owner: owner.to_string(),
         connection_id: connection_id.to_string(),
         prefer: Some(0),
+        accept_root: None,
         desired_manifest_digest: None,
         max_replicas: None,
         idle_ms: None,
@@ -1873,22 +2154,14 @@ fn eviction_hold(state: &Path, root: &Path) -> Option<EvictionHold> {
     if identity.birth_ns.is_none() {
         return Some(EvictionHold::WeakRootIdentity);
     }
-    let Ok(metadata) = fs::symlink_metadata(root) else {
+    let Some(current) = workspace::current_root_identity(root) else {
         return Some(EvictionHold::WeakRootIdentity);
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if !matches!(
+        identity.compare(&current),
+        RootComparison::Same | RootComparison::Renumbered
+    ) {
         return Some(EvictionHold::WeakRootIdentity);
-    }
-    {
-        use std::os::unix::fs::MetadataExt;
-        let current = workspace::RootIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            birth_ns: crate::stat::birth_ns(&metadata),
-        };
-        if !identity.matches(&current) {
-            return Some(EvictionHold::WeakRootIdentity);
-        }
     }
     None
 }
@@ -1959,7 +2232,9 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
     } else {
         None
     };
-    let retained_cause = retained(&state, &root);
+    // Consent is the first action for an unverifiable root, so the list prefers the root cause
+    // over a journal's generic RECOVERY_REQUIRED. `retained` keeps its own wipe-guard order.
+    let retained_cause = root_identity_retention(&state, &root).or_else(|| retained(&state, &root));
     let recovery = retained_cause
         .clone()
         .filter(|cause| cause.code != "RECOVERY_REQUIRED");
@@ -2121,11 +2396,14 @@ mod tests {
                         "the replacement root must have a new birth"
                     );
                     assert!(
-                        !original_identity.matches(&workspace::RootIdentity {
-                            dev: metadata.dev(),
-                            ino: metadata.ino(),
-                            birth_ns: crate::stat::birth_ns(&metadata),
-                        }),
+                        !matches!(
+                            original_identity.compare(&workspace::RootIdentity {
+                                dev: metadata.dev(),
+                                ino: metadata.ino(),
+                                birth_ns: crate::stat::birth_ns(&metadata),
+                            }),
+                            workspace::RootComparison::Same
+                        ),
                         "the replacement root must not match the replaced identity"
                     );
                     return original_identity;
@@ -2182,6 +2460,7 @@ mod tests {
             owner: owner.into(),
             connection_id: "conn".into(),
             prefer: None,
+            accept_root: None,
             desired_manifest_digest: None,
             max_replicas: None,
             idle_ms: None,
@@ -2233,7 +2512,7 @@ mod tests {
         seed_state(&ws, 0, &manifest);
         fs::write(
             ws.state.join("journal.json"),
-            json!({"schema":2,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
+            json!({"schema":3,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
 
@@ -2299,7 +2578,7 @@ mod tests {
         );
         fs::write(
             state1.join("journal.json"),
-            json!({"schema":2,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
+            json!({"schema":3,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
         let healed = claim(&ws, &request("owner-heal"), load_policy(&ws)).unwrap();
@@ -2608,6 +2887,268 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_root_is_not_the_recorded_root() {
+        let base = temp("root-symlink");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let aside = base.join("root-aside");
+        fs::rename(&root1, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &root1).unwrap();
+
+        assert!(workspace::current_root_identity(&root1).is_none());
+        let info = listed(&ws, 1);
+        let cause = info.recovery.as_ref().expect("the symlink is missing");
+        assert_eq!(cause.code, "ROOT_MISMATCH");
+        assert_eq!(
+            cause.data.as_ref().unwrap()["reaccept"],
+            false,
+            "a missing root cannot be re-accepted"
+        );
+
+        let mut prefer = request("symlink-victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(
+            error.data.unwrap()["cause"]["data"]["reaccept"],
+            false,
+            "a symlinked root is missing, not unverifiable"
+        );
+        assert!(state1.join("state.json").exists());
+        assert!(aside.exists(), "the recorded object is untouched");
+    }
+
+    #[test]
+    fn a_renumbered_root_is_accepted_without_consent() {
+        let base = temp("root-renumbered");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                dev: current.dev + 1,
+                ..current
+            },
+        );
+
+        let mut prefer = request("renumbered-victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let claimed = claim(&ws, &prefer, load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        drop(claimed);
+
+        let info = listed(&ws, 1);
+        assert!(
+            info.recovery.is_none(),
+            "a renumbered root is the same object"
+        );
+        assert_eq!(info.eviction_hold, None);
+    }
+
+    #[test]
+    fn an_unverifiable_root_is_retained_with_a_consent_digest() {
+        let base = temp("root-unverifiable");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(root1.join("third-party.txt"), b"third party\n").unwrap();
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let recorded = workspace::RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        set_root_identity(&state1, recorded);
+        let digest = workspace::root_consent_digest(&state1, &root1, Some(&recorded), &current);
+
+        let info = listed(&ws, 1);
+        let cause = info.recovery.as_ref().expect("the root needs consent");
+        assert_eq!(cause.code, "ROOT_MISMATCH");
+        assert_eq!(cause.data.as_ref().unwrap()["reaccept"], true);
+        assert_eq!(
+            cause.data.as_ref().unwrap()["consentDigest"],
+            digest,
+            "the reported digest is recomputable"
+        );
+
+        let mut prefer = request("unverifiable-victim");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(
+            error.data.unwrap()["cause"]["data"]["consentDigest"],
+            digest
+        );
+
+        let mut accept = request("unverifiable-consent");
+        accept.prefer = Some(1);
+        accept.create_derived = false;
+        accept.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: digest,
+        });
+        let claimed = claim(&ws, &accept, load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        drop(claimed);
+
+        let state: workspace::WorkspaceState =
+            serde_json::from_str(&fs::read_to_string(state1.join("state.json")).unwrap()).unwrap();
+        assert_eq!(state.root_identity, Some(current));
+        assert_eq!(state.origin, workspace::Origin::Adopted);
+        assert!(
+            state.ownership.is_none(),
+            "consent clears the ownership grant"
+        );
+        assert_eq!(
+            fs::read(root1.join("third-party.txt")).unwrap(),
+            b"third party\n"
+        );
+        assert!(listed(&ws, 1).recovery.is_none());
+    }
+
+    #[test]
+    fn replica_list_prefers_root_consent_over_a_journal() {
+        let base = temp("root-consent-journal-list");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let recorded = workspace::RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        set_root_identity(&state1, recorded);
+        fs::write(
+            state1.join("journal.json"),
+            json!({
+                "schema": 3,
+                "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "txnId": "t",
+                "phase": "planned"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let info = listed(&ws, 1);
+        let cause = info.recovery.as_ref().expect("consent is the first action");
+        assert_eq!(cause.code, "ROOT_MISMATCH");
+        assert_eq!(cause.data.as_ref().unwrap()["reaccept"], true);
+        assert!(cause.data.as_ref().unwrap()["consentDigest"].is_string());
+    }
+
+    #[test]
+    fn a_replaced_root_is_never_reaccepted() {
+        let base = temp("root-replaced");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let birth = current
+            .birth_ns
+            .expect("the replaced-root test needs a filesystem birth time");
+        let recorded = workspace::RootIdentity {
+            dev: current.dev,
+            ino: current.ino,
+            birth_ns: Some(birth + 1),
+        };
+        set_root_identity(&state1, recorded);
+        let before = fs::read(state1.join("state.json")).unwrap();
+
+        let info = listed(&ws, 1);
+        let cause = info.recovery.as_ref().expect("the root is replaced");
+        assert_eq!(cause.data.as_ref().unwrap()["reaccept"], false);
+        assert!(cause.data.as_ref().unwrap().get("consentDigest").is_none());
+
+        let mut accept = request("replaced-consent");
+        accept.prefer = Some(1);
+        accept.create_derived = false;
+        accept.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: format!("sha256:{}", "0".repeat(64)),
+        });
+        let error = claim(&ws, &accept, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "ROOT_MISMATCH");
+        assert_eq!(error.data.unwrap()["reaccept"], false);
+        assert_eq!(
+            fs::read(state1.join("state.json")).unwrap(),
+            before,
+            "a replaced root writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_wrong_consent_digest_is_plan_stale() {
+        let base = temp("root-wrong-digest");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                dev: current.dev + 1,
+                ino: current.ino,
+                birth_ns: None,
+            },
+        );
+        let before = fs::read(state1.join("state.json")).unwrap();
+        let mut accept = request("wrong-digest");
+        accept.prefer = Some(1);
+        accept.create_derived = false;
+        accept.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: format!("sha256:{}", "1".repeat(64)),
+        });
+        let error = claim(&ws, &accept, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "PLAN_STALE");
+        assert_eq!(fs::read(state1.join("state.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn consent_requires_prefer_to_name_the_replica() {
+        let base = temp("consent-prefer");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (_, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let digest = workspace::root_consent_digest(
+            &workspace::replica_state(&ws.state, 1),
+            &root1,
+            Some(&current),
+            &current,
+        );
+        let mut no_prefer = request("consent-no-prefer");
+        no_prefer.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: digest.clone(),
+        });
+        assert_eq!(
+            claim(&ws, &no_prefer, load_policy(&ws)).unwrap_err().code,
+            "INVALID_REQUEST"
+        );
+        let mut other_prefer = request("consent-other-prefer");
+        other_prefer.prefer = Some(2);
+        other_prefer.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: digest,
+        });
+        assert_eq!(
+            claim(&ws, &other_prefer, load_policy(&ws))
+                .unwrap_err()
+                .code,
+            "INVALID_REQUEST"
+        );
+    }
+
+    #[test]
     fn an_idle_replica_without_a_birth_time_is_held() {
         let base = temp("evict-no-birth");
         let ws = workspace(&base);
@@ -2651,6 +3192,67 @@ mod tests {
         assert_eq!(
             listed(&ws, 1).eviction_hold,
             Some(EvictionHold::WeakRootIdentity)
+        );
+    }
+
+    #[test]
+    fn eviction_accepts_a_renumbered_root() {
+        let base = temp("evict-renumbered");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                dev: current.dev + 1,
+                ..current
+            },
+        );
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 1);
+        assert!(
+            !root1.exists(),
+            "a renumbered root is still the recorded object"
+        );
+    }
+
+    #[test]
+    fn eviction_holds_a_replaced_root() {
+        let base = temp("evict-replaced-birth");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        set_root_identity(
+            &state1,
+            workspace::RootIdentity {
+                birth_ns: Some(
+                    current
+                        .birth_ns
+                        .expect("the replaced-root test needs a filesystem birth time")
+                        + 1,
+                ),
+                ..current
+            },
+        );
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 0);
+        assert!(root1.is_dir(), "a replaced birth time is never deleted");
+        let info = listed(&ws, 1);
+        assert_eq!(
+            info.recovery.as_ref().map(|cause| cause.code),
+            Some("ROOT_MISMATCH")
+        );
+        assert_eq!(
+            info.recovery.as_ref().unwrap().data.as_ref().unwrap()["reaccept"],
+            false
         );
     }
 
@@ -2744,7 +3346,7 @@ mod tests {
         fs::write(root1.join("keep"), b"keep").unwrap();
         fs::write(
             state1.join("journal.json"),
-            json!({"schema":3,"txnId":"t","phase":"applying","workspace":ws.id}).to_string(),
+            json!({"schema":4,"txnId":"t","phase":"applying","workspace":ws.id}).to_string(),
         )
         .unwrap();
         let mut prefer = request("victim");
@@ -3028,7 +3630,6 @@ mod tests {
 
     #[test]
     fn a_derived_root_with_a_reused_inode_and_a_new_birth_time_is_retained() {
-        use std::os::unix::fs::MetadataExt;
         let base = temp("claim-root-reuse");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
@@ -3643,7 +4244,7 @@ mod tests {
         let held = claim(&ws, &request("owner"), load_policy(&ws)).unwrap();
         fs::write(
             ws.state.join("journal.json"),
-            json!({"schema":2,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
+            json!({"schema":3,"matcherDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","txnId": "t", "phase": "planned"}).to_string(),
         )
         .unwrap();
         let listing = list(&ws, 4, DEFAULT_IDLE_MS).unwrap();
@@ -3670,7 +4271,7 @@ mod tests {
         assert_eq!(derived.replica_id, 1);
         let journal = state1.join("journal.json");
         let current = json!({
-            "schema": 2,
+            "schema": 3,
             "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             "txnId": "t",
             "phase": "planned"

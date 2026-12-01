@@ -23,6 +23,8 @@ export interface ClaimOptions {
   readonly createDerived?: boolean;
   /** Verify drift during the claim (repair is part of the claim). */
   readonly verify?: boolean;
+  /** Explicit acceptance of an unverifiable root, bound to `prefer`. */
+  readonly acceptRoot?: { readonly replicaId: number; readonly consentDigest: string };
   /** The agent-compiled matcher this claim is bound to. Required by protocol 1.3. */
   readonly matcherDigest: string;
   /** The raw excludes behind `matcherDigest`, needed for an exec sweep. */
@@ -141,6 +143,7 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
       ...(options.verify === undefined ? {} : { verify: options.verify }),
+      ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
       matcherDigest: options.matcherDigest,
       excludes: options.excludes,
     })) as {

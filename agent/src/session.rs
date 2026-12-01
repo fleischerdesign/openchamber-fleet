@@ -534,6 +534,18 @@ impl Session {
             .get("txnId")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let accept_root = match request.params.get("acceptRoot") {
+            None => None,
+            Some(value) => {
+                let Some(digest) = value.get("consentDigest").and_then(Value::as_str) else {
+                    return usage_error(request, "acceptRoot.consentDigest must be sha256:<hex>");
+                };
+                if !crate::model::is_digest(digest) {
+                    return usage_error(request, "acceptRoot.consentDigest must be sha256:<hex>");
+                }
+                Some(digest.to_string())
+            }
+        };
         let Some(workspace) = self.registry.get(id).cloned() else {
             return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
         };
@@ -581,7 +593,7 @@ impl Session {
             recovery_lease,
         ) {
             Ok(handle) => {
-                let replica =
+                let mut replica =
                     match Replica::load(id, 0, workspace.root.clone(), workspace.state.clone()) {
                         Ok(replica) => replica,
                         Err(error) => {
@@ -589,11 +601,20 @@ impl Session {
                             return Action::Reply(error_response(&request.id, &error));
                         }
                     };
+                if let Some(digest) = accept_root.as_deref() {
+                    if let Err(error) = pool::reaccept_root(&workspace, &mut replica, digest) {
+                        drop(handle);
+                        return Action::Reply(pool_error_response(&request.id, error));
+                    }
+                }
                 let lease_id = handle.claim_id.clone();
                 let expires_at = handle.expires_at;
                 if let Some(current) = self.registry.get_mut(id) {
                     current.generation = replica.generation;
                     current.manifest = replica.manifest.clone();
+                    current.root_identity = replica.root_identity;
+                    current.origin = replica.origin;
+                    current.ownership = replica.ownership.clone();
                 }
                 let result = json!({
                     "leaseId": lease_id,
@@ -744,6 +765,24 @@ impl Session {
             .get("createDerived")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let accept_root = match request.params.get("acceptRoot") {
+            None => None,
+            Some(value) => {
+                let Some(replica_id) = value.get("replicaId").and_then(Value::as_u64) else {
+                    return usage_error(request, "acceptRoot.replicaId must be a replica id");
+                };
+                let Some(digest) = value.get("consentDigest").and_then(Value::as_str) else {
+                    return usage_error(request, "acceptRoot.consentDigest must be sha256:<hex>");
+                };
+                if !crate::model::is_digest(digest) {
+                    return usage_error(request, "acceptRoot.consentDigest must be sha256:<hex>");
+                }
+                Some(pool::AcceptRoot {
+                    replica_id,
+                    consent_digest: digest.to_string(),
+                })
+            }
+        };
         // Protocol 1.3 has one claim contract: it carries the compiled matcher and the raw
         // excludes behind it. Both are required; a mismatch is `POLICY_MISMATCH`.
         if let Err(error) = reject_removed_fields(
@@ -800,6 +839,7 @@ impl Session {
             owner,
             connection_id: self.installation.clone(),
             prefer,
+            accept_root: accept_root.clone(),
             desired_manifest_digest: desired,
             max_replicas,
             idle_ms,
@@ -1468,6 +1508,7 @@ impl Session {
         // same compiled matcher as a claimed plan.
         let record = TxnRecord {
             schema: sync::SCHEMA,
+            root_identity: workspace::current_root_identity(&replica.root),
             txn_id: txn_id.clone(),
             workspace: workspace_id.to_string(),
             base_generation: replica.generation,
@@ -2774,7 +2815,7 @@ impl Session {
                         Err(error) => return Action::Reply(error_response(&request.id, &error)),
                     };
                     if let Err(error) = sync::verify_and_repair_filtered(&mut replica, &filtered) {
-                        return Action::Reply(error_response(&request.id, &error));
+                        return Action::Reply(sync_error_response(&request.id, error));
                     }
                 }
             }

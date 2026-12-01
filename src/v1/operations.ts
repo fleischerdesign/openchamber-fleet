@@ -274,6 +274,8 @@ export interface SyncOptions {
   readonly grantOwnership?: boolean;
   /** Preferred replica for an owned claim. */
   readonly preferReplica?: number;
+  /** Explicit acceptance of an unverifiable root; sets the preferred replica. */
+  readonly acceptRoot?: { readonly replicaId: number; readonly consentDigest: string };
   /** Existing claim; when set, sync neither opens nor claims/releases the workspace. */
   readonly claim?: ReplicaClaim;
   /** Affinity key used when selecting a preview replica or acquiring a claim. */
@@ -512,6 +514,13 @@ export async function syncWorkspace(
   if (options.mode === 'plan' && options.grantOwnership === true) {
     throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
   }
+  if (
+    options.acceptRoot !== undefined
+    && options.preferReplica !== undefined
+    && options.preferReplica !== options.acceptRoot.replicaId
+  ) {
+    throw new AgentError('INVALID_REQUEST', 'acceptRoot and preferReplica name different replicas');
+  }
   if (options.unmanaged === true) {
     throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
   }
@@ -655,7 +664,12 @@ export async function syncWorkspace(
       workspaceId: options.workspaceId,
       root: options.root,
       ...(options.owner === undefined ? {} : { owner: options.owner }),
-      ...(options.preferReplica === undefined ? {} : { prefer: options.preferReplica }),
+      ...(options.acceptRoot === undefined
+        ? options.preferReplica === undefined
+          ? {}
+          : { prefer: options.preferReplica }
+        : { prefer: options.acceptRoot.replicaId }),
+      ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
       operationId: operationId(),
       desiredManifestDigest,
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
@@ -1064,6 +1078,7 @@ export async function recoverWorkspace(
   root: string,
   mode: 'recover' | 'abort' = 'recover',
   signal?: AbortSignal,
+  acceptRoot?: string,
 ): Promise<RecoveryInfo> {
   const inspected = await inspectRecovery(client, workspaceId, root, signal);
   if (inspected.state === 'READY') return inspected;
@@ -1082,6 +1097,7 @@ export async function recoverWorkspace(
     ttlMs: 600_000,
     recovery: true,
     txnId: inspected.txnId,
+    ...(acceptRoot === undefined ? {} : { acceptRoot: { consentDigest: acceptRoot } }),
   })) as { leaseId: string };
   const lease = leaseInfo.leaseId;
   try {
