@@ -1739,12 +1739,16 @@ pub fn open_unmanaged(
         write_json_atomic(&scratch_file, &scratch)?;
         // Opportunistic TTL sweep of other scratch entries. The caller's entry is skipped: its
         // `lastUsedAt` was just refreshed and it must not expire under its own open.
-        trash.extend(sweep_scratch_locked(
+        if let Ok(paths) = sweep_scratch_locked(
             &state_root(),
             now,
             idle_ms.unwrap_or(DEFAULT_SCRATCH_IDLE_MS),
             Some(id),
-        )?);
+        ) {
+            trash.extend(paths);
+        } else {
+            eprintln!("fleet-agent: opportunistic scratch sweep failed; continuing the open");
+        }
         workspace = Workspace {
             id: id.to_string(),
             root,
@@ -1761,16 +1765,68 @@ pub fn open_unmanaged(
         };
     }
     for path in trash {
-        match fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
-                "fleet-agent: could not delete scratch trash {}: {error}",
-                path.display()
-            ),
-        }
+        remove_scratch_trash(&path);
     }
     Ok(workspace)
+}
+
+fn real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Remove one collected scratch trash path without following a symlink. Directories are removed
+/// recursively; a file or symlink is unlinked itself.
+fn remove_scratch_trash(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// A crashed removal or TTL sweep leaves `.remove-<id>@<stamp>` under the state base. It is already
+/// staged for deletion; read its root from `scratch.json`/`state.json`, collect the root's
+/// `<root>.fleet/trash` entries, and collect the staged state itself. Deletion happens after the
+/// registry lock is released by the caller.
+fn collect_scratch_leftovers(base: &Path, trash: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".remove-") {
+            continue;
+        }
+        let state = entry.path();
+        let root = ["scratch.json", "state.json"].iter().find_map(|marker| {
+            let text = fs::read_to_string(state.join(marker)).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            value
+                .get("root")
+                .and_then(serde_json::Value::as_str)
+                .filter(|root| Path::new(root).is_absolute())
+                .map(PathBuf::from)
+        });
+        if let Some(root) = root {
+            let fleet = fleet_dir(&root);
+            if real_dir(&fleet) {
+                let root_trash = fleet.join("trash");
+                if real_dir(&root_trash) {
+                    if let Ok(children) = fs::read_dir(&root_trash) {
+                        for child in children.flatten() {
+                            trash.push(child.path());
+                        }
+                    }
+                }
+            }
+        }
+        trash.push(state);
+    }
 }
 
 /// Stage every expired scratch entry under the registry lock. The caller holds `.registry.lock`.
@@ -1784,6 +1840,7 @@ fn sweep_scratch_locked(
     skip_id: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
     let mut trash = Vec::new();
+    collect_scratch_leftovers(base, &mut trash);
     let Ok(entries) = fs::read_dir(base) else {
         return Ok(trash);
     };
@@ -1812,8 +1869,13 @@ fn sweep_scratch_locked(
         if assert_fleet_dir_safe(&root).is_err() {
             continue;
         }
-        let Some(lock) = acquire_scratch_exclusive(&state)? else {
-            continue;
+        let lock = match acquire_scratch_exclusive(&state) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("fleet-agent: could not lock expired scratch {id}: {error}; continuing");
+                continue;
+            }
         };
         // Re-read under the lock: a concurrent open may have refreshed the entry or removed it.
         let Ok(text) = fs::read_to_string(state.join("scratch.json")) else {
@@ -1844,10 +1906,17 @@ fn sweep_scratch_locked(
         let mut root_trash = None;
         if delete_root {
             let trash_dir = fleet_dir(&root).join("trash");
-            ensure_dir(&trash_dir)?;
-            let destination = trash_dir.join(format!("{id}-{stamp}"));
-            moves.push((root.clone(), destination.clone()));
-            root_trash = Some(destination);
+            match ensure_dir(&trash_dir) {
+                Ok(()) => {
+                    let destination = trash_dir.join(format!("{id}-{stamp}"));
+                    moves.push((root.clone(), destination.clone()));
+                    root_trash = Some(destination);
+                }
+                Err(error) => eprintln!(
+                    "fleet-agent: could not prepare scratch trash {}: {error}; keeping the root",
+                    trash_dir.display()
+                ),
+            }
         }
         let state_trash = base.join(format!(".remove-{id}@{stamp}"));
         moves.push((state.clone(), state_trash.clone()));
@@ -2239,6 +2308,37 @@ mod tests {
             !state.join("scratch.json").exists(),
             "a managed reopen left a stale scratch marker"
         );
+    }
+
+    #[test]
+    fn an_unmanaged_open_collects_crashed_remove_leftovers() {
+        let base = temp_state("scratch-leftovers");
+        let _guard = set_test_state_root(base.clone());
+        let old_root = base.join("old-root");
+        fs::create_dir_all(old_root.join("data")).unwrap();
+        let root_trash = old_root.with_file_name("old-root.fleet").join("trash");
+        fs::create_dir_all(root_trash.join("old-eviction")).unwrap();
+        fs::write(root_trash.join("old-eviction/payload"), "x").unwrap();
+        let tombstone = base.join(".remove-old@123");
+        fs::create_dir_all(&tombstone).unwrap();
+        fs::write(
+            tombstone.join("state.json"),
+            format!(r#"{{"root":"{}"}}"#, old_root.to_string_lossy()),
+        )
+        .unwrap();
+
+        let new_root = base.join("new-root");
+        open_unmanaged("scratch-new", &new_root.to_string_lossy(), Some(1)).unwrap();
+        assert!(!tombstone.exists(), "the crashed state tombstone survived");
+        assert!(
+            !root_trash.join("old-eviction").exists(),
+            "the crashed remove's root trash survived"
+        );
+        assert!(
+            old_root.join("data").exists(),
+            "leftover collection deleted the live root"
+        );
+        assert!(new_root.exists());
     }
 
     #[test]
