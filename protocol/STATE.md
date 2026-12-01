@@ -75,7 +75,7 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   identity — the same proof idle eviction uses; otherwise it is retained with
   `not-owned`/`weak-root-identity` (or `state-missing`/`state-unreadable`/`root-mismatch`), listed
   with its cause, and left as an orphan while the state entry is removed. All doomed paths are
-  renamed to `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-@` tombstones under the registry
+  renamed to `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-<id>@` tombstones under the registry
   lock and deleted outside it. Old `.remove-<workspaceId>@*` tombstones and every
   `.fleet/trash`/`replicas/.trash-*` leftover are collected under the lock whether or not a root is
   deleted, and a failed rename rolls back the earlier moves. The state directory is rechecked

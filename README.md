@@ -111,8 +111,9 @@ Status section and the OpenCode plugin. It is a normal runtime extension: instal
 Extensions and approve the declared service and plugin permissions. The panel edits the same local
 XDG configuration as the CLI: hosts are machine-level, projects state requirements and own
 excludes. A project file is required; run `fleet init` in the project. Without one the controller
-reports `CONFIG_MISSING` and the panel names the same command instead of inventing a workspace. A
-host's `allow` field can limit it to scratch or transfers. Nothing is written to the repository. It uses only public
+reports `CONFIG_MISSING`. On first run the panel fills both editors from the existing host
+registry, reports `configMissing`, and only writes the project file when the form is saved; it
+never invents a workspace. A host's `allow` field can limit it to scratch or transfers. Nothing is written to the repository. It uses only public
 OpenChamber SDK and OpenCode plugin APIs; Nix is an optional packaging path, not a runtime
 requirement.
 

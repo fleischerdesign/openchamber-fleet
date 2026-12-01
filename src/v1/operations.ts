@@ -257,11 +257,13 @@ export async function removeWorkspace(
   workspaceId: string,
   root?: string,
   dryRun = true,
+  expectUnknown = false,
 ): Promise<AdminWorkspaceRemove> {
   return (await client.request('workspace.remove', {
     workspaceId,
     ...(root === undefined ? {} : { root }),
     dryRun,
+    ...(expectUnknown ? { expectUnknown: true } : {}),
   })) as AdminWorkspaceRemove;
 }
 

@@ -125,7 +125,9 @@ why (`rootIdentity`), and every retained replica with its reason. The root comes
 result when present; the agent falls back to the stored root when it is omitted. The command takes
 only the id. If the id is not listed, the CLI still calls the agent
 so a crashed state tombstone can be collected; root trash needs a registered root and is never
-guessed. Nothing is deleted until the same command is run with `--yes`. `--yes` is the only
+guessed. When the id was absent from the list, the agent is called with `expectUnknown:true`; a
+registration that appeared between the list and the call is `PLAN_STALE` and nothing moves.
+Nothing is deleted until the same command is run with `--yes`. `--yes` is the only
 execution switch; there is no `--dry-run` flag. The plan refuses a root mismatch, a held claim, an
 unfinished journal, or a symlinked/non-directory `.fleet`/`.fleet/replicas`/`.fleet/trash` or
 state `replicas` directory. Derived replicas and the state directory

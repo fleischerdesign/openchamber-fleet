@@ -120,11 +120,12 @@ export async function listWorkspaces(client, options = {}) {
         ...(options.includeRetained === undefined ? {} : { includeRetained: options.includeRetained }),
     }));
 }
-export async function removeWorkspace(client, workspaceId, root, dryRun = true) {
+export async function removeWorkspace(client, workspaceId, root, dryRun = true, expectUnknown = false) {
     return (await client.request('workspace.remove', {
         workspaceId,
         ...(root === undefined ? {} : { root }),
         dryRun,
+        ...(expectUnknown ? { expectUnknown: true } : {}),
     }));
 }
 export async function probeWorkspace(client, workspaceId, root, signal) {

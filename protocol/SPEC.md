@@ -425,14 +425,18 @@ reported as one `UNREADABLE` row but is skipped by the root-conflict checks: scr
 prove ownership, so it must not block an unrelated open. An unreadable `state.json` still blocks,
 because ownership cannot be proven without it.
 
-`workspace.remove {workspaceId, root?, dryRun?}` → `{workspaceId, dryRun, removed, rootKept,
-stateDir, replicas:[{replicaId, root, state, reason?}], retained?, rootIdentity?, deletedBytes?,
-reason?, remains?}`. `root` is optional: a registered workspace supplies its stored root, and an
-unregistered id is only asked to collect its crash tombstone. `dryRun`
-defaults to **true**; only `dryRun:false` mutates. The request refuses with:
+`workspace.remove {workspaceId, root?, dryRun?, expectUnknown?}` → `{workspaceId, dryRun, removed,
+rootKept, stateDir, replicas:[{replicaId, root, state, reason?}], retained?, rootIdentity?,
+deletedBytes?, reason?, remains?}`. `root` is optional: a registered workspace supplies its stored
+root, and an unregistered id is only asked to collect its crash tombstone. `dryRun` defaults to
+**true**; only `dryRun:false` mutates. `expectUnknown` defaults to false; when true, a registration
+for the id checked under the registry lock on the dry run as well as the apply is `PLAN_STALE`
+(the id became registered; re-list and plan again), with nothing staged or collected. The request
+refuses with:
 
 - `WORKSPACE_ROOT_CONFLICT` when `<root>.fleet`, its `replicas`/`trash` children, or
   `<state>/replicas` is a symlink or not a real directory; the call deletes nothing;
+- `PLAN_STALE` when `expectUnknown` is true but a registration for the id exists;
 - `ROOT_MISMATCH` when an explicit root does not name the stored root;
 - `WORKSPACE_BUSY` with `data:{holders:[{replicaId,lock,claim?}]}` when replica 0's `lease.lock`
   or any derived `claim.lock` is held;

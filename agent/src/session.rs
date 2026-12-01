@@ -762,7 +762,12 @@ impl Session {
             .get("dryRun")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        match crate::admin::remove(id, root, dry_run) {
+        let expect_unknown = request
+            .params
+            .get("expectUnknown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match crate::admin::remove(id, root, dry_run, expect_unknown) {
             Ok(value) => Action::Reply(rpc::response(&request.id, value)),
             Err(error) => Action::Reply(pool_error_response(&request.id, error)),
         }

@@ -865,8 +865,10 @@ async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
     const listed = await listWorkspaces(client);
     const target = listed.workspaces.find((entry) => entry.workspaceId === id);
     const root = target?.root ?? undefined;
-    // Always call the agent: an unregistered id may still have a crash tombstone to collect.
-    const plan = await removeWorkspace(client, id, root, true);
+    const expectUnknown = target === undefined;
+    // Always call the agent: an unregistered id may still have a crash tombstone to collect. The
+    // precondition refuses a registration that appeared after the list.
+    const plan = await removeWorkspace(client, id, root, true, expectUnknown);
     const planUnknown = plan.removed === false && plan.reason === 'unknown';
     if (flagSet(parsed.flags, 'json') && !flagSet(parsed.flags, 'yes')) {
       process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
@@ -881,7 +883,7 @@ async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
       }
       return;
     }
-    const applied = await removeWorkspace(client, id, root, false);
+    const applied = await removeWorkspace(client, id, root, false, expectUnknown);
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(`${JSON.stringify(applied, null, 2)}\n`);
     } else if (applied.removed === false && applied.reason === 'unknown') {

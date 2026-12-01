@@ -213,8 +213,10 @@ describe('admin workspace operations', () => {
     };
     await removeWorkspace(client, 'ws', '/replica');
     await removeWorkspace(client, 'ws', '/replica', false);
+    await removeWorkspace(client, 'ghost', undefined, true, true);
     assert.deepEqual(calls[0], ['workspace.remove', { workspaceId: 'ws', root: '/replica', dryRun: true }]);
     assert.deepEqual(calls[1], ['workspace.remove', { workspaceId: 'ws', root: '/replica', dryRun: false }]);
+    assert.deepEqual(calls[2], ['workspace.remove', { workspaceId: 'ghost', dryRun: true, expectUnknown: true }]);
   });
 });
 
