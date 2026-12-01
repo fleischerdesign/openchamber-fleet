@@ -424,7 +424,8 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 
 ## Lock order
 
-Locks are acquired in one order, and the claim lock is never waited on:
+Locks are acquired in the order below when an operation needs more than one. The claim lock is
+never waited on:
 
 ```
 store.lock → .registry.lock → claim lock
@@ -434,7 +435,9 @@ store.lock → .registry.lock → claim lock
 - `store.lock` is the store's shared/exclusive lock (§6.3.1). A transaction takes it `LOCK_SH` before
   it can reach the registry or a claim; GC takes `LOCK_EX | LOCK_NB` and yields.
 - `.registry.lock` is the node-wide workspace registry lock. Every state, policy, pool-metadata and
-  staging write holds it; it is never taken while a claim lock is held.
+  staging write holds it. It may be taken while a claim lock is held (release metadata and growth
+  do exactly that); no path waits for a claim while holding it, and an exclusive claim acquisition
+  never waits for a registry holder.
 - A replica's claim lock (`lease.lock` for replica 0, `claim.lock` for a derived replica) and a
   scratch entry's `scratch.lock` are leaves. Claim acquisition is `LOCK_EX | LOCK_NB`: a contended
   replica is skipped, never waited for. The bounded retry exists only to let a momentary shared
