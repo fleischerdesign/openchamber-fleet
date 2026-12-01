@@ -465,12 +465,23 @@ mod tests {
         expected.mode = "0755".into();
         let manifest = Manifest::from_entries(vec![expected]).unwrap();
 
-        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o4755)).unwrap();
+        let mut special_mode = None;
+        for mode in [0o4755, 0o2755, 0o1755] {
+            match fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(mode)) {
+                Ok(()) => {
+                    special_mode = Some(mode);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => panic!("setting mode {mode:o} failed: {error}"),
+            }
+        }
+        let special_mode = special_mode.expect("no special permission bit can be set here");
         assert!(
             manifest_mismatches(&root, &manifest, false)
                 .unwrap()
                 .is_empty(),
-            "0o7000 bits are not drift"
+            "0o7000 bits are not drift (set {special_mode:o})"
         );
 
         fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o0700)).unwrap();

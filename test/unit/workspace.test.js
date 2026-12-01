@@ -50,7 +50,18 @@ describe('identity mode', () => {
     fs.chmodSync(path.join(source, 'private'), 0o700);
     fs.chmodSync(path.join(source, 'private', 'key'), 0o600);
     fs.chmodSync(path.join(source, 'plain'), 0o644);
-    fs.chmodSync(path.join(source, 'exec'), 0o4755);
+    // A sandbox may refuse setuid and setgid; sticky is enough to exercise the mask.
+    let specialMode = null;
+    for (const mode of [0o4755, 0o2755, 0o1755]) {
+      try {
+        fs.chmodSync(path.join(source, 'exec'), mode);
+        specialMode = mode;
+        break;
+      } catch (error) {
+        if (error.code !== 'EPERM') throw error;
+      }
+    }
+    assert.notEqual(specialMode, null, 'no special permission bit can be set here');
 
     const scanned = await scanWorkspace(source, { matches: () => false });
     const modes = Object.fromEntries(scanned.entries.map((value) => [value.path, value.mode]));

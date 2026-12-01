@@ -18,7 +18,15 @@
         pkgs.rustPlatform.buildRustPackage {
           pname = "fleet-agent";
           version = "0.12.0";
-          src = ./agent;
+          # The agent tests read protocol/fixtures via CARGO_MANIFEST_DIR/../protocol/fixtures.
+          # Keep the repository-relative layout instead of copying fixtures into agent/.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./agent ./protocol/fixtures ];
+          };
+          cargoRoot = "agent";
+          # buildRustPackage does not chdir for the build/check hooks; the subdir form does.
+          buildAndTestSubdir = "agent";
           cargoLock.lockFile = ./agent/Cargo.lock;
           # The handshake fixture creates the installation identity in the state root.
           # The Nix sandbox has no writable HOME, so give the test phase its own.
