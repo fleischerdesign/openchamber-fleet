@@ -276,8 +276,9 @@ export async function syncWorkspace(client, options) {
     if (options.mode === 'plan' && options.grantOwnership === true) {
         throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
     }
-    if (options.acceptRoot !== undefined && options.mode !== 'apply') {
-        throw new AgentError('INVALID_REQUEST', 'acceptRoot is only valid for sync apply');
+    if (options.acceptRoot !== undefined
+        && (options.mode !== 'apply' || options.planToken !== undefined)) {
+        throw new AgentError('INVALID_REQUEST', 're-accept the root first, then plan and apply; acceptRoot cannot be combined with a plan or planToken');
     }
     if (options.acceptRoot !== undefined
         && options.preferReplica !== undefined
@@ -725,6 +726,9 @@ export async function recoverWorkspace(client, workspaceId, root, mode = 'recove
     if (inspected.state === 'READY')
         return inspected;
     if (!inspected.txnId) {
+        if (acceptRoot !== undefined) {
+            throw new AgentError('INVALID_REQUEST', `replica 0 has no journal to recover; re-accept the root with fleet sync --apply --accept-root 0:${acceptRoot}`);
+        }
         // A derived replica can be blocked while replica 0 has no orphan journal. There is nothing
         // for `fleet recover` to resume, but the workspace is not READY and the cause is reported.
         if ((inspected.blocked?.length ?? 0) > 0)
