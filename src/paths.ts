@@ -26,6 +26,9 @@ export function assertWorkspaceName(value: string): string {
   if (!NAME.test(value)) {
     throw new FleetError('config-invalid', `workspace name ${JSON.stringify(value)} must match ${String(NAME)}`);
   }
+  if (value.endsWith('.managed-legacy')) {
+    throw new FleetError('config-invalid', `workspace name ${JSON.stringify(value)} must not end in .managed-legacy; that suffix is reserved for Fleet's conversion backup`);
+  }
   return value;
 }
 

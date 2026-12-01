@@ -1,0 +1,98 @@
+{
+  "name": "matcher",
+  "description": "Normative examples for the compiled exclude AST. Both the agent's Rust evaluator and the controller's portable TypeScript evaluator read this file.",
+  "cases": [
+    {
+      "name": "dir-glob-matches-the-directory-itself",
+      "patterns": ["build/**"],
+      "paths": [
+        { "path": "build", "isDir": true, "excluded": true },
+        { "path": "build/x", "isDir": false, "excluded": true },
+        { "path": "build/x/y", "isDir": false, "excluded": true },
+        { "path": "pkg/build", "isDir": true, "excluded": true },
+        { "path": "pkg/build/x", "isDir": false, "excluded": true },
+        { "path": "buildx", "isDir": true, "excluded": false },
+        { "path": "Build", "isDir": true, "excluded": false }
+      ]
+    },
+    {
+      "name": "basename-glob",
+      "patterns": ["result*"],
+      "paths": [
+        { "path": "results.ts", "isDir": false, "excluded": true },
+        { "path": "src/results.ts", "isDir": false, "excluded": true },
+        { "path": "result", "isDir": false, "excluded": true },
+        { "path": "src/result.txt", "isDir": false, "excluded": true },
+        { "path": "results", "isDir": true, "excluded": true },
+        { "path": "my-results.ts", "isDir": false, "excluded": false }
+      ]
+    },
+    {
+      "name": "anchored",
+      "patterns": ["/dist"],
+      "paths": [
+        { "path": "dist", "isDir": true, "excluded": true },
+        { "path": "dist", "isDir": false, "excluded": true },
+        { "path": "dist/app.js", "isDir": false, "excluded": true },
+        { "path": "src/dist", "isDir": true, "excluded": false },
+        { "path": "pkg/dist/app.js", "isDir": false, "excluded": false }
+      ]
+    },
+    {
+      "name": "suffix-glob-any-depth",
+      "patterns": ["*.log"],
+      "paths": [
+        { "path": "app.log", "isDir": false, "excluded": true },
+        { "path": "src/app.log", "isDir": false, "excluded": true },
+        { "path": "app.log.txt", "isDir": false, "excluded": false },
+        { "path": "src/app.txt", "isDir": false, "excluded": false }
+      ]
+    },
+    {
+      "name": "directory-only-any-depth",
+      "patterns": ["**/tmp/"],
+      "paths": [
+        { "path": "tmp", "isDir": true, "excluded": true },
+        { "path": "a/tmp", "isDir": true, "excluded": true },
+        { "path": "a/b/tmp", "isDir": true, "excluded": true },
+        { "path": "a/tmp/file", "isDir": false, "excluded": true },
+        { "path": "tmp", "isDir": false, "excluded": false },
+        { "path": "notmp", "isDir": true, "excluded": false }
+      ]
+    },
+    {
+      "name": "empty-path",
+      "patterns": ["*.log"],
+      "paths": [
+        { "path": "", "isDir": false, "excluded": false },
+        { "path": "", "isDir": true, "excluded": false }
+      ]
+    },
+    {
+      "name": "unicode",
+      "patterns": ["*.log", "**/tmp/"],
+      "paths": [
+        { "path": "données/é.log", "isDir": false, "excluded": true },
+        { "path": "データ/ログ.log", "isDir": false, "excluded": true },
+        { "path": "données/tmp", "isDir": true, "excluded": true },
+        { "path": "données/ログ.txt", "isDir": false, "excluded": false }
+      ]
+    },
+    {
+      "name": "combined-policy",
+      "patterns": ["build/**", "result*", "/dist", "*.log", "**/tmp/"],
+      "paths": [
+        { "path": "build", "isDir": true, "excluded": true },
+        { "path": "src/build", "isDir": true, "excluded": true },
+        { "path": "src/build/out.o", "isDir": false, "excluded": true },
+        { "path": "Cargo.lock", "isDir": false, "excluded": false },
+        { "path": "results.ts", "isDir": false, "excluded": true },
+        { "path": "dist", "isDir": true, "excluded": true },
+        { "path": "src/dist", "isDir": true, "excluded": false },
+        { "path": "logs/app.log", "isDir": false, "excluded": true },
+        { "path": "cache/tmp", "isDir": true, "excluded": true },
+        { "path": "src/main.ts", "isDir": false, "excluded": false }
+      ]
+    }
+  ]
+}

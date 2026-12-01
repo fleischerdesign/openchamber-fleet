@@ -3,7 +3,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  compileExcludes,
   configPaths,
   defaultWorkspaceName,
   initProjectConfig,
@@ -20,17 +19,20 @@ import { poolSummary } from './status.js';
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { processOwner, supportsReplicaPool } from './v1/claim.js';
+import { processOwner } from './v1/claim.js';
 import type { RunSyncMode } from './run.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
 import {
   connectSsh,
   downloadFile,
+  evictReplica,
   execCommand,
+  listWorkspaces,
   openWorkspaceReadOnly,
   poolStatus,
   recoverWorkspace,
+  removeWorkspace,
   status,
   storeGc,
   syncWorkspace,
@@ -44,7 +46,7 @@ interface Parsed {
   rest: string[];
 }
 
-const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch']);
+const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes']);
 
 export async function main(argv: readonly string[]): Promise<void> {
   try {
@@ -67,11 +69,19 @@ export async function main(argv: readonly string[]): Promise<void> {
       case 'upload': return await cmdUpload(parsed);
       case 'download': return await cmdDownload(parsed);
       case 'hosts': return cmdHosts(parsed);
+      case 'workspaces': return await cmdWorkspaces(parsed);
       default: throw new FleetError('usage', `unknown command ${parsed.command}`);
     }
   } catch (error) {
     if (error instanceof AgentError) {
       process.stderr.write(`${error.code}: ${friendlyErrorMessage(error)}${error.retryable ? ' (retryable)' : ''}\n`);
+      if (error.code === 'OWNERSHIP_REQUIRED' && Array.isArray(error.details.paths)) {
+        for (const entry of error.details.paths as Array<{ action?: string; path?: string }>) {
+          process.stderr.write(`  ${String(entry.action ?? 'delete').padEnd(9)} ${String(entry.path ?? '')}\n`);
+        }
+        if (error.details.truncated === true) process.stderr.write('  …\n');
+        process.stderr.write('run `fleet workspaces own --yes` to review and grant the full list\n');
+      }
       process.exitCode = exitCodeFor(error.code);
     } else if (error instanceof FleetError) {
       process.stderr.write(`${error.code}: ${friendlyErrorMessage(error)}\n`);
@@ -282,9 +292,8 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {
     const info = await status(client, config.name, host.root);
-    const supported = supportsReplicaPool(client);
     let pool = null;
-    if (supported) {
+    {
       try {
         await openWorkspaceReadOnly(client, config.name, host.root);
       } catch {
@@ -296,7 +305,7 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
         // Never fail status because replica.list failed.
       }
     }
-    const summary = poolSummary({ supported, pool });
+    const summary = poolSummary({ supported: true, pool });
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(JSON.stringify({
         ...info,
@@ -360,23 +369,53 @@ async function cmdGc(parsed: Parsed): Promise<void> {
 async function cmdRecover(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
+  const acceptRoot = acceptRootDigestOf(parsed.flags);
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {
-    const result = await recoverWorkspace(
-      client,
-      config.name,
-      host.root,
-      flagSet(parsed.flags, 'abort') ? 'abort' : 'recover',
-    );
+    let result;
+    try {
+      result = await recoverWorkspace(
+        client,
+        config.name,
+        host.root,
+        flagSet(parsed.flags, 'abort') ? 'abort' : 'recover',
+        undefined,
+        acceptRoot,
+      );
+    } catch (error) {
+      if (error instanceof AgentError && error.code === 'ROOT_MISMATCH') {
+        const data = error.details as { reaccept?: unknown; consentDigest?: unknown };
+        if (data.reaccept === true && typeof data.consentDigest === 'string') {
+          process.stderr.write(
+            `  consent: fleet recover --host ${host.alias} --accept-root ${data.consentDigest}\n`,
+          );
+        }
+      }
+      throw error;
+    }
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
     }
-    if (result.state === 'READY' && !result.recovered) {
+    const blocked = result.blocked ?? [];
+    if (result.recovered) {
+      process.stdout.write(`${workspaceLabel(config)}@${host.alias}: recovered generation ${result.generation ?? 'unknown'} ${result.manifestDigest ?? ''}\n`);
+    } else if (result.state === 'READY' && blocked.length === 0) {
       process.stdout.write(`${workspaceLabel(config)}@${host.alias}: READY\n`);
       return;
+    } else {
+      process.stdout.write(`${workspaceLabel(config)}@${host.alias}: RECOVERY\n`);
     }
-    process.stdout.write(`${workspaceLabel(config)}@${host.alias}: recovered generation ${result.generation ?? 'unknown'} ${result.manifestDigest ?? ''}\n`);
+    for (const replica of blocked) {
+      process.stdout.write(`  replica ${replica.replicaId}: ${replica.code}: ${replica.message}\n`);
+      const digest = (replica.data as { consentDigest?: unknown } | undefined)?.consentDigest;
+      if (typeof digest === 'string') {
+        const command = replica.replicaId === 0 && result.txnId !== undefined
+          ? `fleet recover --host ${host.alias} --accept-root ${digest}`
+          : `fleet sync --host ${host.alias} --apply --accept-root ${replica.replicaId}:${digest}`;
+        process.stdout.write(`  consent: ${command}\n`);
+      }
+    }
   } finally {
     client.close();
   }
@@ -408,9 +447,6 @@ async function cmdSync(parsed: Parsed): Promise<void> {
   if (plan && tokenFlag !== undefined) {
     throw new FleetError('usage', '--plan-token is only valid with sync --apply');
   }
-  if (plan && flagSet(parsed.flags, 'adopt')) {
-    throw new FleetError('usage', '--adopt is only valid with sync --apply');
-  }
   if (parsed.flags.has('sync')) {
     throw new FleetError('usage', 'fleet sync uses --plan or --apply, not --sync');
   }
@@ -420,10 +456,20 @@ async function cmdSync(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
   const excludes = excludesOf(config, parsed.flags);
-  const matcher = compileExcludes(excludes);
+  const replica = replicaIdOf(parsed.flags);
+  const acceptRoot = acceptRootOf(parsed.flags);
+  if (acceptRoot !== undefined && replica !== undefined && replica !== acceptRoot.replicaId) {
+    throw new FleetError('usage', '--accept-root and --replica name different replicas');
+  }
+  if (acceptRoot !== undefined && (plan || typeof tokenFlag === 'string')) {
+    throw new FleetError(
+      'usage',
+      're-accept the root first, then plan and apply; --accept-root cannot be combined with --plan or --plan-token',
+    );
+  }
   const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
   try {
-    const result = await syncWorkspace(client, matcher, {
+    const result = await syncWorkspace(client, {
       workspaceId: config.name,
       source: config.dir,
       root: host.root,
@@ -432,6 +478,8 @@ async function cmdSync(parsed: Parsed): Promise<void> {
       mode: plan ? 'plan' : 'apply',
       adopt: flagSet(parsed.flags, 'adopt'),
       owner: processOwner(),
+      ...(replica === undefined ? {} : { preferReplica: replica }),
+      ...(acceptRoot === undefined ? {} : { acceptRoot }),
       ...hostPolicy(host),
       ...(typeof tokenFlag === 'string' ? { planToken: tokenFlag } : {}),
     });
@@ -440,11 +488,32 @@ async function cmdSync(parsed: Parsed): Promise<void> {
     for (const change of result.changes.slice(0, 50)) {
       process.stdout.write(`  ${change.action.padEnd(7)} ${change.path}\n`);
     }
+    if (result.ownershipRequired) {
+      process.stdout.write(`ownership required: ${result.foreign.length} foreign path(s)\n`);
+    }
+    for (const entry of result.foreign.slice(0, 50)) {
+      process.stdout.write(`  ${entry.action.padEnd(9)} ${entry.path}\n`);
+    }
+    for (const skipped of result.sweepSkipped ?? []) {
+      process.stdout.write(`  skipped   ${skipped.path} (${skipped.reason})\n`);
+    }
+    printSourceReport(result.source);
     if (result.generation !== undefined) {
       process.stdout.write(`generation ${result.generation} ${result.manifestDigest}\n`);
     }
   } finally {
     client.close();
+  }
+}
+
+function printSourceReport(source: Awaited<ReturnType<typeof syncWorkspace>>['source']): void {
+  if (source.specialModeBits.count > 0) {
+    const sample = source.specialModeBits.sample.join(', ');
+    process.stdout.write(`warning: ${source.specialModeBits.count} source path(s) carry special mode bits and are replicated without them${sample ? `: ${sample}` : ''}\n`);
+  }
+  if (source.unrepresentable.count > 0) {
+    const sample = source.unrepresentable.sample.map((entry) => `${entry.path} (${entry.kind})`).join(', ');
+    process.stdout.write(`warning: ${source.unrepresentable.count} source path(s) cannot be represented and are not replicated${sample ? `: ${sample}` : ''}\n`);
   }
 }
 
@@ -472,6 +541,32 @@ function replicaIdOf(flags: Map<string, string | boolean>): number | undefined {
     throw new FleetError('usage', '--replica needs a non-negative integer');
   }
   return Number(value);
+}
+
+const CONSENT_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+function acceptRootOf(flags: Map<string, string | boolean>): { replicaId: number; consentDigest: string } | undefined {
+  const value = flags.get('accept-root');
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new FleetError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
+  }
+  const separator = value.indexOf(':');
+  const replica = separator < 0 ? '' : value.slice(0, separator);
+  const digest = separator < 0 ? '' : value.slice(separator + 1);
+  if (!/^\d+$/.test(replica) || !CONSENT_DIGEST.test(digest)) {
+    throw new FleetError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
+  }
+  return { replicaId: Number(replica), consentDigest: digest };
+}
+
+function acceptRootDigestOf(flags: Map<string, string | boolean>): string | undefined {
+  const value = flags.get('accept-root');
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !CONSENT_DIGEST.test(value)) {
+    throw new FleetError('usage', '--accept-root needs sha256:<hex>');
+  }
+  return value;
 }
 
 async function cmdRun(parsed: Parsed): Promise<void> {
@@ -719,6 +814,272 @@ async function cmdDownload(parsed: Parsed): Promise<void> {
   }
 }
 
+function printWorkspaceEntry(entry: Awaited<ReturnType<typeof listWorkspaces>>['workspaces'][number], sizes: boolean): void {
+  const root = entry.root ?? '-';
+  process.stdout.write(`${entry.workspaceId}\t${entry.kind}\t${entry.state}\t${entry.origin ?? '-'}\t${entry.replicas.length}\t${root}\n`);
+  if (entry.retained) process.stdout.write(`  retained: ${entry.retained.code}: ${entry.retained.message}\n`);
+  if (entry.error) process.stdout.write(`  error: ${entry.error}\n`);
+  if (sizes && entry.size) {
+    process.stdout.write(`  size: ${entry.size.bytes} bytes in ${entry.size.entries} entries${entry.size.complete ? '' : ' (partial)'}\n`);
+    for (const replica of entry.replicas) {
+      if (replica.size) {
+        process.stdout.write(`  replica ${replica.replicaId} size: ${replica.size.bytes} bytes in ${replica.size.entries} entries${replica.size.complete ? '' : ' (partial)'}\n`);
+      }
+    }
+  }
+}
+
+async function cmdWorkspacesList(parsed: Parsed): Promise<void> {
+  if (parsed.positional.length > 1) {
+    throw new FleetError('usage', `fleet workspaces list does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
+  }
+  const config = configOf(parsed.flags, true);
+  const host = hostOf(config, parsed.flags, 'workspace');
+  const sizes = flagSet(parsed.flags, 'sizes');
+  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  try {
+    const result = await listWorkspaces(client, { sizes });
+    if (flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
+    if (result.workspaces.length === 0) {
+      process.stdout.write('no workspaces\n');
+      return;
+    }
+    process.stdout.write('workspace\tkind\tstate\torigin\treplicas\troot\n');
+    for (const entry of result.workspaces) printWorkspaceEntry(entry, sizes);
+  } finally {
+    client.close();
+  }
+}
+
+function printRemovePlan(plan: Awaited<ReturnType<typeof removeWorkspace>>, host: string): void {
+  process.stdout.write(`workspace ${plan.workspaceId} on ${host}: ${plan.dryRun ? 'plan' : 'removal'}\n`);
+  if (plan.stateDir) process.stdout.write(`  state dir ${plan.stateDir}\n`);
+  for (const replica of plan.replicas ?? []) {
+    process.stdout.write(`  replica ${replica.replicaId}: ${replica.state} ${replica.root}${replica.reason ? ` (${replica.reason})` : ''}\n`);
+  }
+  if (plan.rootKept !== undefined) process.stdout.write(`  root ${plan.rootKept ? 'kept' : 'deleted'}\n`);
+  if (plan.rootIdentity) process.stdout.write(`  root identity: ${plan.rootIdentity}\n`);
+  for (const retained of plan.retained ?? []) {
+    process.stdout.write(`  retained replica ${retained.replicaId}: ${retained.reason} ${retained.root}\n`);
+  }
+  if (plan.deletedBytes !== undefined) process.stdout.write(`  ${plan.dryRun ? 'planned' : 'deleted'} bytes: ${plan.deletedBytes}\n`);
+  for (const remain of plan.remains ?? []) process.stdout.write(`  remains: ${remain.path} (${remain.error})\n`);
+}
+
+async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
+  if (parsed.positional.length !== 2) {
+    throw new FleetError('usage', 'fleet workspaces remove needs exactly one workspace id: fleet workspaces remove <workspaceId> --host <alias>');
+  }
+  if (parsed.flags.has('dry-run')) {
+    throw new FleetError('usage', 'fleet workspaces remove plans by default; --yes is the only execution switch');
+  }
+  const id = parsed.positional[1];
+  if (id === undefined) {
+    throw new FleetError('usage', 'fleet workspaces remove needs exactly one workspace id: fleet workspaces remove <workspaceId> --host <alias>');
+  }
+  const config = configOf(parsed.flags, true);
+  const host = hostOf(config, parsed.flags, 'workspace');
+  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  try {
+    const listed = await listWorkspaces(client);
+    const target = listed.workspaces.find((entry) => entry.workspaceId === id);
+    const root = target?.root ?? undefined;
+    const expectUnknown = target === undefined;
+    // Always call the agent: an unregistered id may still have a crash tombstone to collect. The
+    // precondition refuses a registration that appeared after the list.
+    const plan = await removeWorkspace(client, id, root, true, expectUnknown);
+    const planUnknown = plan.removed === false && plan.reason === 'unknown';
+    if (flagSet(parsed.flags, 'json') && !flagSet(parsed.flags, 'yes')) {
+      process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+      return;
+    }
+    if (!flagSet(parsed.flags, 'json') && !planUnknown) printRemovePlan(plan, host.alias);
+    if (!flagSet(parsed.flags, 'yes')) {
+      if (!flagSet(parsed.flags, 'json')) {
+        process.stdout.write(planUnknown
+          ? `workspace ${id}: unknown\n`
+          : 'not removed; run again with --yes to delete exactly this plan\n');
+      }
+      return;
+    }
+    const applied = await removeWorkspace(client, id, root, false, expectUnknown);
+    if (flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`${JSON.stringify(applied, null, 2)}\n`);
+    } else if (applied.removed === false && applied.reason === 'unknown') {
+      process.stdout.write(`workspace ${id}: unknown\n`);
+    } else {
+      printRemovePlan(applied, host.alias);
+      process.stdout.write(`workspace ${id}: ${applied.removed ? 'removed' : 'not fully removed'}${applied.rootKept ? '; root kept' : '; root deleted'}\n`);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `fleet workspaces evict` plans one derived replica's removal and only executes with --yes. The
+ * root comes from the live list, so the agent compares its stored root with the same value the
+ * operator saw. A plan that reports nothing to evict is still a plan; --yes turns that into a
+ * non-zero exit because the replica was not removed.
+ */
+async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
+  if (parsed.positional.length !== 2) {
+    throw new FleetError('usage', 'fleet workspaces evict needs exactly one workspace id: fleet workspaces evict <workspaceId> --replica <k> --host <alias>');
+  }
+  if (parsed.flags.has('dry-run')) {
+    throw new FleetError('usage', 'fleet workspaces evict plans by default; --yes is the only execution switch');
+  }
+  const id = parsed.positional[1];
+  if (id === undefined) {
+    throw new FleetError('usage', 'fleet workspaces evict needs exactly one workspace id: fleet workspaces evict <workspaceId> --replica <k> --host <alias>');
+  }
+  const replicaId = replicaIdOf(parsed.flags);
+  if (replicaId === undefined || replicaId === 0) {
+    throw new FleetError('usage', 'fleet workspaces evict needs --replica <k> with k >= 1; replica 0 is never evicted');
+  }
+  const config = configOf(parsed.flags, true);
+  const host = hostOf(config, parsed.flags, 'workspace');
+  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  try {
+    const listed = await listWorkspaces(client);
+    const target = listed.workspaces.find((entry) => entry.workspaceId === id);
+    if (!target?.root) {
+      throw new FleetError('replica-missing', `workspace ${id} is not registered on ${host.alias}`);
+    }
+    const root = target.root;
+    const plan = await evictReplica(client, id, root, replicaId, true);
+    if (flagSet(parsed.flags, 'json') && !flagSet(parsed.flags, 'yes')) {
+      process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+      return;
+    }
+    if (!flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`replica ${replicaId} of ${id} on ${host.alias}: ${plan.wouldEvict ? 'would evict' : 'not evicted'}\n`);
+      process.stdout.write(`  root ${plan.root}\n`);
+      if (plan.reason) process.stdout.write(`  reason: ${plan.reason}\n`);
+      if (plan.deletedBytes !== undefined) process.stdout.write(`  planned bytes: ${plan.deletedBytes}\n`);
+    }
+    if (!flagSet(parsed.flags, 'yes')) {
+      if (!flagSet(parsed.flags, 'json')) {
+        process.stdout.write(plan.wouldEvict
+          ? 'nothing evicted yet; run again with --yes to delete exactly this replica\n'
+          : 'nothing was evicted\n');
+      }
+      return;
+    }
+    const applied = await evictReplica(client, id, root, replicaId, false);
+    if (flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`${JSON.stringify(applied, null, 2)}\n`);
+    } else {
+      process.stdout.write(`replica ${replicaId} of ${id} on ${host.alias}: ${applied.evicted ? 'evicted' : 'not evicted'}\n`);
+      process.stdout.write(`  root ${applied.root}\n`);
+      if (applied.reason) process.stdout.write(`  reason: ${applied.reason}\n`);
+      if (applied.deletedBytes !== undefined) process.stdout.write(`  deleted bytes: ${applied.deletedBytes}\n`);
+      for (const remain of applied.remains ?? []) process.stdout.write(`  remains: ${remain.path} (${remain.error})\n`);
+    }
+    if (!applied.evicted) {
+      throw new FleetError('replica-stale', `replica ${replicaId} of ${id} was not evicted${applied.reason ? `: ${applied.reason}` : ''}`);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `fleet workspaces own` plans, shows the foreign paths, and only then — with `--yes` — commits
+ * the grant. The list is never skipped: a grant is consent to the exact set the plan reported.
+ */
+async function cmdWorkspaces(parsed: Parsed): Promise<void> {
+  const subcommand = parsed.positional[0];
+  if (subcommand === 'list') {
+    await cmdWorkspacesList(parsed);
+    return;
+  }
+  if (subcommand === 'remove') {
+    await cmdWorkspacesRemove(parsed);
+    return;
+  }
+  if (subcommand === 'evict') {
+    await cmdWorkspacesEvict(parsed);
+    return;
+  }
+  if (subcommand !== 'own') {
+    throw new FleetError('usage', 'workspaces supports the list, remove, evict and own subcommands');
+  }
+  if (parsed.positional.length > 1) {
+    throw new FleetError('usage', `fleet workspaces own does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
+  }
+  const config = configOf(parsed.flags);
+  const host = hostOf(config, parsed.flags, 'workspace');
+  const excludes = excludesOf(config, parsed.flags);
+  const replica = replicaIdOf(parsed.flags);
+  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  try {
+    const plan = await syncWorkspace(client, {
+      workspaceId: config.name,
+      source: config.dir,
+      root: host.root,
+      hostIdentity: `${host.ssh}:${host.port}`,
+      excludes,
+      mode: 'plan',
+      owner: processOwner(),
+      ...hostPolicy(host),
+      ...(replica === undefined ? {} : { preferReplica: replica }),
+    });
+    const granted = flagSet(parsed.flags, 'yes');
+    if (flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`${JSON.stringify({
+        workspace: workspaceLabel(config),
+        host: host.alias,
+        foreign: plan.foreign,
+        foreignDigest: plan.foreignDigest ?? null,
+        ownershipRequired: plan.ownershipRequired,
+        granted: granted && plan.ownershipRequired && plan.foreign.length > 0,
+      }, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `foreign ${plan.foreign.length} path(s)${plan.ownershipRequired ? ' need a grant' : ' (no grant required)'}\n`,
+      );
+      for (const entry of plan.foreign.slice(0, 200)) {
+        process.stdout.write(`  ${entry.action.padEnd(9)} ${entry.path}\n`);
+      }
+      if (plan.foreign.length > 200) process.stdout.write(`  … ${plan.foreign.length - 200} more\n`);
+    }
+    if (!plan.ownershipRequired || plan.foreign.length === 0) {
+      return;
+    }
+    if (!granted) {
+      if (!flagSet(parsed.flags, 'json')) {
+        process.stdout.write('not granted; run again with --yes to grant exactly this list\n');
+      }
+      return;
+    }
+    const applied = await syncWorkspace(client, {
+      workspaceId: config.name,
+      source: config.dir,
+      root: host.root,
+      hostIdentity: `${host.ssh}:${host.port}`,
+      excludes,
+      mode: 'apply',
+      owner: processOwner(),
+      grantOwnership: true,
+      ...hostPolicy(host),
+      ...(plan.planToken === undefined ? {} : { planToken: plan.planToken }),
+      ...(replica === undefined ? {} : { preferReplica: replica }),
+    });
+    if (!flagSet(parsed.flags, 'json')) {
+      for (const skipped of applied.sweepSkipped ?? []) {
+        process.stdout.write(`  skipped   ${skipped.path} (${skipped.reason})\n`);
+      }
+      process.stdout.write(`granted; generation ${applied.generation} ${applied.manifestDigest}\n`);
+    }
+  } finally {
+    client.close();
+  }
+}
+
 function printHelp(): void {
   process.stdout.write([
     'fleet — run work on a machine that has the cores',
@@ -731,9 +1092,19 @@ function printHelp(): void {
     '  fleet doctor [--host <alias>] [--agent-path PATH]',
     '  fleet hosts [--tag a,b] [--json]',
     '  fleet status --host <alias> [--json]',
-    '  fleet recover --host <alias> [--abort] [--json]',
+    '  fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
+    '               accept an unverifiable replica-0 root explicitly; the digest comes from status/recover output',
     '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
-    '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt]',
+    '  fleet workspaces list --host <alias> [--sizes] [--json]',
+    '               lists managed and scratch workspaces on the host',
+    '  fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
+    '               plans the removal; --yes re-plans on the agent, whose execution plan is authoritative',
+    '  fleet workspaces evict <workspaceId> --replica <k> --host <alias> [--yes] [--json]',
+    '               plans one derived replica eviction; --yes re-checks and evicts it',
+    '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
+    '               plans, lists the foreign paths, and grants them only with --yes',
+    '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',
+    '               --accept-root accepts an unverifiable root for the preferred replica',
     '  fleet run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
     '            [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>',
     '  fleet exec --host <alias> [--cwd P] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>',

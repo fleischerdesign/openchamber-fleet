@@ -2,7 +2,7 @@
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, startExecCommand, unpinManifest } from '../v1/operations.js';
 import { JobStore } from '../jobs/store.js';
-import { MAX_ACTIVE_JOBS, isStartRequest, isTerminal, } from '../jobs/protocol.js';
+import { DEFAULT_MAX_REPLICAS, MAX_ACTIVE_JOBS, isStartRequest, isTerminal, } from '../jobs/protocol.js';
 const RETRY_WINDOW_MS = 10 * 60 * 1000;
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
@@ -34,6 +34,8 @@ export class SupervisorCore {
     pending = new Map();
     requeue = new Map();
     requeueAttempts = new Map();
+    /** First start attempt per job; the retry window is measured from here, not `requestedAt`. */
+    firstAttemptAt = new Map();
     queued = [];
     ticking = false;
     stopping = false;
@@ -198,6 +200,7 @@ export class SupervisorCore {
         this.queued = [];
         this.requeue.clear();
         this.requeueAttempts.clear();
+        this.firstAttemptAt.clear();
         this.pending.clear();
     }
     processRequests() {
@@ -244,14 +247,27 @@ export class SupervisorCore {
     }
     pump() {
         this.promoteRequeues();
-        while (!this.stopping && this.active.size + this.starting.size < this.maxActive) {
+        // A blocked key must not block later keys: scan each queued job at most once per pump and put
+        // a capacity-blocked job back at the end of the queue.
+        let scanned = 0;
+        const total = this.queued.length;
+        while (!this.stopping
+            && this.active.size + this.starting.size < this.maxActive
+            && scanned < total) {
             const jobId = this.queued.shift();
             if (!jobId)
                 break;
+            scanned += 1;
             const request = this.pending.get(jobId);
             const record = this.store.readJob(jobId);
             if (!request || !record || record.state !== 'queued') {
                 this.pending.delete(jobId);
+                continue;
+            }
+            if (this.admissionBlocked(record, request)) {
+                const latest = this.store.readJob(jobId);
+                if (latest === null || !isTerminal(latest.state))
+                    this.queued.push(jobId);
                 continue;
             }
             this.starting.add(jobId);
@@ -263,6 +279,87 @@ export class SupervisorCore {
             });
         }
     }
+    jobKey(record) {
+        return `${record.host.ssh}:${record.host.port}\0${record.workspace}`;
+    }
+    /** `starting + active` for one host/workspace key. Scratch jobs never consume a replica slot. */
+    keyLoad(key) {
+        let load = 0;
+        for (const active of this.active.values()) {
+            if (this.jobKey(active.record) === key)
+                load += 1;
+        }
+        for (const jobId of this.starting) {
+            const record = this.store.readJob(jobId);
+            if (record && this.jobKey(record) === key)
+                load += 1;
+        }
+        return load;
+    }
+    /**
+     * Keep a managed job queued while its host/workspace key already has `maxReplicas` starting or
+     * active jobs. The agent's `REPLICA_POOL_EXHAUSTED` remains the authoritative backstop for the
+     * actual pool. An admission wait cannot outlive the pin protection window.
+     */
+    admissionBlocked(record, request) {
+        if (record.target === 'scratch')
+            return false;
+        const limit = request.maxReplicas ?? DEFAULT_MAX_REPLICAS;
+        const key = this.jobKey(record);
+        if (this.keyLoad(key) < limit) {
+            if (record.waiting !== undefined) {
+                const { waiting: _waiting, ...rest } = record;
+                this.write({ ...rest, updatedAt: this.now() });
+            }
+            return false;
+        }
+        const now = this.now();
+        // A reason change must not restart the wait: use the earliest recorded start, whether it came
+        // from an exhaustion retry or the first start attempt. A job that has never been attempted
+        // starts here: time queued behind the global process cap is not admission waiting.
+        const since = record.waiting?.since
+            ?? this.firstAttemptAt.get(record.jobId)
+            ?? now;
+        const expiresAt = request.pinExpiresAt;
+        const expired = expiresAt !== undefined
+            ? now >= expiresAt - 3_600_000
+            : now - since >= RETRY_WINDOW_MS;
+        if (expired) {
+            void this.failAdmission(record, request);
+            return true;
+        }
+        if (record.waiting?.reason !== 'replica-capacity' || record.waiting.since !== since) {
+            this.write({
+                ...record,
+                updatedAt: now,
+                waiting: { reason: 'replica-capacity', since },
+            });
+        }
+        return true;
+    }
+    async failAdmission(record, request) {
+        this.pending.delete(record.jobId);
+        this.queued = this.queued.filter((entry) => entry !== record.jobId);
+        this.requeue.delete(record.jobId);
+        this.requeueAttempts.delete(record.jobId);
+        this.firstAttemptAt.delete(record.jobId);
+        const now = this.now();
+        const current = this.store.readJob(record.jobId);
+        if (current !== null && !isTerminal(current.state)) {
+            this.write({
+                ...current,
+                state: 'failed',
+                updatedAt: now,
+                endedAt: now,
+                waiting: undefined,
+                error: request.pinExpiresAt !== undefined
+                    ? 'No replica capacity became available before the manifest pin was within one hour of expiring. Start the job again after a slot frees.'
+                    : 'No replica capacity became available within the retry window. Start the job again after a slot frees.',
+            });
+        }
+        await this.releasePin(request);
+        this.log(`job ${record.jobId} waited too long for replica capacity`);
+    }
     async startJob(record, request) {
         if (this.requireLock && !this.store.ownsLock(this.supervisor.instance)) {
             this.stopping = true;
@@ -273,7 +370,10 @@ export class SupervisorCore {
             return;
         }
         const now = this.now();
-        this.write({ ...record, state: 'starting', updatedAt: now });
+        if (!this.firstAttemptAt.has(record.jobId)) {
+            this.firstAttemptAt.set(record.jobId, now);
+        }
+        this.write({ ...record, state: 'starting', updatedAt: now, waiting: undefined });
         let client;
         let handle;
         try {
@@ -316,6 +416,7 @@ export class SupervisorCore {
             });
             // The job now holds its own claim; the preparatory pin has done its job.
             this.requeueAttempts.delete(record.jobId);
+            this.firstAttemptAt.delete(record.jobId);
             await this.releasePin(request, client);
             if (this.requireLock && !this.store.ownsLock(this.supervisor.instance)) {
                 await handle.cancel(2_000).catch(() => { });
@@ -363,7 +464,7 @@ export class SupervisorCore {
                 && !this.stopping
                 && current !== null
                 && !isTerminal(current.state)
-                && attemptAt - request.requestedAt < RETRY_WINDOW_MS) {
+                && attemptAt - (this.firstAttemptAt.get(record.jobId) ?? request.requestedAt) < RETRY_WINDOW_MS) {
                 const attempts = (this.requeueAttempts.get(record.jobId) ?? 0) + 1;
                 this.requeueAttempts.set(record.jobId, attempts);
                 this.requeue.set(record.jobId, {
@@ -378,6 +479,13 @@ export class SupervisorCore {
                     updatedAt: attemptAt,
                     requeueCount: attempts,
                     lastAttemptAt: attemptAt,
+                    waiting: {
+                        reason: 'pool-exhausted',
+                        since: this.firstAttemptAt.get(record.jobId) ?? request.requestedAt,
+                        ...(error instanceof AgentError && error.details.holders !== undefined
+                            ? { holders: error.details.holders }
+                            : {}),
+                    },
                 });
                 // Keep the request and its pin: the job is still pending, not failed.
                 this.pending.set(record.jobId, request);
@@ -387,12 +495,14 @@ export class SupervisorCore {
                 return;
             }
             this.requeueAttempts.delete(record.jobId);
+            this.firstAttemptAt.delete(record.jobId);
             if (current !== null && !isTerminal(current.state)) {
                 this.write({
                     ...current,
                     state: 'failed',
                     updatedAt: attemptAt,
                     endedAt: attemptAt,
+                    waiting: undefined,
                     error: messageOf(error),
                 });
             }
@@ -456,9 +566,10 @@ export class SupervisorCore {
                     this.queued = this.queued.filter((entry) => entry !== jobId);
                     this.requeue.delete(jobId);
                     this.requeueAttempts.delete(jobId);
+                    this.firstAttemptAt.delete(jobId);
                     this.pending.delete(jobId);
                     const now = this.now();
-                    this.write({ ...record, state: 'cancelled', updatedAt: now, endedAt: now });
+                    this.write({ ...record, state: 'cancelled', updatedAt: now, endedAt: now, waiting: undefined });
                     if (request)
                         await this.releasePin(request);
                     this.store.deleteCancel(jobId);
@@ -489,6 +600,7 @@ export class SupervisorCore {
         this.pending.delete(jobId);
         this.requeue.delete(jobId);
         this.requeueAttempts.delete(jobId);
+        this.firstAttemptAt.delete(jobId);
         this.queued = this.queued.filter((entry) => entry !== jobId);
         const record = this.store.readJob(jobId);
         if (record !== null && !isTerminal(record.state)) {
@@ -497,6 +609,7 @@ export class SupervisorCore {
                 state: 'cancelled',
                 updatedAt: this.now(),
                 endedAt: this.now(),
+                waiting: undefined,
             });
         }
         this.store.deleteCancel(jobId);
@@ -518,7 +631,7 @@ export class SupervisorCore {
                 void this.cancelRequeued(jobId, request);
                 continue;
             }
-            if (now - request.requestedAt >= RETRY_WINDOW_MS) {
+            if (now - (this.firstAttemptAt.get(jobId) ?? request.requestedAt) >= RETRY_WINDOW_MS) {
                 void this.failRequeued(jobId, request, state.lastError);
                 continue;
             }
@@ -529,6 +642,7 @@ export class SupervisorCore {
     async failRequeued(jobId, request, error) {
         this.pending.delete(jobId);
         this.requeueAttempts.delete(jobId);
+        this.firstAttemptAt.delete(jobId);
         const record = this.store.readJob(jobId);
         if (record !== null && !isTerminal(record.state)) {
             this.write({
@@ -536,6 +650,7 @@ export class SupervisorCore {
                 state: 'failed',
                 updatedAt: this.now(),
                 endedAt: this.now(),
+                waiting: undefined,
                 error,
             });
         }

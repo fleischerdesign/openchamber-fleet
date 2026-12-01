@@ -52,8 +52,10 @@ pub fn pin_dir(state: &Path) -> PathBuf {
 
 /// Write a blob through a temporary file in the same directory, fsync, then rename. The digest is
 /// verified again on the way in; a blob name can therefore be trusted as its content.
+/// Store one blob. Returns `true` when this call created the blob; an already-present immutable
+/// blob is a no-op. Callers use the flag for advisory growth accounting.
 #[allow(dead_code)]
-pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> {
+pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<bool, String> {
     if !is_digest(digest) {
         return Err(format!("BLOB_CORRUPT invalid digest {digest}"));
     }
@@ -67,7 +69,7 @@ pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> 
     fs::create_dir_all(&directory).map_err(io_message)?;
     let target = blob_path(state, digest);
     if target.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let temporary = directory.join(format!(
         ".tmp-{}-{}",
@@ -80,7 +82,7 @@ pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> 
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).map_err(io_message)?;
     fs::rename(&temporary, &target).map_err(io_message)?;
     sync_parent(&target);
-    Ok(())
+    Ok(true)
 }
 
 /// Publish a manifest. The caller has already ensured that every referenced blob exists; the
@@ -160,10 +162,26 @@ pub fn validate_manifest_blobs(state: &Path, manifest: &Manifest) -> Result<(), 
     Ok(())
 }
 
+/// A held `store.lock` descriptor. Releasing it explicitly matters because a forked child may
+/// inherit the same open file description: `flock` belongs to the description, so closing only
+/// the parent's descriptor leaves the lock held until the child execs or exits.
+#[derive(Debug)]
+pub struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Shared store lock held for the whole lifetime of a sync transaction: GC cannot delete blobs
 /// that a live transaction references while it is still publishing.
-pub fn lock_shared(state: &Path) -> Result<File, String> {
-    fs::create_dir_all(state).map_err(io_message)?;
+pub fn lock_shared(state: &Path) -> Result<StoreLock, String> {
+    if !state.is_dir() {
+        // Never recreate a state directory that a workspace.remove has staged. Opening the lock
+        // file below would otherwise create the parent path.
+        return Err("WORKSPACE_UNMANAGED workspace state is gone".into());
+    }
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -177,7 +195,7 @@ pub fn lock_shared(state: &Path) -> Result<File, String> {
             io::Error::last_os_error()
         ));
     }
-    Ok(file)
+    Ok(StoreLock(file))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +223,11 @@ pub fn pin(state: &Path, manifest_digest: &str, ttl_ms: u64) -> Result<Pin, Stri
         ));
     }
     let _registry = crate::workspace::registry_lock()?;
+    if !state.join("state.json").exists() {
+        // The workspace was removed after the store lock was taken. Do not write its state
+        // directory back into existence.
+        return Err("WORKSPACE_UNMANAGED workspace state is gone".into());
+    }
     let directory = pin_dir(state);
     fs::create_dir_all(&directory).map_err(io_message)?;
     let now = now_ms();
@@ -445,13 +468,29 @@ fn is_old_enough(metadata: &fs::Metadata, now: u64, min_age_ms: u64) -> bool {
 }
 
 pub fn gc(state: &Path, dry_run: bool, min_age_ms: Option<u64>) -> Result<GcReport, String> {
-    fs::create_dir_all(state).map_err(io_message)?;
-    let lock = OpenOptions::new()
+    let skipped = |reason: &str| GcReport {
+        deleted_blobs: 0,
+        deleted_bytes: 0,
+        deleted_manifests: 0,
+        skipped: true,
+        reason: Some(reason.into()),
+    };
+    if !state.is_dir() {
+        // Never recreate a removed workspace's state directory just to run GC.
+        return Ok(skipped("workspace state is gone"));
+    }
+    let lock = match OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(state.join("store.lock"))
-        .map_err(io_message)?;
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(skipped("workspace state is gone"))
+        }
+        Err(error) => return Err(io_message(error)),
+    };
     let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result != 0 {
         return Ok(GcReport {
@@ -462,10 +501,14 @@ pub fn gc(state: &Path, dry_run: bool, min_age_ms: Option<u64>) -> Result<GcRepo
             reason: Some("store is busy with a sync transaction".into()),
         });
     }
+    let _lock = StoreLock(lock);
     let min_age = min_age_ms.unwrap_or(DEFAULT_GC_MIN_AGE_MS);
     let now = now_ms();
     let references = {
         let _registry = crate::workspace::registry_lock()?;
+        if !state.join("state.json").exists() {
+            return Ok(skipped("workspace state is gone"));
+        }
         collect_pins(state, dry_run);
         collect(state)
     };
@@ -568,12 +611,30 @@ mod tests {
     use super::*;
     use crate::model::{sha256_hex, Entry};
 
-    fn temp(name: &str) -> PathBuf {
+    fn temp(name: &str) -> (PathBuf, crate::workspace::TestStateRootGuard) {
         let base =
             std::env::temp_dir().join(format!("fleet-agent-store-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        base
+        // `pin` and `gc` take the workspace registry lock and require a registered workspace;
+        // keep both the lock and the registration out of the real state root.
+        fs::write(
+            base.join("state.json"),
+            serde_json::to_string(&crate::workspace::WorkspaceState {
+                root: "/tmp/store-test-replica".into(),
+                generation: 0,
+                manifest_digest: crate::model::Manifest::empty().digest,
+                policy_digest: None,
+                origin: crate::workspace::Origin::Adopted,
+                ownership: None,
+                policy: None,
+                root_identity: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let guard = crate::workspace::set_test_state_root(base.clone());
+        (base, guard)
     }
 
     fn content(text: &str) -> (Entry, String) {
@@ -603,7 +664,7 @@ mod tests {
 
     #[test]
     fn published_manifest_loads_and_corrupt_is_ignored() {
-        let state = temp("manifest");
+        let (state, _guard) = temp("manifest");
         let (_blob, digest) = publish_one(&state, "hello");
         let manifest = Manifest::from_entries(vec![content("hello").0]).unwrap();
         assert_eq!(load_manifest(&state, &digest).unwrap().digest, digest);
@@ -616,7 +677,7 @@ mod tests {
 
     #[test]
     fn backfill_requires_every_blob() {
-        let state = temp("backfill");
+        let (state, _guard) = temp("backfill");
         let (entry, digest) = content("backfilled");
         let manifest = Manifest::from_entries(vec![entry]).unwrap();
         assert!(backfill(&state, &manifest).is_err());
@@ -629,7 +690,7 @@ mod tests {
 
     #[test]
     fn gc_protects_referenced_blobs_and_manifests() {
-        let state = temp("gc-protect");
+        let (state, _guard) = temp("gc-protect");
         // One referenced manifest through replica 0's state + manifest files.
         let (referenced, referenced_digest) = publish_one(&state, "keep");
         let referenced_manifest = Manifest::from_entries(vec![content("keep").0]).unwrap();
@@ -641,6 +702,10 @@ mod tests {
                 generation: 1,
                 manifest_digest: referenced_manifest.digest.clone(),
                 policy_digest: None,
+                origin: crate::workspace::Origin::Adopted,
+                ownership: None,
+                policy: None,
+                root_identity: None,
             })
             .unwrap(),
         )
@@ -675,7 +740,7 @@ mod tests {
 
     #[test]
     fn gc_protects_journals_and_pins() {
-        let state = temp("gc-journal-pin");
+        let (state, _guard) = temp("gc-journal-pin");
         let (journal_digest, _) = publish_one(&state, "journal");
         let journal_manifest = Manifest::from_entries(vec![content("journal").0]).unwrap();
         let (pinned_digest, _) = publish_one(&state, "pinned");
@@ -716,7 +781,7 @@ mod tests {
 
     #[test]
     fn pin_requires_a_published_manifest() {
-        let state = temp("pin-unpublished");
+        let (state, _guard) = temp("pin-unpublished");
         let manifest = Manifest::from_entries(vec![content("missing").0]).unwrap();
         let error = pin(&state, &manifest.digest, 60_000).unwrap_err();
         assert!(error.starts_with("MANIFEST_MISMATCH"), "{error}");
@@ -724,7 +789,7 @@ mod tests {
 
     #[test]
     fn gc_skips_while_a_sync_holds_the_shared_lock() {
-        let state = temp("gc-lock");
+        let (state, _guard) = temp("gc-lock");
         let shared = lock_shared(&state).unwrap();
         let report = gc(&state, false, Some(0)).unwrap();
         assert!(report.skipped);
@@ -734,8 +799,20 @@ mod tests {
     }
 
     #[test]
+    fn store_writes_do_not_recreate_a_removed_state_directory() {
+        let (state, _guard) = temp("store-removed");
+        fs::remove_dir_all(&state).unwrap();
+        let error = pin(&state, &format!("sha256:{}", "0".repeat(64)), 60_000).unwrap_err();
+        assert!(error.starts_with("WORKSPACE_UNMANAGED"), "{error}");
+        assert!(!state.exists());
+        let report = gc(&state, false, Some(0)).unwrap();
+        assert!(report.skipped);
+        assert!(!state.exists());
+    }
+
+    #[test]
     fn dry_run_reports_without_deleting() {
-        let state = temp("gc-dry");
+        let (state, _guard) = temp("gc-dry");
         let (digest, _) = publish_one(&state, "dry");
         let manifest = Manifest::from_entries(vec![content("dry").0]).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);

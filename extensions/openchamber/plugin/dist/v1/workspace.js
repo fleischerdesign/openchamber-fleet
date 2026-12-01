@@ -3,20 +3,68 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+function compareNames(left, right) {
+    return Buffer.compare(left, right);
+}
+function specialKind(stats) {
+    if (stats.isFIFO())
+        return 'fifo';
+    if (stats.isSocket())
+        return 'socket';
+    if (stats.isCharacterDevice())
+        return 'char-device';
+    if (stats.isBlockDevice())
+        return 'block-device';
+    return undefined;
+}
 export async function scanWorkspace(root, excludes) {
     const entries = [];
     const blobs = new Map();
+    let specialModeCount = 0;
+    const specialModePaths = [];
+    const unrepresentable = [];
     const visit = async (relative) => {
         const directory = relative === '' ? root : path.join(root, relative);
-        const children = await fsp.readdir(directory, { withFileTypes: true });
-        children.sort((left, right) => Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)));
+        // Buffer names keep a non-UTF-8 name addressable: decoding first would turn it into U+FFFD and
+        // the following lstat would fail with ENOENT instead of reporting the entry.
+        const children = await fsp.readdir(directory, { encoding: 'buffer', withFileTypes: true });
+        children.sort((left, right) => compareNames(Buffer.from(left.name), Buffer.from(right.name)));
         for (const child of children) {
-            const childRelative = relative === '' ? child.name : `${relative}/${child.name}`;
+            const rawName = Buffer.from(child.name);
+            const name = rawName.toString('utf8');
+            const rawRelative = relative === ''
+                ? rawName
+                : Buffer.concat([Buffer.from(relative + '/', 'utf8'), rawName]);
+            if (!Buffer.from(name, 'utf8').equals(rawName)) {
+                // Report by bytes and skip: a decoded replacement character is not a path.
+                unrepresentable.push({
+                    path: `hex:${rawRelative.toString('hex')}`,
+                    kind: 'non-utf8',
+                    sortKey: rawRelative,
+                });
+                continue;
+            }
+            const childRelative = relative === '' ? name : `${relative}/${name}`;
             const absolute = path.join(root, childRelative);
             const stats = await fsp.lstat(absolute);
             const isDir = stats.isDirectory();
             if (excludes.matches(childRelative, isDir))
                 continue;
+            // 0o7000 bits are outside the identity mode; a 4755 file is replicated as 0755.
+            if ((stats.mode & 0o7000) !== 0) {
+                specialModeCount += 1;
+                specialModePaths.push(childRelative);
+            }
+            const special = specialKind(stats);
+            if (special) {
+                // Sockets, FIFOs and devices stay out of the manifest; the report makes them visible.
+                unrepresentable.push({
+                    path: childRelative,
+                    kind: special,
+                    sortKey: Buffer.from(childRelative, 'utf8'),
+                });
+                continue;
+            }
             if (stats.isSymbolicLink()) {
                 entries.push({
                     path: childRelative,
@@ -52,10 +100,29 @@ export async function scanWorkspace(root, excludes) {
         }
     };
     await visit('');
-    return { entries, blobs, digest: manifestDigest(entries) };
+    specialModePaths.sort((left, right) => Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8')));
+    unrepresentable.sort((left, right) => Buffer.compare(left.sortKey, right.sortKey));
+    return {
+        entries,
+        blobs,
+        digest: manifestDigest(entries),
+        specialModeCount,
+        source: {
+            entries: entries.length,
+            specialModeBits: {
+                count: specialModePaths.length,
+                sample: specialModePaths.slice(0, 20),
+            },
+            unrepresentable: {
+                count: unrepresentable.length,
+                sample: unrepresentable.slice(0, 20).map(({ path: entryPath, kind }) => ({ path: entryPath, kind })),
+            },
+        },
+    };
 }
+/** Identity mode: permission bits only. Setuid, setgid and sticky are not part of a file's identity. */
 function modeOf(mode) {
-    return (mode & 0o7777).toString(8).padStart(4, '0');
+    return (mode & 0o777).toString(8).padStart(4, '0');
 }
 export function sha256File(file) {
     return new Promise((resolve, reject) => {

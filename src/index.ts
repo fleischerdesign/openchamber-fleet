@@ -34,7 +34,7 @@ export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
 export { AgentClient } from './v1/client.js';
 export type { AgentInfo, CollectOptions } from './v1/client.js';
-export { acquireClaim, processOwner, supportsReplicaPool } from './v1/claim.js';
+export { acquireClaim, processOwner } from './v1/claim.js';
 export type { ClaimOptions, ReplicaClaim } from './v1/claim.js';
 export { AgentError, exitCodeFor } from './v1/errors.js';
 export {
@@ -46,12 +46,15 @@ export {
   fetchArtifact,
   ensureReplica,
   inspectRecovery,
+  listWorkspaces,
   localDigest,
   openWorkspace,
   openWorkspaceUnmanaged,
+  ownershipDigest,
   pinManifest,
   poolStatus,
   recoverWorkspace,
+  removeWorkspace,
   resolveReadReplica,
   startExecCommand,
   status,
@@ -60,6 +63,10 @@ export {
   unpinManifest,
 } from './v1/operations.js';
 export type {
+  AdminWorkspace,
+  AdminWorkspaceList,
+  AdminWorkspaceRemove,
+  AdminWorkspaceReplica,
   ExecHandle,
   ExecOptions,
   ExecProgress,
@@ -69,6 +76,7 @@ export type {
   FetchResult,
   Host,
   MaterializedClaim,
+  OwnershipEntry,
   PinInfo,
   RecoveryInfo,
   ReplicaInfo,
@@ -78,6 +86,7 @@ export type {
   SyncPolicy,
   SyncProgress,
   SyncSummary,
+  SweepSkip,
   WorkspaceInfo,
 } from './v1/operations.js';
 export {

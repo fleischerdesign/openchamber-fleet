@@ -4,12 +4,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AgentClient } from './client.js';
-import { acquireClaim, supportsReplicaPool } from './claim.js';
+import { acquireClaim } from './claim.js';
 import type { ReplicaClaim } from './claim.js';
 import { AgentError } from './errors.js';
+import { compileMatcherAst, parseMatcherAst } from './matcher.js';
+import type { CompiledMatcher, MatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
-import type { Entry } from './workspace.js';
+import type { Entry, SourceReport } from './workspace.js';
 import { spawnTransport, sshTransport } from './transport.js';
+import type { AgentTransport } from './transport.js';
 
 export interface Host {
   readonly ssh: string;
@@ -26,26 +29,61 @@ export interface ConnectOptions {
 const PAGE = 5000;
 const CHANGE_PAGE = 50;
 const MAX_ENTRY_BYTES = 700 * 1024;
+/** Admin calls measure and delete trees synchronously; keep their request timeout above the default. */
+const ADMIN_REQUEST_TIMEOUT_MS = 1_800_000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DEFAULT_EXEC_WAIT_MS = 24 * 60 * 60 * 1000;
 
+/** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
+const REQUIRED_CAPABILITIES = [
+  'workspace.sync@1',
+  'workspace.replicas@1',
+  'workspace.policy@1',
+  'workspace.invariant@1',
+  'exec@1',
+  'artifact@1',
+  'transfer@1',
+] as const;
+
 export async function connectSsh(host: Host, options: ConnectOptions = {}): Promise<AgentClient> {
-  return AgentClient.connect(sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath), {
-    capabilities: ['workspace.sync@1', 'exec@1', 'artifact@1'],
-  });
+  return AgentClient.connect(
+    sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath),
+    { capabilities: [...REQUIRED_CAPABILITIES] },
+  );
 }
 
 /** Test/in-process transport: run the agent binary directly. */
 export function connectProcess(command: string, args: readonly string[] = ['stdio']): Promise<AgentClient> {
-  return AgentClient.connect(spawnTransport(command, args), {
-    capabilities: ['workspace.sync@1', 'exec@1', 'artifact@1'],
-  });
+  return AgentClient.connect(spawnTransport(command, args), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
 
 function requireCapability(client: AgentClient, name: string): void {
   if (client.info.capabilities[name] !== 1) {
     throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update fleet-agent`);
   }
+}
+
+/** Compile excludes through the agent and return the digest it verifies on every transaction. */
+export async function compileMatcherDigest(
+  client: AgentClient,
+  excludes: readonly string[],
+): Promise<string> {
+  return (await compileAgentMatcher(client, excludes)).matcherDigest;
+}
+
+/** The agent is the only exclude compiler; the controller scans with the AST it returned. */
+export async function compileAgentMatcher(
+  client: AgentClient,
+  excludes: readonly string[],
+): Promise<CompiledMatcher> {
+  const compiled = (await client.request('policy.compile', { excludes })) as {
+    ast?: unknown;
+    matcherDigest?: unknown;
+  };
+  if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
+    throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
+  }
+  return { ast: parseMatcherAst(compiled.ast), matcherDigest: compiled.matcherDigest };
 }
 
 function operationId(): string {
@@ -96,7 +134,13 @@ export interface WorkspaceInfo {
   recovery: boolean;
   root?: string;
   state?: 'ABSENT' | 'UNMANAGED' | 'READY' | 'RECOVERY';
+  /** Scratch preflight from `statvfs`; absent for a managed open. */
+  space?: { freeBytes: number; totalBytes: number };
 }
+
+/** A scratch root below this many free bytes is refused before a transfer or job. */
+export const MIN_SCRATCH_FREE_BYTES = 1024 ** 3;
+const SCRATCH_FREE_WARN_RATIO = 0.05;
 
 export interface WorkspaceExpectation {
   readonly root?: string;
@@ -144,15 +188,42 @@ export async function openWorkspaceUnmanaged(
   workspaceId: string,
   root: string,
   signal?: AbortSignal,
+  idleMs?: number,
+  spaceOptions: { readonly refuseLowSpace?: boolean } = {},
 ): Promise<WorkspaceInfo> {
   throwIfAborted(signal);
   const result = (await client.request('workspace.open', {
     workspaceId,
     root,
     unmanaged: true,
+    ...(idleMs === undefined ? {} : { idleMs }),
   })) as WorkspaceInfo;
   throwIfAborted(signal);
+  checkScratchSpace(result.space, spaceOptions);
   return result;
+}
+
+/**
+ * Refuse an obviously full node before a job starts. The agent reports free/total from `statvfs`;
+ * a host that omits the field is not refused here (the write itself still fails honestly).
+ */
+export function checkScratchSpace(
+  space: WorkspaceInfo['space'],
+  options: { readonly refuseLowSpace?: boolean } = {},
+): void {
+  if (space === undefined) return;
+  if (options.refuseLowSpace !== false && space.freeBytes < MIN_SCRATCH_FREE_BYTES) {
+    const free = (space.freeBytes / 1024 ** 3).toFixed(2);
+    throw new AgentError(
+      'DISK_FULL',
+      `the scratch root has ${free} GiB free; at least 1 GiB is required`,
+    );
+  }
+  if (space.totalBytes > 0 && space.freeBytes / space.totalBytes < SCRATCH_FREE_WARN_RATIO) {
+    process.stderr.write(
+      `fleet: warning: the scratch root is ${(100 * space.freeBytes / space.totalBytes).toFixed(1)}% free\n`,
+    );
+  }
 }
 
 export interface WorkspaceProbe {
@@ -164,6 +235,112 @@ export interface WorkspaceProbe {
 }
 
 /** Inspect a workspace without provisioning its root or state. */
+export interface AdminWorkspaceSize {
+  readonly bytes: number;
+  readonly entries: number;
+  readonly complete: boolean;
+}
+
+export interface AdminWorkspaceReplica {
+  readonly replicaId: number;
+  readonly root: string;
+  readonly state: string;
+  readonly origin: string;
+  readonly generation: number;
+  readonly manifestDigest: string;
+  readonly retained?: { code: string; message: string; data?: unknown };
+  readonly size?: AdminWorkspaceSize;
+}
+
+export interface AdminWorkspace {
+  readonly workspaceId: string;
+  readonly root: string | null;
+  readonly kind: 'managed' | 'scratch';
+  readonly origin: string | null;
+  readonly generation: number;
+  readonly manifestDigest: string;
+  readonly state: 'READY' | 'RECOVERY' | 'SYNCING' | 'UNMANAGED' | 'UNREADABLE' | 'RETAINED';
+  readonly retained?: { code: string; message: string; data?: unknown };
+  readonly error?: string;
+  readonly replicas: readonly AdminWorkspaceReplica[];
+  readonly size?: AdminWorkspaceSize;
+}
+
+export interface AdminWorkspaceList {
+  readonly workspaces: readonly AdminWorkspace[];
+}
+
+export interface AdminWorkspaceRemove {
+  readonly workspaceId: string;
+  readonly dryRun: boolean;
+  readonly removed: boolean;
+  readonly rootKept?: boolean;
+  /** Why a created replica-0 root was kept: `unverifiable`, `replaced` or `missing`. */
+  readonly rootIdentity?: string;
+  readonly stateDir?: string;
+  readonly replicas?: readonly { replicaId: number; root: string; state: string; reason?: string }[];
+  /** Derived roots kept as explicit orphans, with the reason removal refused to delete them. */
+  readonly retained?: readonly { replicaId: number; root: string; reason: string }[];
+  readonly deletedBytes?: number;
+  readonly reason?: string;
+  readonly remains?: readonly { path: string; error: string }[];
+}
+
+export async function listWorkspaces(
+  client: AgentClient,
+  options: { readonly includeRetained?: boolean; readonly sizes?: boolean } = {},
+): Promise<AdminWorkspaceList> {
+  return (await client.request('workspace.list', {
+    ...(options.includeRetained === undefined ? {} : { includeRetained: options.includeRetained }),
+    ...(options.sizes === true ? { sizes: true } : {}),
+  })) as AdminWorkspaceList;
+}
+
+export async function removeWorkspace(
+  client: AgentClient,
+  workspaceId: string,
+  root?: string,
+  dryRun = true,
+  expectUnknown = false,
+): Promise<AdminWorkspaceRemove> {
+  return (await client.request('workspace.remove', {
+    workspaceId,
+    ...(root === undefined ? {} : { root }),
+    dryRun,
+    ...(expectUnknown ? { expectUnknown: true } : {}),
+  }, ADMIN_REQUEST_TIMEOUT_MS)) as AdminWorkspaceRemove;
+}
+
+export interface AdminReplicaEvict {
+  readonly workspaceId: string;
+  readonly replicaId: number;
+  readonly dryRun: boolean;
+  /** True only when an apply deleted the replica; a plan never reports it. */
+  readonly evicted: boolean;
+  /** A plan sets this when the apply would evict; an apply never sets it. */
+  readonly wouldEvict?: boolean;
+  readonly root: string;
+  /** `not-owned`, `weak-root-identity`, `root-only` or `unknown` when nothing was evicted. */
+  readonly reason?: string;
+  readonly deletedBytes?: number;
+  readonly remains?: readonly { path: string; error: string }[];
+}
+
+export async function evictReplica(
+  client: AgentClient,
+  workspaceId: string,
+  root: string,
+  replicaId: number,
+  dryRun = true,
+): Promise<AdminReplicaEvict> {
+  return (await client.request('replica.evict', {
+    workspaceId,
+    root,
+    replicaId,
+    dryRun,
+  }, ADMIN_REQUEST_TIMEOUT_MS)) as AdminReplicaEvict;
+}
+
 export async function probeWorkspace(
   client: AgentClient,
   workspaceId: string,
@@ -195,6 +372,36 @@ export async function status(
   return { generation: 0, manifestDigest: '', recovery: false, state: probe.state };
 }
 
+/** One foreign path a plan would delete or overwrite. */
+export interface OwnershipEntry {
+  readonly path: string;
+  readonly type: string;
+  readonly action: 'delete' | 'overwrite';
+}
+
+export interface SweepSkip {
+  readonly path: string;
+  readonly reason: 'changed' | 'enotempty' | 'eacces' | 'mount' | 'content' | 'type-conflict' | 'recoverable';
+}
+
+/**
+ * Canonical ownership digest: SHA-256 over `action\0type\0path\n`, sorted by path bytes.
+ * It is the value a grant binds and the agent recomputes before applying.
+ */
+export function ownershipDigest(entries: readonly OwnershipEntry[]): string {
+  const sorted = [...entries].sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path)));
+  const hash = crypto.createHash('sha256');
+  for (const entry of sorted) {
+    hash.update(entry.action);
+    hash.update('\0');
+    hash.update(entry.type);
+    hash.update('\0');
+    hash.update(entry.path);
+    hash.update('\n');
+  }
+  return `sha256:${hash.digest('hex')}`;
+}
+
 export interface SyncOptions {
   readonly workspaceId: string;
   /** Local canonical directory that is scanned and uploaded. */
@@ -204,6 +411,12 @@ export interface SyncOptions {
   readonly excludes: string[];
   readonly mode: 'plan' | 'apply';
   readonly adopt?: boolean;
+  /** Apply the plan's ownership set with a durable grant. Never implied. */
+  readonly grantOwnership?: boolean;
+  /** Preferred replica for an owned claim. */
+  readonly preferReplica?: number;
+  /** Explicit acceptance of an unverifiable root; sets the preferred replica. */
+  readonly acceptRoot?: { readonly replicaId: number; readonly consentDigest: string };
   /** Existing claim; when set, sync neither opens nor claims/releases the workspace. */
   readonly claim?: ReplicaClaim;
   /** Affinity key used when selecting a preview replica or acquiring a claim. */
@@ -231,12 +444,18 @@ export function syncPlanToken(input: {
   root: string;
   excludes: readonly string[];
   desiredManifestDigest: string;
+  /** Agent-compiled exclude AST digest. */
+  matcherDigest: string;
+  /** Digest of the foreign ownership set seen by the plan. */
+  foreignDigest?: string;
 }): string {
   const value = JSON.stringify({
     workspaceId: input.workspaceId,
     hostIdentity: input.hostIdentity ?? '',
     root: input.root,
     excludes: [...new Set(input.excludes)].sort(),
+    matcherDigest: input.matcherDigest ?? '',
+    foreignDigest: input.foreignDigest ?? '',
     desiredManifestDigest: input.desiredManifestDigest,
   });
   return `fleet-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
@@ -251,6 +470,18 @@ export interface SyncProgress {
   readonly digest?: string;
 }
 
+export interface PlanMetrics {
+  readonly bytes: { desired: number; changed: number; needed: number };
+  readonly topPrefixes: readonly {
+    prefix: string;
+    entries: number;
+    bytes: number;
+    neededBytes: number;
+  }[];
+  /** Desired paths a lifted exclusion exposes; null without a committed policy. */
+  readonly exposed: number | null;
+}
+
 export interface SyncSummary {
   readonly planDigest: string;
   readonly planToken?: string;
@@ -260,6 +491,15 @@ export interface SyncSummary {
   readonly manifestDigest?: string;
   readonly replicaId?: number;
   readonly mode?: 'noop' | 'known' | 'entries';
+  /** Foreign paths the plan would delete or overwrite. */
+  readonly foreign: OwnershipEntry[];
+  readonly foreignDigest?: string;
+  readonly ownershipRequired: boolean;
+  readonly sweepSkipped?: SweepSkip[];
+  /** Response-only sizes and top prefixes; not part of the plan digest or plan token. */
+  readonly metrics?: PlanMetrics;
+  /** Report-only scan facts: special file/mode bits and paths the manifest cannot represent. */
+  readonly source: SourceReport;
 }
 
 export interface ReplicaInfo {
@@ -272,7 +512,27 @@ export interface ReplicaInfo {
   readonly lastOwner?: string;
   readonly lastUsedAt: number;
   readonly journalPhase?: string;
+  readonly recovery?: {
+    readonly code: string;
+    readonly message: string;
+    readonly data?: unknown;
+  };
+  /** Why idle eviction would refuse this derived replica. */
+  readonly evictionHold?: 'weak-root-identity' | 'not-owned';
   readonly entries: number;
+  /** Advisory store growth from the last 20 workspace commits, per replica. */
+  readonly growth?: {
+    readonly runs: number;
+    readonly medianStoreBytes: number;
+    readonly maxStoreBytes: number;
+    readonly lastDesiredBytes: number;
+  };
+  /** Advisory free-space capacity; never a replica counter. */
+  readonly capacity?: {
+    readonly storeFreeBytes: number;
+    readonly rootFreeBytes: number;
+    readonly estimatedRuns?: number;
+  };
 }
 
 export interface ReplicaPoolInfo {
@@ -298,7 +558,7 @@ export interface PinInfo {
 async function fetchPlanPages(
   client: AgentClient,
   txnId: string,
-  kind: 'changes' | 'needed',
+  kind: 'changes' | 'needed' | 'foreign',
   signal?: AbortSignal,
   claimParams: Record<string, string> = {},
 ): Promise<unknown[]> {
@@ -326,7 +586,7 @@ async function fetchPlanPages(
 async function fetchPreviewPages(
   client: AgentClient,
   txnId: string,
-  kind: 'changes' | 'needed',
+  kind: 'changes' | 'needed' | 'foreign',
   signal?: AbortSignal,
 ): Promise<unknown[]> {
   const items: unknown[] = [];
@@ -367,17 +627,12 @@ function entryBatches(entries: readonly { path: string }[]): { entries: readonly
   return batches;
 }
 
-function beginClaimParams(claim: ReplicaClaim): Record<string, string> {
-  return claim.legacy ? { leaseId: claim.id } : { claimId: claim.id };
-}
-
 function claimTransactionParams(claim: ReplicaClaim): Record<string, string> {
-  // Old agents never saw a claim id on these calls; keep their wire shape.
-  return claim.legacy ? {} : { claimId: claim.id };
+  return { claimId: claim.id };
 }
 
 function claimTokenParams(claim: ReplicaClaim): Record<string, string> {
-  return claim.legacy ? { leaseId: claim.id } : { claimId: claim.id };
+  return { claimId: claim.id };
 }
 
 function byLastUsed(left: ReplicaInfo, right: ReplicaInfo): number {
@@ -389,7 +644,6 @@ async function previewReplicaId(
   options: SyncOptions,
   desiredManifestDigest: string,
 ): Promise<number | undefined> {
-  if (!supportsReplicaPool(client)) return undefined;
   try {
     // `replica.list` is scoped to an opened workspace. A read-only open loads the
     // snapshot without provisioning, so a plan can see affinity replicas.
@@ -417,20 +671,44 @@ async function previewReplicaId(
   }
 }
 
+/**
+ * Synchronize a source tree to a replica.
+ *
+ * The agent is the only exclude compiler: `policy.compile` returns the AST the controller scans
+ * with (`src/v1/matcher.ts`) and the digest the agent verifies on every transaction.
+ */
 export async function syncWorkspace(
   client: AgentClient,
-  matcher: { matches(relPath: string, isDir: boolean): boolean },
   options: SyncOptions,
 ): Promise<SyncSummary> {
-  if (options.mode === 'plan' && options.adopt === true) {
-    throw new AgentError('INVALID_REQUEST', 'adopt is only valid with mode=apply');
+  if (options.mode === 'plan' && options.grantOwnership === true) {
+    throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
+  }
+  if (
+    options.acceptRoot !== undefined
+    && (options.mode !== 'apply' || options.planToken !== undefined)
+  ) {
+    throw new AgentError(
+      'INVALID_REQUEST',
+      're-accept the root first, then plan and apply; acceptRoot cannot be combined with a plan or planToken',
+    );
+  }
+  if (
+    options.acceptRoot !== undefined
+    && options.preferReplica !== undefined
+    && options.preferReplica !== options.acceptRoot.replicaId
+  ) {
+    throw new AgentError('INVALID_REQUEST', 'acceptRoot and preferReplica name different replicas');
   }
   if (options.unmanaged === true) {
     throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
   }
   throwIfAborted(options.signal);
+  const agentMatcher = await compileAgentMatcher(client, options.excludes);
+  const activeMatcher = compileMatcherAst(agentMatcher.ast);
+  const matcherDigest = agentMatcher.matcherDigest;
   await report(options.onProgress, { phase: 'scanning' });
-  const scanned = await scanWorkspace(options.source, matcher);
+  const scanned = await scanWorkspace(options.source, activeMatcher);
   throwIfAborted(options.signal);
   await report(options.onProgress, { phase: 'scanning', entries: scanned.entries.length });
   const blobs = new Map<string, { file: string; size: number }>();
@@ -439,24 +717,32 @@ export async function syncWorkspace(
       blobs.set(entry.digest, { file: path.join(options.source, entry.path), size: entry.size });
     }
   }
-  const policy = { excludes: options.excludes, preserve: [], deleteManaged: true };
+  const policy = { excludes: options.excludes };
   const desiredManifestDigest = scanned.digest;
-  const planToken = syncPlanToken({
+  const tokenInput = (foreignDigest: string | undefined): Parameters<typeof syncPlanToken>[0] => ({
     workspaceId: options.workspaceId,
     ...(options.hostIdentity === undefined ? {} : { hostIdentity: options.hostIdentity }),
     root: options.root,
     excludes: options.excludes,
+    matcherDigest,
+    ...(foreignDigest === undefined ? {} : { foreignDigest }),
     desiredManifestDigest,
   });
+  const basePlanToken = syncPlanToken(tokenInput(undefined));
 
   // A plan is a read-only preview of the affinity replica. It may inspect an
   // absent replica, never creates state or a journal, and cannot be turned into
-  // an apply by a background caller.
+  // an apply by a background caller. An adopt preview scans an unmanaged root
+  // read-only so the plan shows M0 minus M_new.
   const preview = async (): Promise<{
     planDigest: string;
     changes: { action: string; path: string }[];
     needed: string[];
+    foreign: OwnershipEntry[];
+    foreignDigest?: string;
+    ownershipRequired: boolean;
     replicaId?: number;
+    metrics?: PlanMetrics;
   }> => {
     requireCapability(client, 'workspace.preview');
     const replicaId = await previewReplicaId(client, options, desiredManifestDigest);
@@ -466,11 +752,13 @@ export async function syncWorkspace(
         workspaceId: options.workspaceId,
         root: options.root,
         policy,
+        matcherDigest,
         ...(replicaId === undefined ? {} : { replicaId }),
+        ...(options.adopt === true ? { adopt: true } : {}),
       })) as {
         txnId: string;
         generation: number;
-        state: 'READY' | 'ABSENT';
+        state: 'READY' | 'ABSENT' | 'UNMANAGED';
         root: string;
         manifestDigest: string;
         replicaId?: number;
@@ -489,13 +777,22 @@ export async function syncWorkspace(
         planDigest: string;
         changes: number;
         needed: number;
+        foreign?: number;
+        foreignDigest?: string;
+        ownershipRequired?: boolean;
+        metrics?: PlanMetrics;
       };
       const changes = (await fetchPreviewPages(client, txnId, 'changes', options.signal)) as { action: string; path: string }[];
       const needed = (await fetchPreviewPages(client, txnId, 'needed', options.signal)) as string[];
+      const foreign = (await fetchPreviewPages(client, txnId, 'foreign', options.signal)) as OwnershipEntry[];
       return {
         planDigest: plan.planDigest,
         changes,
         needed,
+        foreign,
+        ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
+        ownershipRequired: plan.ownershipRequired === true,
+        ...(plan.metrics === undefined ? {} : { metrics: plan.metrics }),
         replicaId: begin.replicaId ?? replicaId ?? 0,
       };
     } finally {
@@ -507,6 +804,7 @@ export async function syncWorkspace(
 
   if (options.mode === 'plan') {
     const result = await preview();
+    const planToken = syncPlanToken(tokenInput(result.foreignDigest));
     await report(options.onProgress, {
       phase: 'done',
       changes: result.changes.length,
@@ -517,36 +815,51 @@ export async function syncWorkspace(
       planToken,
       changes: result.changes,
       needed: result.needed,
+      foreign: result.foreign,
+      ...(result.foreignDigest === undefined ? {} : { foreignDigest: result.foreignDigest }),
+      ownershipRequired: result.ownershipRequired,
+      ...(result.metrics === undefined ? {} : { metrics: result.metrics }),
       ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
+      source: scanned.source,
     };
   }
 
   // A stale approval is rejected before any workspace.open or claim can provision
-  // or adopt anything. The token binds the desired state, so it is replica-independent.
-  if (options.planToken !== undefined && options.planToken !== planToken) {
-    throw new AgentError('PLAN_STALE', 'the local source or policy changed since it was approved; plan again');
+  // or adopt anything. An invariant plan token also binds the foreign ownership
+  // set, which needs a read-only preview to learn.
+  let approvedToken = basePlanToken;
+  let approvedForeignDigest: string | undefined;
+  if (options.planToken !== undefined) {
+    const previewed = await preview();
+    approvedForeignDigest = previewed.foreignDigest;
+    approvedToken = syncPlanToken(tokenInput(approvedForeignDigest));
+    if (options.planToken !== approvedToken) {
+      throw new AgentError('PLAN_STALE', 'the local source or policy changed since it was approved; plan again');
+    }
   }
 
-  const poolAgent = supportsReplicaPool(client);
   let claim = options.claim;
   let ownClaim = false;
   if (claim === undefined) {
     await report(options.onProgress, { phase: 'opening' });
-    const workspace = await openWorkspace(client, options.workspaceId, options.root, options.adopt === true, options.signal);
-    // The legacy agent keeps the old recovery gate. Replica-pool agents skip a
-    // stale c0 during claim selection, so derived replicas remain usable.
-    if (!poolAgent && workspace.recovery) {
-      throw new AgentError('RECOVERY_REQUIRED', 'workspace has an unfinished transaction; inspect it with fleet recover', true);
-    }
+    await openWorkspace(client, options.workspaceId, options.root, options.adopt === true, options.signal);
     throwIfAborted(options.signal);
     claim = await acquireClaim(client, {
       workspaceId: options.workspaceId,
       root: options.root,
       ...(options.owner === undefined ? {} : { owner: options.owner }),
+      ...(options.acceptRoot === undefined
+        ? options.preferReplica === undefined
+          ? {}
+          : { prefer: options.preferReplica }
+        : { prefer: options.acceptRoot.replicaId }),
+      ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
       operationId: operationId(),
       desiredManifestDigest,
       ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+      matcherDigest,
+      excludes: options.excludes,
       signal: options.signal,
     });
     ownClaim = true;
@@ -586,10 +899,11 @@ export async function syncWorkspace(
     throwIfAborted(options.signal);
     beginPromise = client.request('sync.begin', {
       workspaceId: options.workspaceId,
-      ...beginClaimParams(activeClaim),
+      claimId: activeClaim.id,
       baseGeneration: activeClaim.generation,
-      policy: { excludes: options.excludes, preserve: [], deleteManaged: true },
-      ...(activeClaim.legacy ? {} : { desiredManifestDigest }),
+      policy: { excludes: options.excludes },
+      matcherDigest,
+      desiredManifestDigest,
     }) as Promise<{ txnId?: string; mode?: string; generation?: number; manifestDigest?: string }>;
     const begin = await beginPromise;
     beginPromise = undefined;
@@ -600,13 +914,16 @@ export async function syncWorkspace(
       activeClaim.markSynced(generation, manifestDigest);
       return {
         planDigest: '',
-        planToken,
+        planToken: options.planToken ?? approvedToken,
         changes: [],
         needed: [],
+        foreign: [],
+        ownershipRequired: false,
         generation,
         manifestDigest,
         replicaId: activeClaim.replicaId,
         mode: 'noop',
+        source: scanned.source,
       };
     }
     if (begin.txnId === undefined) {
@@ -637,10 +954,23 @@ export async function syncWorkspace(
       planDigest: string;
       changes: number;
       needed: number;
+      foreign?: number;
+      foreignDigest?: string;
+      ownershipRequired?: boolean;
+      metrics?: PlanMetrics;
     };
     const transactionClaim = claimTransactionParams(activeClaim);
     const changes = (await fetchPlanPages(client, txnId, 'changes', options.signal, transactionClaim)) as { action: string; path: string }[];
     const needed = (await fetchPlanPages(client, txnId, 'needed', options.signal, transactionClaim)) as string[];
+    const foreign = (await fetchPlanPages(client, txnId, 'foreign', options.signal, transactionClaim)) as OwnershipEntry[];
+    const planToken = syncPlanToken(tokenInput(plan.foreignDigest));
+    if (options.planToken !== undefined) {
+      // The preview and the claimed replica may differ. A changed foreign set invalidates the
+      // approval before any blob is uploaded.
+      if (plan.foreignDigest !== approvedForeignDigest || planToken !== options.planToken) {
+        throw new AgentError('PLAN_STALE', 'the ownership set changed since it was approved; plan again');
+      }
+    }
     await report(options.onProgress, {
       phase: 'planning',
       changes: changes.length,
@@ -674,13 +1004,18 @@ export async function syncWorkspace(
     }
 
     await report(options.onProgress, { phase: 'committing', digest: plan.planDigest });
+    const grant = options.grantOwnership === true && plan.foreignDigest !== undefined
+      ? { matcherDigest, foreignDigest: plan.foreignDigest }
+      : undefined;
     const committed = (await client.request('sync.commit', {
       txnId,
       ...claimTokenParams(activeClaim),
       planDigest: plan.planDigest,
+      ...(grant === undefined ? {} : { ownership: grant }),
     }, 1_800_000)) as {
       generation: number;
       manifestDigest: string;
+      sweepSkipped?: SweepSkip[];
     };
     txnId = undefined;
     activeClaim.markSynced(committed.generation, committed.manifestDigest);
@@ -695,10 +1030,16 @@ export async function syncWorkspace(
       planToken,
       changes,
       needed,
+      foreign,
+      ...(plan.foreignDigest === undefined ? {} : { foreignDigest: plan.foreignDigest }),
+      ownershipRequired: plan.ownershipRequired === true,
+      ...(plan.metrics === undefined ? {} : { metrics: plan.metrics }),
+      ...(committed.sweepSkipped === undefined ? {} : { sweepSkipped: committed.sweepSkipped }),
       generation: committed.generation,
       manifestDigest: committed.manifestDigest,
       replicaId: activeClaim.replicaId,
       mode: mode === 'known' ? 'known' : 'entries',
+      source: scanned.source,
     };
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
@@ -717,8 +1058,6 @@ export async function syncWorkspace(
 
 export interface SyncPolicy {
   readonly excludes: readonly string[];
-  readonly preserve: readonly string[];
-  readonly deleteManaged: boolean;
 }
 
 export interface MaterializedClaim {
@@ -734,11 +1073,8 @@ export async function ensureReplica(
   client: AgentClient,
   claim: ReplicaClaim,
   desiredManifestDigest: string,
-  policy: SyncPolicy = { excludes: [], preserve: [], deleteManaged: true },
+  policy: SyncPolicy = { excludes: [] },
 ): Promise<MaterializedClaim> {
-  if (claim.legacy) {
-    throw new AgentError('INVALID_REQUEST', 'ensureReplica requires a replica-pool claim');
-  }
   let txnId: string | undefined;
   try {
     const begin = (await client.request('sync.begin', {
@@ -747,6 +1083,7 @@ export async function ensureReplica(
       desiredManifestDigest,
       policy,
       verifyOnly: true,
+      matcherDigest: claim.matcherDigest,
     })) as {
       txnId?: string;
       mode?: 'noop' | 'known' | 'entries';
@@ -791,14 +1128,13 @@ export async function ensureReplica(
   }
 }
 
-/** Read the replica pool, or null when the agent predates `workspace.replicas`. */
+/** Read the replica pool. */
 export async function poolStatus(
   client: AgentClient,
   workspaceId: string,
   root?: string,
   signal?: AbortSignal,
 ): Promise<ReplicaPoolInfo | null> {
-  if (!supportsReplicaPool(client)) return null;
   throwIfAborted(signal);
   const result = (await client.request('replica.list', {
     workspaceId,
@@ -859,6 +1195,16 @@ export async function unpinManifest(
   return result.released === true;
 }
 
+/** A replica the agent retains from wiping, claiming or eviction and a human must resolve. */
+export interface BlockedReplica {
+  readonly replicaId: number;
+  readonly root: string;
+  readonly statePath?: string;
+  readonly code: string;
+  readonly message: string;
+  readonly data?: unknown;
+}
+
 export interface RecoveryInfo {
   readonly state: 'READY' | 'RECOVERY';
   readonly txnId?: string;
@@ -868,6 +1214,32 @@ export interface RecoveryInfo {
   readonly generation?: number;
   readonly manifestDigest?: string;
   readonly recovered?: boolean;
+  /** Every replica a human must resolve, replica 0 included. Live and self-healing journals are not blocked. */
+  readonly blocked?: readonly BlockedReplica[];
+}
+
+/** Read the pool's human-blocked replicas. A pool read is advisory here and never fails recovery. */
+async function blockedReplicas(
+  client: AgentClient,
+  workspaceId: string,
+  root: string | undefined,
+  signal?: AbortSignal,
+): Promise<BlockedReplica[]> {
+  try {
+    const pool = await poolStatus(client, workspaceId, root, signal);
+    return (pool?.replicas ?? [])
+      .filter((replica) => replica.recovery !== undefined)
+      .map((replica) => ({
+        replicaId: replica.replicaId,
+        root: replica.root,
+        code: replica.recovery?.code ?? 'RECOVERY_REQUIRED',
+        message: replica.recovery?.message ?? 'the replica needs recovery',
+        ...(replica.recovery?.data === undefined ? {} : { data: replica.recovery.data }),
+      }));
+  } catch {
+    // An older agent or an absent workspace has no pool to report; the replica-0 status stands.
+    return [];
+  }
 }
 
 export async function inspectRecovery(
@@ -879,8 +1251,13 @@ export async function inspectRecovery(
   // The agent reads the journal for this root directly; a read must never
   // provision a missing state directory.
   const result = (await client.request('sync.inspect', { workspaceId, root })) as RecoveryInfo;
+  const blocked = await blockedReplicas(client, workspaceId, root, signal);
   throwIfAborted(signal);
-  return result;
+  return {
+    ...result,
+    state: result.state === 'READY' && blocked.length > 0 ? 'RECOVERY' : result.state,
+    blocked,
+  };
 }
 
 export async function recoverWorkspace(
@@ -889,10 +1266,22 @@ export async function recoverWorkspace(
   root: string,
   mode: 'recover' | 'abort' = 'recover',
   signal?: AbortSignal,
+  acceptRoot?: string,
 ): Promise<RecoveryInfo> {
   const inspected = await inspectRecovery(client, workspaceId, root, signal);
   if (inspected.state === 'READY') return inspected;
-  if (!inspected.txnId) throw new AgentError('OPERATION_UNKNOWN', 'recovery state has no transaction id');
+  if (!inspected.txnId) {
+    if (acceptRoot !== undefined) {
+      throw new AgentError(
+        'INVALID_REQUEST',
+        `replica 0 has no journal to recover; re-accept the root with fleet sync --apply --accept-root 0:${acceptRoot}`,
+      );
+    }
+    // A derived replica can be blocked while replica 0 has no orphan journal. There is nothing
+    // for `fleet recover` to resume, but the workspace is not READY and the cause is reported.
+    if ((inspected.blocked?.length ?? 0) > 0) return inspected;
+    throw new AgentError('OPERATION_UNKNOWN', 'recovery state has no transaction id');
+  }
   throwIfAborted(signal);
   await openWorkspace(client, workspaceId, root, false, signal);
   const operation = operationId();
@@ -902,20 +1291,27 @@ export async function recoverWorkspace(
     ttlMs: 600_000,
     recovery: true,
     txnId: inspected.txnId,
+    ...(acceptRoot === undefined ? {} : { acceptRoot: { consentDigest: acceptRoot } }),
   })) as { leaseId: string };
   const lease = leaseInfo.leaseId;
   try {
     if (mode === 'abort') {
       await client.request('sync.abort', { txnId: inspected.txnId, leaseId: lease });
-      const current = await status(client, workspaceId, root, signal);
-      return { ...inspected, recovered: true, generation: current.generation, manifestDigest: current.manifestDigest, state: 'READY' };
+      const after = await inspectRecovery(client, workspaceId, root, signal);
+      return { ...after, recovered: true };
     }
     const resumed = (await client.request('sync.recover', { txnId: inspected.txnId, leaseId: lease }, 1_800_000)) as {
       generation: number;
       manifestDigest: string;
     };
     throwIfAborted(signal);
-    return { ...inspected, recovered: true, state: 'READY', generation: resumed.generation, manifestDigest: resumed.manifestDigest };
+    const after = await inspectRecovery(client, workspaceId, root, signal);
+    return {
+      ...after,
+      recovered: true,
+      generation: resumed.generation,
+      manifestDigest: resumed.manifestDigest,
+    };
   } finally {
     try { await client.request('workspace.release', { leaseId: lease }); } catch { /* connection gone */ }
   }
@@ -1003,7 +1399,6 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
   await report(options.onProgress, {
     phase: 'starting', stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
   });
-  const poolAgent = supportsReplicaPool(client);
   const suppliedClaim = options.claim !== undefined;
   let claim = options.claim;
   let ownClaim = false;
@@ -1011,11 +1406,14 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
   let materialized: MaterializedClaim | undefined;
   try {
     if (claim === undefined) {
-      if (options.unmanaged === true && poolAgent) {
+      if (options.unmanaged === true) {
         await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
         unmanaged = true;
       } else {
         await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
+        // Every claim carries one compiled matcher and excludes only.
+        const excludes = options.syncPolicy?.excludes ?? [];
+        const matcherDigest = await compileMatcherDigest(client, excludes);
         claim = await acquireClaim(client, {
           workspaceId: options.workspaceId,
           root: options.root,
@@ -1024,6 +1422,8 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
           ...(options.expectedManifestDigest === undefined ? {} : { desiredManifestDigest: options.expectedManifestDigest }),
           ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
           ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+          matcherDigest,
+          excludes,
           // Without a prepared manifest a new derived replica would be an empty tree, never the
           // caller's workspace. Only a prepared expected manifest may create one.
           createDerived: options.createDerived ?? options.expectedManifestDigest !== undefined,
@@ -1036,11 +1436,10 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
     const activeClaim = claim;
     const desiredDigest = options.expectedManifestDigest ?? activeClaim?.manifestDigest ?? '';
     const mustMaterialize = activeClaim !== undefined
-      && !activeClaim.legacy
       && (
         options.syncPolicy !== undefined
           // A supplied policy applies on every materialization, even when this is the same
-          // replica and the digests already match. An empty legacy manifest cannot be sent to
+          // replica and the digests already match. An empty manifest cannot be sent to
           // sync.begin; a never-synced workspace must still execute on its empty root.
           ? isManifestDigest(desiredDigest)
           : (
@@ -1054,7 +1453,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
         client,
         activeClaim,
         desiredDigest,
-        options.syncPolicy ?? { excludes: [], preserve: [], deleteManaged: true },
+        options.syncPolicy ?? { excludes: [] },
       );
     }
     if (options.assertOwnership !== undefined && !options.assertOwnership()) {
@@ -1069,20 +1468,15 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       timeoutMs: options.timeoutMs,
     };
     if (activeClaim !== undefined) {
-      if (activeClaim.legacy) {
-        startParams.leaseId = activeClaim.id;
-        startParams.expectedGeneration = options.expectedGeneration ?? activeClaim.generation;
-      } else {
-        startParams.claimId = activeClaim.id;
-        const expectedManifest =
-          materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
-        if (expectedManifest !== '') startParams.expectedManifestDigest = expectedManifest;
-        // A self-owned claim may have materialized a different replica; the claim's
-        // generation is the one exec.start must compare against.
-        startParams.expectedGeneration = suppliedClaim
-          ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
-          : materialized?.generation ?? activeClaim.generation;
-      }
+      startParams.claimId = activeClaim.id;
+      const expectedManifest =
+        materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;
+      if (expectedManifest !== '') startParams.expectedManifestDigest = expectedManifest;
+      // A self-owned claim may have materialized a different replica; the claim's
+      // generation is the one exec.start must compare against.
+      startParams.expectedGeneration = suppliedClaim
+        ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
+        : materialized?.generation ?? activeClaim.generation;
     } else if (!unmanaged && options.expectedGeneration !== undefined) {
       startParams.expectedGeneration = options.expectedGeneration;
     }
@@ -1384,8 +1778,7 @@ export async function uploadFile(client: AgentClient, options: UploadOptions): P
     throwIfAborted(options.signal);
     await report(options.onProgress, { phase: 'opening', bytes: 0 });
     // An upload is a write: scratch has no sync lifecycle and no managed state.
-    // Pool agents register it unmanaged; old agents keep the managed-open path.
-    if (options.unmanaged === true && supportsReplicaPool(client)) {
+    if (options.unmanaged === true) {
       await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
     } else {
       await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
@@ -1425,12 +1818,6 @@ export async function resolveReadReplica(
   if (replicaId !== undefined && (!Number.isInteger(replicaId) || replicaId < 0)) {
     throw new AgentError('INVALID_REQUEST', `replicaId must be a non-negative integer, got ${String(replicaId)}`);
   }
-  if (!supportsReplicaPool(client)) {
-    if (replicaId !== undefined && replicaId !== 0) {
-      throw new AgentError('REPLICA_UNKNOWN', `this agent has only replica 0, not replica ${replicaId}`);
-    }
-    return 0;
-  }
   // An explicit id still needs the workspace registered on this connection; open read-only is
   // non-provisioning and does not gate on replica 0 being READY.
   const probe = await probeWorkspace(client, workspaceId, root, signal);
@@ -1442,8 +1829,7 @@ export async function resolveReadReplica(
   await openWorkspaceReadOnly(client, workspaceId, root, signal);
   if (replicaId !== undefined) return replicaId;
   const pool = await poolStatus(client, workspaceId, root, signal);
-  if (pool === null) return 0;
-  if (pool.replicas.length === 1) return pool.replicas[0]!.replicaId;
+  if (pool === null || pool.replicas.length === 1) return pool?.replicas[0]?.replicaId ?? 0;
   const summaries = pool.replicas.map((replica) => ({
     replicaId: replica.replicaId,
     state: replica.state,
@@ -1480,11 +1866,9 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
   if (fs.existsSync(target) && options.overwrite !== true) {
     throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
   }
-  const unmanaged = options.unmanaged === true && supportsReplicaPool(client);
+  const unmanaged = options.unmanaged === true;
   let replicaId: number | undefined;
-  if (unmanaged) {
-    // Scratch has no managed replica and no readiness gate.
-  } else if (supportsReplicaPool(client)) {
+  if (!unmanaged) {
     // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
     replicaId = await resolveReadReplica(
       client,
@@ -1493,29 +1877,16 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
       options.replicaId,
       options.signal,
     );
-  } else {
-    replicaId = await resolveReadReplica(
-      client,
-      options.workspaceId,
-      options.root,
-      options.replicaId,
-      options.signal,
-    );
-    const probe = await probeWorkspace(client, options.workspaceId, options.root, options.signal);
-    if (probe.state !== 'READY') {
-      throw new AgentError('WORKSPACE_ABSENT', 'the source workspace does not exist on this host yet', false, {
-        state: probe.state,
-      });
-    }
   }
   if (options.expectedParentDev !== undefined
     && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
     throw new AgentError('PATH_UNSAFE', `download parent changed after permission check: ${parentPath}`);
   }
   if (unmanaged) {
-    await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
-  } else if (!supportsReplicaPool(client)) {
-    await openWorkspaceReadOnly(client, options.workspaceId, options.root, options.signal);
+    // A full node must still be able to deliver results; keep the warning, skip the refusal.
+    await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal, undefined, {
+      refuseLowSpace: false,
+    });
   }
   const parent = path.dirname(target);
   const temporary = path.join(

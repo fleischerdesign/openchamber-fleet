@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, test } from 'node:test';
 import { hostViews, selectHost } from '../../dist/hosts.js';
 import { runWorkspace, syncForRun, syncOnlyState } from '../../dist/run.js';
@@ -7,7 +10,7 @@ import { AgentError } from '../../dist/v1/errors.js';
 function workspace() {
   return {
     name: 'project',
-    dir: '/local/project',
+    dir: fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-run-')),
     file: '/config/project.json',
     hosts: {
       a: { alias: 'a', ssh: 'u@a', port: 22, root: '/replica/a', tags: ['linux', 'gpu'] },
@@ -16,7 +19,23 @@ function workspace() {
     excludes: ['.git'],
     env: {},
     shell: 'bash',
-    excludeMatcher: { matches: () => false },
+  };
+}
+
+
+function fakeClient() {
+  return {
+    info: { capabilities: { 'workspace.replicas': 1, 'workspace.policy': 1, 'workspace.invariant': 1, 'workspace.preview': 1 } },
+    request: async (method) => {
+      if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
+      if (method === 'workspace.open') return { generation: 0, manifestDigest: 'sha256:x', recovery: false };
+      if (method === 'replica.claim') return {
+        claimId: 'claim-run', replicaId: 0, root: '/replica/a', generation: 0,
+        manifestDigest: 'sha256:x', matcherDigest: `sha256:${'0'.repeat(64)}`,
+      };
+      if (method === 'replica.release') return { released: true };
+      throw new Error(`unexpected ${method}`);
+    },
   };
 }
 
@@ -68,7 +87,7 @@ describe('agent-first run', () => {
   test('auto-syncs and runs in one operation', async () => {
     const calls = [];
     const ops = {
-      sync: async (_client, _matcher, options) => {
+      sync: async (_client, options) => {
         calls.push(['sync', options.mode]);
         return syncSummary(2);
       },
@@ -77,7 +96,7 @@ describe('agent-first run', () => {
         return execResult();
       },
     };
-    const result = await runWorkspace(null, workspace(), workspace().hosts.a, {
+    const result = await runWorkspace(fakeClient(), workspace(), workspace().hosts.a, {
       argv: ['echo', 'hi'],
     }, ops);
     assert.deepEqual(calls, [['sync', 'apply'], ['exec', ['echo', 'hi']]]);
@@ -88,7 +107,7 @@ describe('agent-first run', () => {
 
   test('sync=never skips the workspace scan', async () => {
     let synced = false;
-    const result = await runWorkspace(null, workspace(), workspace().hosts.a, {
+    const result = await runWorkspace(fakeClient(), workspace(), workspace().hosts.a, {
       argv: ['true'],
       sync: 'never',
     }, {
@@ -102,7 +121,7 @@ describe('agent-first run', () => {
 
   test('sync=plan reports changes without running the command', async () => {
     let executed = false;
-    const result = await runWorkspace(null, workspace(), workspace().hosts.a, {
+    const result = await runWorkspace(fakeClient(), workspace(), workspace().hosts.a, {
       argv: ['true'],
       sync: 'plan',
     }, {
@@ -125,7 +144,7 @@ describe('agent-first run', () => {
 
   test('sync=plan never executes, even when the replica is current', async () => {
     let executed = false;
-    const result = await runWorkspace(null, workspace(), workspace().hosts.a, {
+    const result = await runWorkspace(fakeClient(), workspace(), workspace().hosts.a, {
       argv: ['true'],
       sync: 'plan',
     }, {
@@ -137,10 +156,11 @@ describe('agent-first run', () => {
     assert.equal(executed, false);
   });
 
-  test('retries a busy workspace with backoff', async () => {
+  test('retries a busy plan sync with backoff when no claim is supplied', async () => {
     let attempts = 0;
-    const result = await runWorkspace(null, workspace(), workspace().hosts.a, {
+    const result = await syncForRun(null, workspace(), workspace().hosts.a, {
       argv: ['true'],
+      sync: 'plan',
       retryDelayMs: 0,
     }, {
       sync: async () => {
@@ -148,15 +168,14 @@ describe('agent-first run', () => {
         if (attempts === 1) throw new AgentError('WORKSPACE_BUSY', 'busy', true);
         return syncSummary(0);
       },
-      exec: async () => execResult(),
     });
     assert.equal(attempts, 2);
-    assert.equal(result.state, 'succeeded');
+    assert.equal(result.sync?.mode, 'plan');
   });
 
   test('runs through the pre-exec hook only after synchronization', async () => {
     const events = [];
-    await runWorkspace(null, workspace(), workspace().hosts.a, {
+    await runWorkspace(fakeClient(), workspace(), workspace().hosts.a, {
       argv: ['true'],
       beforeExec: async () => { events.push('permission'); },
     }, {

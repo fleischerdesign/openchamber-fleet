@@ -109,6 +109,10 @@ and the 4 KiB output tails, as 0.5.0 already does.
 
 ### Lifecycle
 
+> **Superseded for the lease/claim flow:** ADR-0008 and ADR-0009 replace the workspace-lease step
+> below with `replica.claim`; `workspace.lease` is only the admin/recovery lock now. The job spool
+> and supervisor design in this ADR still applies.
+
 1. The service starts, writes the runtime pointer and heartbeat, and ensures a supervisor. It
    re-checks every 5 seconds.
 2. The plugin synchronizes the workspace, then checks the supervisor heartbeat. If it is healthy,

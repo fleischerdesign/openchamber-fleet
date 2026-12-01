@@ -113,6 +113,10 @@ export function friendlyErrorMessage(error: unknown): string {
         return 'This workspace has more than one replica; pass a replica id to choose one.';
       case 'SYNC_REQUIRED':
         return 'This replica cannot materialize without a source; run a full sync once.';
+      case 'STATE_TOO_OLD':
+        return 'The agent state was written before protocol 1.3. Finish or abort it with fleet-agent 0.12 before upgrading, or move the journal and state aside deliberately (SPEC 7.7).';
+      case 'STATE_TOO_NEW':
+        return 'The agent state was written by a newer Fleet agent. Upgrade fleet-agent on the host before continuing.';
       case 'CANCELLED':
         return 'The operation was cancelled.';
       case 'RESOURCE_EXHAUSTED':

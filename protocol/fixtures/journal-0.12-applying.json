@@ -1,0 +1,64 @@
+{
+  "baseGeneration": 0,
+  "changes": [
+    {
+      "action": "add",
+      "path": "a.txt"
+    },
+    {
+      "action": "add",
+      "path": "sub"
+    },
+    {
+      "action": "add",
+      "path": "sub/b.txt"
+    }
+  ],
+  "claimId": "claim-18ecf1ebc7c12bb31d580c0",
+  "entries": [
+    {
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "link": null,
+      "mode": "0600",
+      "mtimeMs": 1796076346363,
+      "path": "a.txt",
+      "size": 2,
+      "type": "file"
+    },
+    {
+      "digest": null,
+      "link": null,
+      "mode": "0700",
+      "mtimeMs": 1796076346363,
+      "path": "sub",
+      "size": 0,
+      "type": "dir"
+    },
+    {
+      "digest": "sha256:0263829989b6fd954f72baaf2fc64bc2e2f01d692d4de72986ea808f6e99813f",
+      "link": null,
+      "mode": "0600",
+      "mtimeMs": 1796076346363,
+      "path": "sub/b.txt",
+      "size": 2,
+      "type": "file"
+    }
+  ],
+  "leaseId": "claim-18ecf1ebc7c12bb31d580c0",
+  "needed": [
+    "sha256:0263829989b6fd954f72baaf2fc64bc2e2f01d692d4de72986ea808f6e99813f",
+    "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7"
+  ],
+  "phase": "applying",
+  "planDigest": "sha256:e6d37e2a595ebce9e3962981b0f050e2998f831a07d1cba74ac2ad8b753f1182",
+  "policy": {
+    "deleteManaged": true,
+    "excludes": [],
+    "preserve": []
+  },
+  "replicaId": 0,
+  "sourceManifest": null,
+  "startedAt": 1796076346392,
+  "txnId": "txn-18ecf1ebc83594e81d580c",
+  "workspace": "fixture012"
+}

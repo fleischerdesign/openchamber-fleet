@@ -17,8 +17,16 @@
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "fleet-agent";
-          version = "0.12.0";
-          src = ./agent;
+          version = "0.13.0";
+          # The agent tests read protocol/fixtures via CARGO_MANIFEST_DIR/../protocol/fixtures.
+          # Keep the repository-relative layout instead of copying fixtures into agent/.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./agent ./protocol/fixtures ];
+          };
+          cargoRoot = "agent";
+          # buildRustPackage does not chdir for the build/check hooks; the subdir form does.
+          buildAndTestSubdir = "agent";
           cargoLock.lockFile = ./agent/Cargo.lock;
           # The handshake fixture creates the installation identity in the state root.
           # The Nix sandbox has no writable HOME, so give the test phase its own.
@@ -41,7 +49,7 @@
           pname = "openchamber-fleet";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-/9HiMhLJBQVWfrnSR91pYaTJwGCehTFEFjxPsEAbZZo=";
+          npmDepsHash = "sha256-6uqs3ySNKaBMH5dbQldgaIEHLO8HMsYU8awzBE9uhJA=";
           buildPhase = ''
             npm run build
           '';
@@ -89,7 +97,7 @@
           version = packageVersion;
           src = self;
           doCheck = true;
-          npmDepsHash = "sha256-/9HiMhLJBQVWfrnSR91pYaTJwGCehTFEFjxPsEAbZZo=";
+          npmDepsHash = "sha256-6uqs3ySNKaBMH5dbQldgaIEHLO8HMsYU8awzBE9uhJA=";
           nativeBuildInputs = with pkgs; [
             openssh
             git

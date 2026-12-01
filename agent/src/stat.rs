@@ -1,9 +1,14 @@
-//! Per-replica stat cache for cheap drift verification.
+//! Per-replica stat cache for cheap drift verification, and the object identity used by the
+//! journal.
 //!
 //! At apply time the agent records `{ino, size, mtime_ns, ctime_ns}` (and the link target for a
 //! symlink) for every managed non-directory entry. Verification is then O(managed paths) of
 //! `lstat` calls and never hashes file content. Directories are not recorded: their mtime changes
 //! whenever a child is created or removed.
+//!
+//! [`ObjectIdentity`] is a different question: it answers "is the object at this path still the
+//! one the journal recorded at commit?" and is therefore deliberately narrower than the stat
+//! cache. It never includes ctime, the link count, the mode or atime.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,6 +20,94 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::model::Manifest;
+
+/// Nanosecond birth time when the filesystem reports one. `symlink_metadata` already asks statx
+/// for it, so this costs no extra syscall. `None` on a filesystem or kernel without a birth time.
+pub fn birth_ns(metadata: &fs::Metadata) -> Option<i64> {
+    metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as i64)
+}
+
+/// The birth-time rule shared by object and root identity: a recorded birth time must be reported
+/// again, so a current object without one fails closed; an unrecorded birth time is not checked.
+pub fn birth_matches(recorded: Option<i64>, current: Option<i64>) -> bool {
+    match recorded {
+        Some(value) => current == Some(value),
+        None => true,
+    }
+}
+
+/// The identity type of a path. `other` covers FIFOs, sockets and devices; it is recorded so a
+/// journal can say what was there, and it never matches anything.
+pub fn object_type(metadata: &fs::Metadata) -> &'static str {
+    if metadata.file_type().is_symlink() {
+        "symlink"
+    } else if metadata.is_dir() {
+        "dir"
+    } else if metadata.is_file() {
+        "file"
+    } else {
+        "other"
+    }
+}
+
+/// The object identity recorded in the journal at commit and re-checked at resume.
+///
+/// Regular files and symlinks carry `size` and `mtimeNs`; directories only carry the identity of
+/// the directory itself because writing a child changes their size and mtime. ctime, the link
+/// count, the mode and atime are never part of it: Fleet's own unlink or rename of one hardlink
+/// changes the ctime of the other link, and a directory's ctime changes whenever a child changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectIdentity {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub dev: u64,
+    #[serde(default)]
+    pub ino: u64,
+    /// Birth time; absent when the filesystem does not report one.
+    #[serde(default, rename = "birthNs")]
+    pub birth_ns: Option<i64>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, rename = "mtimeNs")]
+    pub mtime_ns: i64,
+}
+
+impl ObjectIdentity {
+    pub fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            kind: object_type(metadata).to_string(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            birth_ns: birth_ns(metadata),
+            size: metadata.len(),
+            mtime_ns: mtime_ns(metadata),
+        }
+    }
+
+    /// Whether the current object is still the recorded one.
+    ///
+    /// Type, device and inode must be equal. A recorded birth time must be present and equal on
+    /// the current object (fail closed when the current value is missing); an unrecorded one is
+    /// not checked. For a non-directory, size and mtime must also be equal. `other` never matches,
+    /// even against another `other`.
+    pub fn matches(&self, current: &Self) -> bool {
+        if self.kind == "other" || current.kind == "other" {
+            return false;
+        }
+        if self.kind != current.kind || self.dev != current.dev || self.ino != current.ino {
+            return false;
+        }
+        if !birth_matches(self.birth_ns, current.birth_ns) {
+            return false;
+        }
+        self.kind == "dir" || (self.size == current.size && self.mtime_ns == current.mtime_ns)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatEntry {
@@ -209,8 +302,10 @@ pub fn mismatches(
     Ok(drift)
 }
 
+/// Identity mode: permission bits only. Setuid, setgid and sticky are outside the identity, so a
+/// replica file that gained one of those bits is not drift and never costs a rewrite.
 fn expected_mode(mode: &str) -> u32 {
-    u32::from_str_radix(mode, 8).unwrap_or(0) & 0o7777
+    u32::from_str_radix(mode, 8).unwrap_or(0) & 0o777
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -272,7 +367,7 @@ pub fn manifest_mismatches(
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
             || metadata.len() != entry.size
-            || metadata.permissions().mode() & 0o7777 != expected_mode(&entry.mode)
+            || metadata.permissions().mode() & 0o777 != expected_mode(&entry.mode)
         {
             drift.push(entry.path.clone());
             continue;
@@ -288,6 +383,15 @@ pub fn manifest_mismatches(
         }
     }
     Ok(drift)
+}
+
+/// Serialize tests that force inode reuse. Tests run in parallel, and another thread can take the
+/// freed inode between the remove and the create; the fixture then fails although the filesystem
+/// does reuse inodes. Test-only.
+#[cfg(test)]
+pub(crate) fn inode_reuse_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -349,6 +453,135 @@ mod tests {
         // Rewriting the same bytes changes ctime; the stat cache is intentionally strict.
         fs::write(root.join("a.txt"), b"same").unwrap();
         assert!(!mismatches(&root, &manifest, &cache).unwrap().is_empty());
+    }
+
+    #[test]
+    fn setuid_bits_are_outside_the_mode_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp("special-mode");
+        fs::write(root.join("a.txt"), b"x").unwrap();
+        let mut expected = file_entry("a.txt", "x");
+        expected.mode = "0755".into();
+        let manifest = Manifest::from_entries(vec![expected]).unwrap();
+
+        let mut special_mode = None;
+        for mode in [0o4755, 0o2755, 0o1755] {
+            match fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(mode)) {
+                Ok(()) => {
+                    // Linux may accept the chmod but silently drop the requested bit. Only a bit
+                    // that survives on the object exercises the mask.
+                    let actual = fs::metadata(root.join("a.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o7000;
+                    if actual != 0 {
+                        special_mode = Some(actual);
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => panic!("setting mode {mode:o} failed: {error}"),
+            }
+        }
+        let special_mode = special_mode.expect("no special permission bit can be set here");
+        assert!(
+            manifest_mismatches(&root, &manifest, false)
+                .unwrap()
+                .is_empty(),
+            "0o7000 bits are not drift (set {special_mode:o})"
+        );
+
+        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o0700)).unwrap();
+        assert_eq!(
+            manifest_mismatches(&root, &manifest, false).unwrap(),
+            vec!["a.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn object_identity_ignores_the_unlink_of_a_hardlink_sibling() {
+        let root = temp("identity-hardlink");
+        fs::write(root.join("a"), b"one").unwrap();
+        fs::hard_link(root.join("a"), root.join("b")).unwrap();
+        let recorded = ObjectIdentity::of(&fs::symlink_metadata(root.join("a")).unwrap());
+        fs::remove_file(root.join("b")).unwrap();
+        assert!(
+            recorded.matches(&ObjectIdentity::of(
+                &fs::symlink_metadata(root.join("a")).unwrap()
+            )),
+            "unlinking b changes a's ctime but not its identity"
+        );
+    }
+
+    #[test]
+    fn a_missing_recorded_birth_time_is_not_checked() {
+        let root = temp("identity-no-birth");
+        fs::write(root.join("a"), b"one").unwrap();
+        let metadata = fs::symlink_metadata(root.join("a")).unwrap();
+        let mut recorded = ObjectIdentity::of(&metadata);
+        recorded.birth_ns = None;
+        let current = ObjectIdentity::of(&metadata);
+        assert!(
+            recorded.matches(&current),
+            "a filesystem without a birth time falls back to type/dev/ino/size/mtime"
+        );
+    }
+
+    #[test]
+    fn a_recorded_birth_time_fails_closed_when_the_current_value_is_missing() {
+        let root = temp("identity-birth-closed");
+        fs::write(root.join("a"), b"one").unwrap();
+        let metadata = fs::symlink_metadata(root.join("a")).unwrap();
+        let recorded = ObjectIdentity::of(&metadata);
+        let Some(birth) = recorded.birth_ns else {
+            eprintln!("skipping birth-time assertions: the filesystem reports no birth time");
+            return;
+        };
+
+        let mut current = recorded.clone();
+        current.birth_ns = None;
+        assert!(
+            !recorded.matches(&current),
+            "a missing current birth time fails closed"
+        );
+
+        current.birth_ns = Some(birth + 1);
+        assert!(
+            !recorded.matches(&current),
+            "a different birth time is a replacement"
+        );
+
+        let mut unrecorded = recorded.clone();
+        unrecorded.birth_ns = None;
+        let mut current_without = recorded.clone();
+        current_without.birth_ns = None;
+        assert!(unrecorded.matches(&current_without));
+    }
+
+    #[test]
+    fn a_directory_identity_ignores_size_and_mtime_and_other_never_matches() {
+        let root = temp("identity-directory");
+        fs::create_dir(root.join("d")).unwrap();
+        let metadata = fs::symlink_metadata(root.join("d")).unwrap();
+        let recorded = ObjectIdentity::of(&metadata);
+        assert_eq!(recorded.kind, "dir");
+        let mut current = recorded.clone();
+        current.size += 1;
+        current.mtime_ns += 1;
+        assert!(
+            recorded.matches(&current),
+            "a child write changes a directory's size and mtime but not its identity"
+        );
+
+        let mut other = ObjectIdentity::of(&metadata);
+        other.kind = "other".into();
+        assert!(!other.matches(&other), "other never matches anything");
+
+        let mut file = recorded.clone();
+        file.kind = "file".into();
+        assert!(!recorded.matches(&file));
     }
 }
 

@@ -1,0 +1,11 @@
+{
+  "name": "ownership",
+  "description": "Normative example for the canonical ownership digest. Entries are sorted by the byte order of path; the digest is SHA-256 over action\\0type\\0path\\n.",
+  "entries": [
+    { "path": "build", "type": "dir", "action": "delete" },
+    { "path": "notes.txt", "type": "file", "action": "delete" },
+    { "path": "src/generated.rs", "type": "file", "action": "overwrite" },
+    { "path": "vendor/lib", "type": "symlink", "action": "delete" }
+  ],
+  "digest": "sha256:adc25df065706e4535e411afcc1d1e42a423e0753f960bcc45cb13226ea9a488"
+}

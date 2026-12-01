@@ -65,20 +65,22 @@ alias in a legacy file keeps the registry's policy unless the legacy entry names
 Machines belong to the host registry, not to a project. A project describes what it needs and owns
 its excludes and optional replica-root overrides.
 
-A project file is **optional**. Without one, Fleet derives a safe workspace from the project
-directory and the global registry:
+A project file is **required**. Without one the controller reports `CONFIG_MISSING` (the wire code
+is `CONFIG_MISSING`); run `fleet init` in the project. There is no synthesized project and no
+default exclude list. The panel's editor view is the exception: it opens a default project form
+with the existing host registry so the first save can create the project file without dropping
+hosts other projects use.
 
-- `label` is the directory name; the stable workspace id adds a hash of the project identity and
-  the canonical checkout path, so two checkouts with the same name get separate replicas.
-- all registry hosts are candidates; `hosts`/`requires` only exist when the user adds a file.
-- excludes are `.git`, `.direnv/` and `result*`.
-- the default replica root is `~/.cache/openchamber-fleet/<workspace-id>`.
-
-Saving the derived configuration from the panel writes `scope: "checkout"`: the settings file is
-still shared by clones, but each checkout computes its own replica id and root. `fleet init` on a
-derived project persists the same checkout scope and the derived excludes. Pass `--scope name` to
-`fleet init` when the project deliberately wants one shared replica id across checkouts. An existing
-explicit scope is preserved; a later panel save cannot silently switch it.
+`fleet init` writes `workspaces.json` and the shared host registry in the local XDG configuration
+directory. A fresh project with no legacy configuration and no existing host registry keeps the
+plain `name` scope. A project initialized over an existing host registry, or with
+`--scope checkout`, stores `scope: "checkout"`: the settings file is shared by clones, but each
+checkout computes its own workspace id and root. That id is
+`defaultWorkspaceName + "-" + first 10 hex characters of SHA-256(projectId + NUL + canonical root)`,
+the same identity the removed derived view used, so existing state is found again. `--scope name`
+is the explicit opt-in to one shared replica id across checkouts. An existing explicit scope is
+preserved; a later panel save cannot silently switch it. The panel's save path creates the project
+file when it is missing.
 
 ```json
 {
@@ -100,7 +102,7 @@ explicit scope is preserved; a later panel save cannot silently switch it.
 | `scope` | `name` \| `checkout` | optional; `checkout` keeps replica id per working tree while settings stay shared |
 | `hosts` | string[] | optional allowlist; omitted means every host in the registry |
 | `requires` | string[] | optional capabilities; a host must carry every listed tag |
-| `roots` | object | optional per-host replica roots; under `checkout` scope each value is a **base** and the derived workspace id is appended |
+| `roots` | object | optional per-host replica roots; under `checkout` scope each value is a **base** and the checkout workspace id is appended |
 | `excludes` | string[] | baseline rsync-compatible patterns |
 | `env` | object | environment variables passed to remote commands |
 | `shell` | string | `bash`, `sh`, `dash` or `zsh` |
@@ -133,15 +135,16 @@ Unknown keys are an error.
 
 The project settings file is keyed by the repository's `remote.origin.url`, so clones and worktrees
 share the same local project settings. Without a git remote, the canonical workspace path is used.
-Moving a non-git directory therefore creates a new settings identity. A derived replica id also
-includes the canonical checkout path, so two checkouts never share a replica by accident. A file
-written from a derived configuration records `scope: "checkout"` and keeps that guarantee. An
-explicit `fleet init --scope name` file uses its `name` and remains opt-in sharing.
+Moving a non-git directory therefore creates a new settings identity. A checkout-scoped workspace
+id also includes the canonical checkout path, so two checkouts never share a replica by accident.
+A file written by the panel or `fleet init` over an existing host registry records
+`scope: "checkout"` and keeps that guarantee. An explicit `fleet init --scope name` file uses its
+`name` and remains opt-in sharing.
 
 The remote URL is a grouping heuristic, not a global repository identity: SSH and HTTPS spellings of
 the same repository do not share settings, and identical relative URLs can collide. A change to
 `origin` changes the settings identity; a move with the same `origin` keeps the settings but not the
-derived replica. Use `--scope name` when a team intentionally wants one identity across checkouts.
+checkout-scoped workspace id. Use `--scope name` when a team intentionally wants one identity across checkouts.
 
 ## Default workspace for projectless chats
 
@@ -161,9 +164,9 @@ fleet default                              # show it
 fleet default --clear                      # remove it
 ```
 
-The default is a real project directory; Fleet loads that project's normal split or derived
-configuration. It is consulted **only** for OpenChamber internal chat directories. A real project
-without Fleet configuration derives its own workspace instead of borrowing another project.
+The default is a real project directory; Fleet loads that project's normal split configuration.
+It is consulted **only** for OpenChamber internal chat directories. A real project without Fleet
+configuration is `CONFIG_MISSING` until `fleet init`; it never borrows another project.
 `fleet_hosts` and `fleet_jobs` also work in a projectless chat without a default.
 
 `fleet.json` is not part of this. It remains a legacy fallback for old checkouts and is never
@@ -180,7 +183,7 @@ a private remote directory per session, not a replica:
 
 It has no source tree and no normal sync lifecycle. On a replica-pool agent it is registered with
 `workspace.open {unmanaged:true}`, so it has no state directory, manifest or journal; an old agent
-keeps the previous managed empty-workspace registration. If an old controller created managed state
+keeps the previous managed empty-workspace registration. If a pre-0.13 agent created managed state
 for the same `scratch-` id and root, the first unmanaged open converts it once by renaming the state
 directory to `<id>.managed-legacy` and removing its `state.json` marker. A non-scratch id is never
 converted. Upload a file into scratch, run a command there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
@@ -258,13 +261,23 @@ Patterns use the rsync subset the agent implements:
 | `target/` | any directory named `target`, at any depth |
 | `/dist` | `dist` at the workspace root only |
 | `*.log` | basenames at any depth |
-| `build/**` | everything below a `build` directory |
-| `**/tmp/` | any directory named `tmp` at any depth |
+| `build/**` | the `build` directory itself and everything below it, at any depth |
+| `**/tmp/` | any directory named `tmp` at any depth, including the directory itself |
+
+`dir/**` matches the directory `dir` itself, not only its children. That is the agent's semantics
+and the reason the controller evaluates the agent's compiled AST instead of a second matcher:
+`build/**` excludes the entry `build` (a directory) and `build/x`, and also `pkg/build`.
 
 A call may add patterns (`--exclude`, or `excludes` on the tool). The union is used for that
 transaction and stored with the replica, so the next `exec`/`status` judges it against the set it
 was synced with. Nothing is guessed from the project type; a plan names generated output it is about
 to replicate, and the caller decides.
+
+The agent is the single compiler: the controller asks it for the AST (`policy.compile`), scans
+with a direct port of the agent's evaluator, and binds the plan token (`fleet-plan-v2`, including
+`matcherDigest`) to that AST. The agent recompiles the raw excludes at `sync.begin` and refuses a
+different digest as `POLICY_MISMATCH` before any journal. There is no controller-side matcher in
+protocol 1.3.
 
 Patterns are compiled before `fleet init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
@@ -281,6 +294,25 @@ A plain `fleet exec`/`fleet_exec` takes no source or sync policy: it verifies th
 may restore the last committed managed manifest, including a path that the current configuration
 excludes but that manifest still manages. A changed exclusion takes effect on the next sync
 (`fleet_sync`/`fleet_run` with sync) or a `never` run.
+
+### Ownership grants
+
+Ownership is not a project setting. A replica that Fleet created owns its whole non-excluded area,
+so ordinary new paths need no consent. An adopted replica owns only what it recorded at adoption
+plus paths that do not exist; anything that appeared later is foreign, and a sync plans it as a
+delete or overwrite. Removing an exclusion can expose an existing local value to an overwrite on
+any replica.
+
+`fleet_sync`/`fleet sync` without a grant reports `OWNERSHIP_REQUIRED` and lists the paths; it never
+deletes or overwrites them. `fleet_sync` has a `grantOwnership` flag, and `fleet workspaces own`
+plans, lists and then grants with `--yes`. The grant is durable per compiled matcher: later foreign
+paths under the same excludes are covered, while a different exclusion set needs a new consent. A
+policy change whose ownership set is empty needs no grant. Every 1.3 sync consults this; there is
+no plain claim or lease sync path. Excluded and mount paths are never swept, and a directory that
+still holds retained content is reported as retained instead of being scheduled for deletion. A
+delete path that changes between the plan and the commit is reported as `sweepSkipped`; an
+ownership overwrite that was replaced is a recoverable `PLAN_MISMATCH` instead of writing over the
+replacement.
 
 ## Replica root
 

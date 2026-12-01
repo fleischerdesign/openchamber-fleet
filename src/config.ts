@@ -64,10 +64,9 @@ export interface WorkspaceConfig {
   readonly excludes: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly shell: Shell;
-  readonly excludeMatcher: ExcludeMatcher;
   readonly projectId?: string;
   /** Where this effective workspace came from; shown to the model and the panel. */
-  readonly source?: 'legacy' | 'project' | 'derived' | 'default' | 'scratch';
+  readonly source?: 'legacy' | 'project' | 'default' | 'scratch';
 }
 
 export interface HostRegistryEntry {
@@ -107,8 +106,10 @@ export interface ConfigDocuments {
   readonly hosts: HostRegistry;
   readonly project: ProjectConfigFile;
   readonly legacy: boolean;
-  /** file: an explicit project file; derived: computed safe defaults; legacy: fleet.json. */
-  readonly configSource?: 'file' | 'derived' | 'legacy';
+  /** file: an explicit project file; legacy: fleet.json. */
+  readonly configSource?: 'file' | 'legacy';
+  /** The editor view has no project file yet; saving the form creates it. */
+  readonly configMissing?: boolean;
   /** Content hash of both local documents; a save must present the revision it loaded. */
   readonly revision: string;
 }
@@ -290,7 +291,6 @@ export function loadHostsOnlyConfig(directory: string = process.cwd(), options: 
     excludes: [],
     env: {},
     shell: 'bash',
-    excludeMatcher: compileExcludes([]),
     projectId: paths.projectId,
   };
 }
@@ -345,11 +345,14 @@ export function loadConfig(cwd: string = process.cwd(), options: LoadConfigOptio
   if (explicit) return loadLegacyConfig(path.resolve(cwd, explicit), options);
 
   const paths = configPaths(cwd, options);
-  if (fs.existsSync(paths.projectFile)) return loadSplitConfig(paths);
-
-  const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
-  if (fs.existsSync(legacy)) return loadLegacyConfig(legacy, options);
-
+  if (!fs.existsSync(paths.projectFile)) {
+    const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
+    if (fs.existsSync(legacy)) return loadLegacyConfig(legacy, options);
+    throw new FleetError('config-missing', `no Fleet project configuration at ${paths.projectFile}`, {
+      file: paths.projectFile,
+      hint: 'run `fleet init` in the project to create it',
+    });
+  }
   return loadSplitConfig(paths);
 }
 
@@ -370,23 +373,23 @@ export function loadConfigDocuments(
     return documentsFromConfig(loadLegacyConfig(legacy), paths, legacy);
   }
 
-  // An editor view: each file is validated on its own so a new project keeps the
-  // existing host registry and a project can be repaired while a host is missing.
+  // An editor view: each file is validated on its own so a project can be repaired while the
+  // host registry is missing, and a missing project file gets a default form that saves into a
+  // new project without discarding the shared registry.
   const hosts = fs.existsSync(paths.hostsFile)
     ? readHostRegistry(paths.hostsFile, false)
     : emptyHostRegistry();
   const hasProject = fs.existsSync(paths.projectFile);
   const project = hasProject
     ? readProjectConfig(paths.projectFile, false, name)
-    : Object.keys(hosts.hosts).length > 0 && !isOpenChamberInternalDirectory(paths.workspaceRoot)
-      ? derivedProjectConfig(paths)
-      : defaultProjectConfig(name);
+    : defaultProjectConfig(name);
   return {
     ...paths,
     hosts,
     project,
     legacy: false,
-    configSource: hasProject ? 'file' : Object.keys(hosts.hosts).length > 0 ? 'derived' : 'file',
+    configMissing: !hasProject,
+    configSource: 'file',
     revision: configRevision(paths),
   };
 }
@@ -422,6 +425,7 @@ export function saveConfigDocuments(
     hosts: registry,
     project: projectConfig,
     legacy: false,
+    configMissing: false,
     configSource: 'file',
     revision: configRevision(paths),
   };
@@ -442,6 +446,22 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
 
   if (fs.existsSync(paths.projectFile)) {
     project = readProjectConfig(paths.projectFile, false, name);
+    // Adding or selecting hosts is always allowed. Changing the identity the project file records
+    // is not: a second `fleet init` must not silently retarget an existing workspace.
+    const identityChanges = [
+      options.name !== undefined && options.name !== project.name ? 'name' : null,
+      options.scope !== undefined && options.scope !== (project.scope ?? 'name') ? 'scope' : null,
+    ].filter((field): field is string => field !== null);
+    if (identityChanges.length > 0 && !options.force) {
+      throw new FleetError(
+        'config-invalid',
+        `project ${JSON.stringify(project.name)} already records ${identityChanges.join(' and ')}; refusing to change it`,
+        {
+          file: paths.projectFile,
+          hint: `pass --force to change the project ${identityChanges.join(' and ')}`,
+        },
+      );
+    }
   } else {
     const legacy = legacyPath(cwd);
     if (legacy) {
@@ -493,9 +513,9 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
       && !isOpenChamberInternalDirectory(paths.workspaceRoot)
       && (options.scope === 'checkout' || Object.keys(registryHosts).length > 0)
     ) {
-      // `fleet init` on a project that was using the safe derived view must
-      // persist that view, including checkout identity and default excludes.
-      project = { ...derivedProjectConfig(paths), name, scope: 'checkout' };
+      // A project without a project file but with an existing host registry used the old
+      // implicit checkout identity.
+      project = { ...defaultProjectConfig(name), scope: 'checkout' };
     } else {
       project = defaultProjectConfig(name);
     }
@@ -635,7 +655,7 @@ function selectedAliases(project: ProjectConfigFile, registry: HostRegistry): st
   });
 }
 
-function derivedWorkspaceName(paths: ConfigPaths): string {
+function checkoutWorkspaceName(paths: ConfigPaths): string {
   const base = defaultWorkspaceName(paths.workspaceRoot).slice(0, 48);
   const digest = crypto
     .createHash('sha256')
@@ -645,30 +665,13 @@ function derivedWorkspaceName(paths: ConfigPaths): string {
   return `${base}-${digest}`;
 }
 
-/** A project that was never explicitly configured still gets safe, isolated defaults. */
-function derivedProjectConfig(paths: ConfigPaths): ProjectConfigFile {
-  return {
-    version: CONFIG_VERSION,
-    name: derivedWorkspaceName(paths),
-    roots: {},
-    excludes: ['.git', '.direnv/', 'result*'],
-    env: {},
-    shell: 'bash',
-  };
-}
-
 function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
   const registry = readHostRegistry(paths.hostsFile, false);
-  const explicit = fs.existsSync(paths.projectFile);
-  const project = explicit
-    ? readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot))
-    : isOpenChamberInternalDirectory(paths.workspaceRoot)
-      ? readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot))
-      : derivedProjectConfig(paths);
+  const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
   validateProjectSelection(project, registry, paths);
 
   const scoped = project.scope === 'checkout';
-  const workspaceName = scoped ? derivedWorkspaceName(paths) : project.name;
+  const workspaceName = scoped ? checkoutWorkspaceName(paths) : project.name;
   const hosts: Record<string, HostConfig> = {};
   for (const alias of selectedAliases(project, registry)) {
     const entry = registry.hosts[alias]!;
@@ -677,7 +680,7 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
       ? defaultRemoteRoot(workspaceName)
       : scoped
         // A checkout-scoped project shares settings, never a replica root.
-        // An explicit root is a base directory; the derived identity is
+        // An explicit root is a base directory; the checkout identity is
         // appended so two clones cannot claim the same tree.
         ? `${configuredRoot.replace(/\/+$/, '')}/${workspaceName}`
         : configuredRoot;
@@ -695,16 +698,15 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
 
   return {
     name: workspaceName,
-    label: scoped || !explicit ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
+    label: scoped ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
     dir: paths.workspaceRoot,
     file: paths.projectFile,
     hosts,
     excludes: project.excludes,
     env: project.env,
     shell: project.shell,
-    excludeMatcher: compileExcludes(project.excludes),
     projectId: paths.projectId,
-    source: explicit ? 'project' : 'derived',
+    source: 'project',
   };
 }
 
@@ -779,7 +781,6 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
     excludes: readExcludes(top),
     env: readEnv(top),
     shell: readShell(top),
-    excludeMatcher: compileExcludes(readExcludes(top)),
     source: 'legacy',
   };
 }
@@ -1150,6 +1151,11 @@ interface ExcludeRule {
 
 /**
  * Compile the supported rsync exclude subset.
+ *
+ * @deprecated Legacy fallback only. A `workspace.policy` agent compiles the patterns and the
+ * controller evaluates the returned AST (`src/v1/matcher.ts`); the two matchers are not identical
+ * (`build/**` matches the directory `build` only in the agent). Keep this for 0.12 agents; do not
+ * use it for a new sync when `policy.compile` is available.
  *
  * - `name` matches that basename at any depth;
  * - `name/` matches directories of that name at any depth;

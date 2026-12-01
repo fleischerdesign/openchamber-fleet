@@ -1,5 +1,6 @@
-import { connectHost, HostRequestError } from '@openchamber/sdk';
+import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import { PanelRequestError, panelLoadNotice, panelProjectNotice } from '../../../src/panel-notice.js';
 
 interface HostEntry {
   ssh: string;
@@ -33,7 +34,8 @@ interface ConfigDocuments {
   hosts: HostsFile;
   project: ProjectFile;
   legacy: boolean;
-  configSource?: 'file' | 'derived' | 'legacy';
+  configMissing?: boolean;
+  configSource?: 'file' | 'legacy';
   revision: string;
 }
 
@@ -101,9 +103,12 @@ async function loadDocuments(directory: string): Promise<ConfigDocuments> {
     path: `/config?directory=${encodeURIComponent(directory)}`,
     body: '',
   });
-  const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { message?: string }; result?: ConfigDocuments };
+  const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { code?: string; message?: string }; result?: ConfigDocuments };
   if (response.status < 200 || response.status >= 300 || parsed.ok === false || !parsed.result) {
-    throw new Error(parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`);
+    throw new PanelRequestError(
+      parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`,
+      parsed.error?.code,
+    );
   }
   return parsed.result;
 }
@@ -261,11 +266,15 @@ function fill(documents: ConfigDocuments, directory: string): void {
       ? ` · ${problems} need attention`
       : '';
   const legacy = documents.legacy ? ' Legacy fleet.json detected; saving migrates it to local configuration.' : '';
-  const derived = documents.configSource === 'derived'
-    ? ' Derived configuration; saving creates the project file.'
-    : '';
   const warning = explicit !== undefined && (explicit.length === 0 || problems > 0);
-  showNotice(`${count} host(s), ${scope}${requirement}${attention}.${derived}${legacy}`, warning ? 'warning' : 'success');
+  const missing = panelProjectNotice(documents.configMissing);
+  if (missing) {
+    // The editors are already filled with the default project and the existing host registry;
+    // saving this form creates the project file without dropping hosts used by other projects.
+    showNotice(missing.message, missing.tone);
+  } else {
+    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${legacy}`, warning ? 'warning' : 'success');
+  }
 }
 
 async function load(): Promise<void> {
@@ -285,8 +294,9 @@ async function load(): Promise<void> {
     hostsConfig.value = draft?.hosts ?? '';
     projectConfig.value = draft?.project ?? '';
     hostsView.replaceChildren();
-    if (error instanceof HostRequestError && /not found/i.test(error.message)) {
-      showNotice('No local Fleet project configuration yet. Add a host and save.', 'warning');
+    const notice = panelLoadNotice(error);
+    if (notice) {
+      showNotice(notice.message, notice.tone);
     } else {
       showNotice(error instanceof Error ? error.message : String(error), 'error');
     }

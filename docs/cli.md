@@ -7,8 +7,12 @@ fleet default [<project-dir>] [--clear] [--json]
 fleet doctor [--host <alias>] [--agent-path PATH]
 fleet hosts [--tag a,b] [--json]
 fleet status --host <alias> [--json]
-fleet recover --host <alias> [--abort] [--json]
-fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--plan-token TOKEN]
+fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
+fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
+fleet workspaces list --host <alias> [--sizes] [--json]
+fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]
+fleet workspaces evict <workspaceId> --replica <k> --host <alias> [--yes] [--json]
+fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
 fleet exec --host <alias> [--cwd PATH] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>
@@ -22,16 +26,24 @@ Every command opens one SSH session, performs one operation and closes it. `FLEE
 overrides the agent binary name. Every command accepts `--config-dir <dir>`; the default is
 `$XDG_CONFIG_HOME/openchamber-fleet`.
 
-`fleet init` writes the host registry and, when needed, a project configuration there, never into
-the repository. A project without a file is fully usable: Fleet derives a safe workspace from the
-project directory. `fleet init` is the explicit way to add a host or create overrides. The host
-registry is reusable by every project. A project can restrict hosts with `requires` or an explicit
-`hosts` allowlist. A host's `allow` field is controller policy for the operations `workspace`,
-`scratch` and `transfer`; omitted means all and an explicit empty array denies all. Tags remain
-suitability, not authorization. Selecting an alias that already exists keeps its SSH target and its
-policy; `--force` replaces the target but preserves the policy. `--scope name` creates one shared
-replica identity; the default for a derived project is `checkout`. An existing legacy `fleet.json` is migrated with its name, hosts, roots, excludes,
-environment and shell intact. Use `--workspace-file` only when a repository-local legacy file is
+`fleet init` writes the host registry and the project configuration there, never into the
+repository. A project without a file is `CONFIG_MISSING`; run `fleet init` in the project before
+using sync, exec or a managed workspace. `fleet init` is also the explicit way to add a host or
+create overrides. The host registry is reusable by every project. A project can restrict hosts
+with `requires` or an explicit `hosts` allowlist. A host's `allow` field is controller policy for
+the operations `workspace`, `scratch` and `transfer`; omitted means all and an explicit empty array
+denies all. Tags remain suitability, not authorization. Selecting an alias that already exists
+keeps its SSH target and its policy; `--force` replaces the target but preserves the policy.
+`--scope name` creates one shared replica identity; the default for a project initialized over an
+existing host registry is `checkout`, and a fresh project with no legacy configuration uses its
+`name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
+`defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
+is found again. A former derived project no longer excludes `.git/` or `.direnv/` implicitly after
+`fleet init`; list the excludes the remote tree needs. An existing legacy `fleet.json` is migrated
+with its name, hosts, roots, excludes, environment and shell intact, so its excludes are kept. A second
+`fleet init` that would change an existing project's recorded `name` or `scope` is refused with
+`config-invalid` unless `--force` is passed; adding or selecting hosts stays allowed.
+Use `--workspace-file` only when a repository-local legacy file is
 explicitly wanted; it is written at the workspace root even from a subdirectory.
 `--tag` adds host capabilities such as `linux,gpu`; `fleet hosts` lists them and `fleet run` can
 select a host by tags.
@@ -52,8 +64,9 @@ never-synced workspace. A background `sync:"never"` job does no source scan/uplo
 current committed snapshot and the supervisor materializes it under the current policy on whichever
 replica it claims, deleting managed files that are not in the pinned set. Entries excluded by the
 current policy are removed from that materialized manifest and are never written or deleted, so a
-local excluded value survives; the run manifest is the pin minus excludes. Untracked files remain.
-A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
+local excluded value survives; the run manifest is the pin minus excludes. A created replica's
+non-excluded untracked paths are swept by the invariant; excluded, mount and
+retained-content paths remain. A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
 manifest at the same generation; a real change bumps it. The run and exec text output includes `replica N`, and `--json` includes
 `replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `fleet_run` has the same
 semantics and returns a structured result, including the sync summary. `fleet exec` remains the raw
@@ -78,13 +91,84 @@ cannot be combined with `--plan`/`--apply`. `fleet sync --plan`, `fleet status`,
 inspection and `fleet fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
 prints a `plan-token`. The token is `fleet-plan-v2:` over
-`{workspaceId, hostIdentity, root, sorted unique excludes, desiredManifestDigest}`. It binds the
-desired state and the host/root; it intentionally does not bind an agent installation or a
-generation, and it stays valid across replicas and change lists. `fleet sync --apply
+`{workspaceId, hostIdentity, root, sorted unique excludes, matcherDigest, foreignDigest,
+desiredManifestDigest}`. `matcherDigest` is the agent's compiled AST digest and is empty only on the
+deprecated 0.12 path. `foreignDigest` is the plan's ownership set, empty when the agent has no
+invariant. It binds the desired state, the host/root and the approved ownership set; it
+intentionally does not bind an agent installation or a generation. `fleet sync --apply
 --plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
-before provisioning. The OpenCode tools expose the same token. `adopt` remains a separate
-`fleet sync --apply` operator action; normal runs never adopt an existing unmanaged directory and
-the model-facing tool cannot request it.
+before provisioning; an invariant apply re-previews the ownership set and refuses a different one
+after the real plan. The OpenCode tools expose the same token. `adopt` remains a separate
+`fleet sync --apply` operator action; `--plan --adopt` previews M0 minus M_new read-only, while
+normal runs never adopt an existing unmanaged directory and the model-facing tool cannot request it.
+
+An adopted replica owns the paths it recorded at adoption plus paths that do not exist. A path that
+appears later, or a removed exclusion that would overwrite an existing path, needs an explicit
+grant. `fleet sync --apply` without a grant reports `OWNERSHIP_REQUIRED` with the list; `fleet
+workspaces own` plans, prints the same list, and grants it only with `--yes`. `--replica N` prefers
+a specific replica for both the plan and the apply. The grant is durable per compiled matcher:
+later foreign paths under the same policy need no new consent. A created replica owns its whole
+non-excluded area and needs no grant.
+
+Every scan reports what the source tree could not represent. The CLI prints a warning line when
+paths carry setuid/setgid/sticky bits (the bits are dropped, the content is replicated) or when a
+FIFO, socket, device or non-UTF-8 name is present (it is not replicated; a non-UTF-8 name is shown
+as `hex:<bytes>`). This is report-only and never fails the plan; `--json` carries the same `source`
+object in the sync summary.
+
+## Workspace administration
+
+`fleet workspaces list --host <alias>` reads the agent's workspace state root. It prints one row
+per managed or scratch entry: id, kind, state, origin, replica count and root. `--json` returns the
+same fields plus per-replica state and any retained cause. The call is read-only: it creates no
+state, lock file or replica. It takes no claim; its only lock is a momentary shared, non-blocking
+probe of a claim file. Shared probes do not conflict with each other, and a claim acquisition that
+collides with one retries briefly, so a probe cannot fail a claim or a recovery lease. A probe
+during a genuinely held claim shows `HELD`/`SYNCING`, and the next call sees the settled state.
+`--sizes` walks each listed root without following symlinks or crossing mounts, sharing one
+1,000,000-entry budget across the response; a root that hits the budget or cannot be walked reports
+`complete:false`. The walk holds no claim or registry lock. `--json` includes every `size` object.
+
+`fleet workspaces evict <workspaceId> --replica <k> --host <alias>` plans one derived replica's
+eviction from the root the list reports, then repeats the request with `dryRun:false` only when
+`--yes` is present. It refuses replica 0, an unknown replica, a root mismatch, a held claim, an
+unfinished journal or a symlinked `.fleet`/state container. A free replica that is not Fleet-owned
+(or whose root identity is weak) reports `evicted:false` with `reason:"not-owned"` or
+`"weak-root-identity"`; a root-only or already-staged slot reports `"root-only"` or `"unknown"`. The
+plan prints the root, any reason and the planned bytes; a plan that the apply would evict reports
+`evicted:false, wouldEvict:true`, and one that would not reports the reason. `--yes` with
+`evicted:false` exits non-zero.
+The agent stages the root to `<root>.fleet/trash` and the state to `replicas/.trash-*`, measures
+`deletedBytes` after the registry lock is released, and deletes outside it. There is no force path.
+
+`fleet workspaces remove <workspaceId> --host <alias>` first requests a dry run and prints the plan:
+the state directory, replica 0's root and every derived replica root, whether the root is kept and
+why (`rootIdentity`), and every retained replica with its reason. The root comes from the list
+result when present; the agent falls back to the stored root when it is omitted. The command takes
+only the id. If the id is not listed, the CLI still calls the agent
+so a crashed state tombstone can be collected; root trash needs a registered root and is never
+guessed. When the id was absent from the list, the agent is called with `expectUnknown:true`; a
+registration that appeared between the list and the call is `PLAN_STALE` and nothing moves.
+Nothing is deleted until the same command is run with `--yes`. `--yes` is the only
+execution switch; there is no `--dry-run` flag. The plan refuses a root mismatch, a held claim, an
+unfinished journal, or a symlinked/non-directory `.fleet`/`.fleet/replicas`/`.fleet/trash` or
+state `replicas` directory. Derived replicas and the state directory
+are deleted; replica 0's tree is deleted only when Fleet created it and its recorded identity still
+matches; an adopted root is kept. A derived root is deleted only with the same proof idle eviction requires: loadable
+state and manifest, `origin:created`, a recorded birth time and a matching real directory. A second
+remove reports `removed:false` and succeeds. The dry run is advisory. `--yes` asks the agent to
+plan and execute again, and the agent's execution plan is authoritative: a change since the dry run
+is refused or reported by the agent, not silently applied to the stale plan. `--json` prints the
+same plan fields; an unknown id prints `removed:false, reason:"unknown"` as JSON, and `--yes`
+collects its crashed `.remove-<id>@<stamp>` state tombstone.
+
+Removing a scratch entry takes its exclusive `scratch.lock`; a running transfer or claim-less job
+makes the command `WORKSPACE_BUSY`, so a job is never removed underneath. A scratch root is deleted
+only when the entry was created by Fleet (`origin:"created"`), recorded a birth time and still
+matches that identity; an `adopted` or legacy root is kept and only unregistered. Scratch entries
+also expire after 168 h idle (`lastUsedAt`, falling back to `createdAt`) on a later unmanaged open;
+the same lock and root proof apply. A managed `adopt:true` open of an id that still has
+`scratch.json` writes `state.json` beside it and makes the entry managed.
 
 ## Garbage collection
 
@@ -116,7 +200,7 @@ failing status.
 | 3 | configuration error |
 | 4 | transport or protocol error (SSH, handshake, host key, capability) |
 | 5 | lease busy or recovery required |
-| 6 | replica state: generation mismatch, plan mismatch, blob, recovery, internal agent error; also `fleet run --sync plan` when changes are pending |
+| 6 | replica state: generation mismatch, plan mismatch, blob, recovery, `STATE_TOO_OLD`, `STATE_TOO_NEW`, internal agent error; also `fleet run --sync plan` when changes are pending |
 
 ## Sync
 
@@ -135,6 +219,25 @@ generation 7 sha256:41ab…
 the resolved root and base manifest, not only the configured root string. `--apply` commits
 and prints the new generation; a no-op apply keeps the generation unchanged. `--adopt` takes over an
 existing unmanaged directory; without it the agent refuses. It is deliberately CLI-only.
+
+An ownership gate looks like this:
+
+```
+$ fleet workspaces own --host workstation
+foreign 2 path(s) need a grant
+  delete    local-notes.txt
+  overwrite generated/config.json
+not granted; run again with --yes to grant exactly this list
+
+$ fleet workspaces own --host workstation --yes
+foreign 2 path(s) need a grant
+  delete    local-notes.txt
+  overwrite generated/config.json
+granted; generation 8 sha256:7c1e…
+```
+
+The list is always printed before the grant; `--yes` alone never grants a set the operator did not
+see. `--json` reports the same entries plus `foreignDigest`, `ownershipRequired` and `granted`.
 
 ## Exec
 
@@ -179,3 +282,21 @@ my-project: generation 7 sha256:41ab…
 `RECOVERY` appears when an interrupted transaction needs resolution. `fleet recover --host <alias>`
 inspects the journal and completes an interrupted apply. `--abort` is only valid before apply has
 started; the agent refuses it once an apply needs forward recovery.
+
+Recovery also reports every replica that needs a human, with its id and cause, for example
+`replica 1: ROOT_MISMATCH: …`. A live `SYNCING` replica and a `STALE` replica that heals under its
+next claim are not blocked and do not prevent `READY`. A workspace with a human-blocked derived
+replica is not `READY`; when replica 0 has no journal there is nothing for `fleet recover` to
+resume, but the blocked lines and the non-READY status remain. `--json` carries the same list as
+`blocked:[{replicaId,root,code,message}]`.
+
+An `Unverifiable` root reports a `consentDigest` in `fleet recover` and `fleet status --json`.
+Accept a derived replica with
+`fleet sync --host <alias> --apply --accept-root <replicaId>:<digest>`. For replica 0 with a
+journal, use `fleet recover --host <alias> --accept-root <digest>`; for replica 0 without a
+journal, use `fleet sync --host <alias> --apply --accept-root 0:<digest>`. `fleet recover
+--accept-root` without a journal is an `INVALID_REQUEST` that names the sync form. `--accept-root`
+sets the preferred replica; a conflicting `--replica` is a usage error, and `--accept-root`
+cannot be combined with `--plan` or `--plan-token`. A wrong digest is
+`PLAN_STALE` and writes nothing. `Replaced` and `Missing` roots carry no digest and are never
+accepted; move the authoritative files aside deliberately per `SPEC` §7.7 instead.

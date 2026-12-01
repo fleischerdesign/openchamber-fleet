@@ -1,7 +1,7 @@
 /** Official OpenCode V2 plugin surface over fleet.agent.v1. */
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { compileExcludes, hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
+import { hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import { parseDurationMs } from '../duration.js';
 import { FleetError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
@@ -11,7 +11,6 @@ import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../v1/errors.js';
-import { supportsReplicaPool } from '../v1/claim.js';
 import { transferSourceIdentity, transferTargetIdentity, connectSsh, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../v1/operations.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
@@ -119,7 +118,7 @@ async function workspaceOfTarget(ctx, context, target) {
     }
     catch (error) {
         if (error instanceof AgentError && error.code === 'CONFIG_MISSING' && target === undefined) {
-            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
+            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Run `fleet init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
         }
         throw error;
     }
@@ -215,6 +214,12 @@ function syncOutput(config, host, mode, result) {
         changes: result.changes.length,
         changesTruncated: result.changes.length > items.length,
         needed: result.needed.length,
+        foreign: result.foreign.length,
+        foreignDigest: result.foreignDigest ?? null,
+        ownershipRequired: result.ownershipRequired,
+        foreignItems: result.foreign.slice(0, 200),
+        sweepSkipped: result.sweepSkipped ?? [],
+        source: result.source,
         items,
     };
 }
@@ -447,9 +452,8 @@ export default {
                     const host = hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
                     const { info, summary } = await withClient(host, context, async (client) => {
                         const info = await status(client, config.name, host.root, context?.signal);
-                        const supported = supportsReplicaPool(client);
                         let pool = null;
-                        if (supported) {
+                        {
                             try {
                                 await openWorkspaceReadOnly(client, config.name, host.root, context?.signal);
                             }
@@ -464,7 +468,7 @@ export default {
                                 // A replica.list failure must never turn status into an error.
                             }
                         }
-                        return { info, summary: poolSummary({ supported, pool }) };
+                        return { info, summary: poolSummary({ supported: true, pool }) };
                     });
                     const state = selected === 'scratch'
                         && info.generation === 0
@@ -493,13 +497,14 @@ export default {
             });
             tools.add({
                 name: 'fleet_sync',
-                description: 'Plan or apply workspace replication to a configured Fleet host. Use mode=plan before apply when changes need review.',
+                description: 'Plan or apply workspace replication to a configured Fleet host. Use mode=plan before apply when changes need review. grantOwnership consents to the foreign paths the plan lists.',
                 options: { codemode: false },
                 input: schema({
                     host: string,
                     mode: { type: 'string', enum: ['plan', 'apply'] },
                     excludes: stringArray,
                     planToken: string,
+                    grantOwnership: boolean,
                 }, ['host', 'mode']),
                 output: output({
                     workspace: string,
@@ -515,8 +520,33 @@ export default {
                     changes: { type: 'number' },
                     changesTruncated: boolean,
                     needed: { type: 'number' },
+                    foreign: { type: 'number' },
+                    foreignDigest: { type: ['string', 'null'] },
+                    ownershipRequired: boolean,
+                    foreignItems: { type: 'array', items: schema({ path: string, type: string, action: string }, ['path', 'type', 'action']) },
+                    sweepSkipped: { type: 'array', items: schema({ path: string, reason: string }, ['path', 'reason']) },
+                    source: {
+                        type: 'object',
+                        properties: {
+                            entries: { type: 'number' },
+                            specialModeBits: {
+                                type: 'object',
+                                properties: { count: { type: 'number' }, sample: { type: 'array', items: string } },
+                                required: ['count', 'sample'],
+                            },
+                            unrepresentable: {
+                                type: 'object',
+                                properties: {
+                                    count: { type: 'number' },
+                                    sample: { type: 'array', items: schema({ path: string, kind: string }, ['path', 'kind']) },
+                                },
+                                required: ['count', 'sample'],
+                            },
+                        },
+                        required: ['entries', 'specialModeBits', 'unrepresentable'],
+                    },
                     items: { type: 'array', items: schema({ action: string, path: string }, ['action', 'path']) },
-                }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'items']),
+                }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'foreign', 'ownershipRequired', 'foreignItems', 'items']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
                     const host = hostOf(config, input, 'workspace');
@@ -525,6 +555,12 @@ export default {
                     }
                     if (input.planToken !== undefined && (typeof input.planToken !== 'string' || input.planToken.length === 0)) {
                         throw new AgentError('INVALID_REQUEST', 'planToken must be a non-empty string');
+                    }
+                    if (input.grantOwnership !== undefined && typeof input.grantOwnership !== 'boolean') {
+                        throw new AgentError('INVALID_REQUEST', 'grantOwnership must be a boolean');
+                    }
+                    if (input.mode === 'plan' && input.grantOwnership === true) {
+                        throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
                     }
                     const mode = input.mode;
                     const extra = Array.isArray(input.excludes) ? input.excludes.map(String) : [];
@@ -539,6 +575,7 @@ export default {
                             mode,
                             excludes,
                             planToken: typeof input.planToken === 'string' ? input.planToken : null,
+                            grantOwnership: input.grantOwnership === true,
                         });
                         await assertPermission(ctx, context, 'fleet.sync', [descriptor], {
                             workspace: workspaceLabel(config),
@@ -548,7 +585,7 @@ export default {
                         }, [descriptor]);
                     }
                     const progress = progressReporter(context);
-                    const result = await withClient(host, context, (client) => syncWorkspace(client, compileExcludes(excludes), {
+                    const result = await withClient(host, context, (client) => syncWorkspace(client, {
                         workspaceId: config.name,
                         source: config.dir,
                         root: host.root,
@@ -558,6 +595,7 @@ export default {
                         owner: ownerOf(context),
                         ...hostPolicy(host),
                         ...(typeof input.planToken === 'string' ? { planToken: input.planToken } : {}),
+                        ...(input.grantOwnership === true ? { grantOwnership: true } : {}),
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     }), { closeOnAbort: false });

@@ -7,6 +7,7 @@ import { compileExcludes } from '../../dist/config.js';
 import { scanWorkspace } from '../../dist/v1/workspace.js';
 import { AgentError } from '../../dist/v1/errors.js';
 import { acquireClaim } from '../../dist/v1/claim.js';
+import { compileMatcherDigest } from '../../dist/v1/operations.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 import {
   connectProcess,
@@ -59,7 +60,6 @@ function workspaceConfig(name, dir) {
     excludes: [],
     env: {},
     shell: 'bash',
-    excludeMatcher: matcher,
     source: 'file',
   };
 }
@@ -93,7 +93,7 @@ async function pinnedWorkspace(workspaceId) {
   const root = rootFor(workspaceId);
   const client = await connectProcess(binary);
   try {
-    const synced = await syncWorkspace(client, matcher, {
+    const synced = await syncWorkspace(client, {
       mode: 'apply',
       workspaceId,
       source,
@@ -253,6 +253,8 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
     try {
       await openWorkspace(client, workspaceId, root, true);
       holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId,
         root,
         owner: 'session:external-holder',
@@ -332,22 +334,24 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
 });
 
 describe('background never snapshot materialization', { skip: !available && `agent binary not built at ${binary}` }, () => {
-  test('the pinned managed set replaces another replica and keeps untracked files', { timeout: 60_000 }, async () => {
+  test('the pinned managed set replaces another replica and sweeps untracked files except excluded paths', { timeout: 60_000 }, async () => {
     const workspaceId = 'pin-never-materialize';
     const root = rootFor('never-materialize');
     const sourceA = sourceTree('never-materialize-a', { 'common.txt': 'from A\n', 'only-a.txt': 'A only\n' });
     const sourceB = sourceTree('never-materialize-b', { 'common.txt': 'from B\n', 'only-b.txt': 'B only\n' });
     const client = await connectProcess(binary);
     try {
-      const first = await syncWorkspace(client, matcher, {
+      const first = await syncWorkspace(client, {
         mode: 'apply', workspaceId, source: sourceA, root, excludes: [], owner: 'session:pin-a',
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:held-a', prefer: 0, maxReplicas: 2,
       });
       let second;
       try {
-        second = await syncWorkspace(client, matcher, {
+        second = await syncWorkspace(client, {
           mode: 'apply', workspaceId, source: sourceB, root, excludes: [], owner: 'session:pin-b', maxReplicas: 2,
         });
       } finally {
@@ -359,6 +363,8 @@ describe('background never snapshot materialization', { skip: !available && `age
       fs.writeFileSync(path.join(secondRoot, 'excluded.tmp'), 'excluded\n');
 
       const holdFirst = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:pin-holder', prefer: first.replicaId, maxReplicas: 2,
       });
       try {
@@ -370,7 +376,6 @@ describe('background never snapshot materialization', { skip: !available && `age
           excludes: ['excluded.tmp'],
         });
         assert.equal(prepared.sync.replicaId, first.replicaId);
-        assert.equal(prepared.syncPolicy.deleteManaged, true);
         assert.deepEqual(prepared.syncPolicy.excludes, ['excluded.tmp']);
 
         const store = new JobStore(jobRoot());
@@ -407,7 +412,8 @@ describe('background never snapshot materialization', { skip: !available && `age
         assert.equal(fs.readFileSync(path.join(secondRoot, 'common.txt'), 'utf8'), 'from A\n');
         assert.equal(fs.readFileSync(path.join(secondRoot, 'only-a.txt'), 'utf8'), 'A only\n');
         assert.equal(fs.existsSync(path.join(secondRoot, 'only-b.txt')), false);
-        assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
+        // A created replica owns its whole non-excluded area: an untracked path is swept.
+        assert.equal(fs.existsSync(path.join(secondRoot, 'keep.tmp')), false);
         assert.equal(fs.readFileSync(path.join(secondRoot, 'excluded.tmp'), 'utf8'), 'excluded\n');
         const listed = await poolStatus(client, workspaceId, root);
         assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).manifestDigest, prepared.sync.manifestDigest);
@@ -416,14 +422,14 @@ describe('background never snapshot materialization', { skip: !available && `age
         // refreshes a missing stat baseline, and leaves no ghost from the old managed set.
         const derivedState = path.join(agentState, workspaceId, 'replicas', String(second.replicaId));
         fs.rmSync(path.join(derivedState, 'stat.json'), { force: true });
-        const full = await syncWorkspace(client, matcher, {
+        const full = await syncWorkspace(client, {
           mode: 'apply', workspaceId, source: sourceA, root, excludes: ['excluded.tmp'], owner: 'session:full', maxReplicas: 2,
         });
         assert.equal(full.replicaId, second.replicaId);
         assert.equal(full.generation, record.generation, 'a matching full sync must not bump the generation');
         assert.equal(JSON.parse(fs.readFileSync(path.join(derivedState, 'stat.json'), 'utf8')).manifestDigest, prepared.sync.manifestDigest);
         assert.equal(fs.existsSync(path.join(secondRoot, 'only-b.txt')), false);
-        assert.equal(fs.readFileSync(path.join(secondRoot, 'keep.tmp'), 'utf8'), 'untracked\n');
+        assert.equal(fs.existsSync(path.join(secondRoot, 'keep.tmp')), false);
       } finally {
         await holdFirst.release();
       }
@@ -443,15 +449,17 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
     fs.utimesSync(path.join(sourceB, 'a.txt'), new Date('2021-01-01T00:00:00Z'), new Date('2021-01-01T00:00:00Z'));
     const client = await connectProcess(binary);
     try {
-      const first = await syncWorkspace(client, matcher, {
+      const first = await syncWorkspace(client, {
         mode: 'apply', workspaceId, source: sourceA, root, excludes: [], owner: 'session:meta-a', maxReplicas: 2,
       });
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:meta-holder', prefer: first.replicaId, maxReplicas: 2,
       });
       let second;
       try {
-        second = await syncWorkspace(client, matcher, {
+        second = await syncWorkspace(client, {
           mode: 'apply', workspaceId, source: sourceB, root, excludes: [], owner: 'session:meta-b', maxReplicas: 2,
         });
       } finally {
@@ -461,6 +469,8 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
       const secondGeneration = second.generation;
 
       const holdFirst = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:meta-pin', prefer: first.replicaId, maxReplicas: 2,
       });
       try {
@@ -498,7 +508,7 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
         assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).manifestDigest, first.manifestDigest);
         assert.equal(listed.replicas.find((replica) => replica.replicaId === second.replicaId).generation, secondGeneration);
 
-        const full = await syncWorkspace(client, matcher, {
+        const full = await syncWorkspace(client, {
           mode: 'apply', workspaceId, source: sourceA, root, excludes: [], owner: 'session:meta-full', maxReplicas: 2,
         });
         assert.equal(full.replicaId, second.replicaId);
@@ -519,16 +529,18 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
     const sourcePin = sourceTree('excluded-pin', { 'common.txt': 'common\n', '.env': 'PINNED' });
     const client = await connectProcess(binary);
     try {
-      const target = await syncWorkspace(client, matcher, {
+      const target = await syncWorkspace(client, {
         mode: 'apply', workspaceId, source: sourceTarget, root, excludes: [], owner: 'session:excluded-target', maxReplicas: 2,
       });
       fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
       const holder = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:excluded-holder', prefer: target.replicaId, maxReplicas: 2,
       });
       let pinned;
       try {
-        pinned = await syncWorkspace(client, matcher, {
+        pinned = await syncWorkspace(client, {
           mode: 'apply', workspaceId, source: sourcePin, root, excludes: [], owner: 'session:excluded-pin', maxReplicas: 2,
         });
       } finally {
@@ -536,6 +548,8 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
       }
       assert.ok(pinned.replicaId >= 1);
       const holdPin = await acquireClaim(client, {
+        excludes: [],
+        matcherDigest: await compileMatcherDigest(client, []),
         workspaceId, root, owner: 'session:excluded-pin', prefer: pinned.replicaId, maxReplicas: 2,
       });
       try {
@@ -579,7 +593,7 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
         assert.equal(targetReplica.manifestDigest, filtered.digest);
         assert.equal(JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8')).entries.some((entry) => entry.path === '.env'), false);
 
-        const full = await syncWorkspace(client, matcher, {
+        const full = await syncWorkspace(client, {
           mode: 'apply', workspaceId, source: sourcePin, root, excludes: ['.env'], owner: 'session:excluded-full', maxReplicas: 2,
         });
         assert.equal(full.replicaId, target.replicaId);
@@ -601,7 +615,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
     const source = sourceTree('same-replica-exclude', { 'common.txt': 'common\n', '.env': 'PINNED' });
     const client = await connectProcess(binary);
     try {
-      const synced = await syncWorkspace(client, matcher, {
+      const synced = await syncWorkspace(client, {
         mode: 'apply', workspaceId, source, root, excludes: [], owner: 'session:same-pin',
       });
       fs.writeFileSync(path.join(root, '.env'), 'LOCAL');
@@ -641,7 +655,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
       const manifest = JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8'));
       assert.equal(manifest.entries.some((entry) => entry.path === '.env'), false);
 
-      const full = await syncWorkspace(client, matcher, {
+      const full = await syncWorkspace(client, {
         mode: 'apply', workspaceId, source, root, excludes: ['.env'], owner: 'session:same-full',
       });
       assert.equal(full.changes.length, 0);

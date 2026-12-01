@@ -1,7 +1,9 @@
 # Test coverage
 
 The ledger for [`edge-cases.md`](edge-cases.md). Rust tests run with `cargo test`; the controller
-tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent.
+tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent. The clean-break
+migration suite skips when `FLEET_AGENT_PREV_BIN` names a v0.12.x agent; it proves the refusals,
+not compatibility.
 
 ## Covered
 
@@ -11,9 +13,8 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Handshake, version, pre-init | PROTO-03, PROTO-04 | `agent/src/session.rs` tests |
 | JSON-RPC envelopes | — | `agent/src/rpc.rs` tests |
 | Manifest digest, path validation | SYNC-05 | `agent/src/model.rs` tests |
-| Exclude/preserve matcher | SYNC-04 | `agent/src/model.rs` tests |
+| Exclude matcher (excludes only) | SYNC-04 | `agent/src/model.rs` tests |
 | Plan, commit, idempotence | SYNC-01, SYNC-02 | `agent/src/sync.rs` tests |
-| Preserve on delete | SYNC-03 | `agent/src/sync.rs` tests |
 | Two controllers, lease release on death | WS-03 | `test/v1/failure.test.js` |
 | Recovery after a dead controller | FAIL-01 | `test/v1/failure.test.js` |
 | Crash during apply, forward recovery | SYNC-08 | `test/v1/failure.test.js` |
@@ -44,7 +45,7 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | GC duration parsing, dry-run default, CLI flags, pool summary and status shape | CTL-19 | `test/unit/status.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
 | Replica addressing, ambiguous read, stale replica 0, old agent | CTL-20 | `test/v1/pool.test.js` |
 | Never-idle derived creation, background never pin/publication | CTL-21 | `test/v1/pool.test.js`, `test/v1/pin-lifecycle.test.js`, `test/v1/legacy-state.test.js` |
-| Baseline recovery, store completion, adopt and old-agent upgrade | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
+| Baseline recovery, store completion, adopt and old state-data load | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
 | Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` |
 | Scratch state migration and CLI scratch fetch | CTL-24 | `test/v1/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
 | Supervisor protocol-1 lock/discovery coexistence | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
@@ -62,24 +63,29 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Deepest-first delete ordering | CTL-37 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
 | Drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
 | Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
-| Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption; an unrecorded root is retained | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js`, `test/v1/recovery-safety.test.js` |
 | Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Root-only derived slot detection, counting, creation skip and `RECOVERY_REQUIRED` cause; empty slot keeps exhaustion | POOL-15, WS-16 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
+| Eviction hold without a birth time, without a recorded identity and for an adopted origin | POOL-16, INV-20 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
+| Adoption over a journal without state is refused with both paths | WS-17 | `agent/src/pool.rs` test, `test/v1/recovery-safety.test.js` |
 | Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
 | Adopted-workspace foreground never, verifyOnly and SYNC_REQUIRED | CTL-42 | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
 | Trash reclamation and failed-state-rename undo leaving other candidates intact | POOL-13 | `agent/src/pool.rs` tests |
 | Plain exec verifies/restores the committed manifest without a sync policy | EXEC-11 | `test/v1/legacy-state.test.js` |
 | Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
 | Damaged replicas remain selectable and heal; corrupt c0 manifest is STORE_CORRUPT when reached | CTL-43 | `agent/src/pool.rs` tests |
+| Replica list reports recovery only for human causes; live and self-healing journals are `state` | WS-15 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
 | verifyOnly drift with a missing blob is STORE_CORRUPT; with the blob it repairs | CTL-44 | `test/v1/legacy-state.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |
-| Old-agent legacy fallback | CTL-11 | `test/v1/pool.test.js` with `FLEET_AGENT_OLD_BIN` |
+| Clean-break refusal of removed agent fields | CTL-11 | `test/v1/migration.test.js`, `test/v1/clean-break.test.js` |
+| v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/v1/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
 | Plugin surface | — | `test/unit/plugin.test.js` |
 | Host selection by registry, allowlist and tags | SEL-01…SEL-08 | `test/unit/config.test.js` |
-| Optional project files and derived identity | WS-07…WS-10 | `test/unit/config.test.js` |
+| Explicit project files, CONFIG_MISSING and checkout identity | WS-07…WS-10 | `test/unit/config.test.js` |
 | Host operation allowances | HOST-01, HOST-02 | `test/unit/config.test.js` |
 | Supervisor version handover policy | HOST-03 | `test/unit/health.test.js` |
 | Draining supervisor defers replacement | HOST-08 | `test/unit/health.test.js` |
@@ -107,19 +113,48 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Manifest larger than one control frame | SYNC-15 | `test/v1/protocol.test.js` |
 | Approved first apply provisions and commits | SYNC-16 | `test/v1/protocol.test.js` |
 | Generated lease ids cannot collide | WS-13 | `test/v1/protocol.test.js` |
-| Directory-to-non-directory transition is refused | SYNC-17 | `agent/src/sync.rs` tests |
+| File/directory/symlink transitions complete through one delete pass | SYNC-17 | `agent/src/sync.rs` tests |
 | CLI rejects --sync/positionals/duplicates | CLI-02 | `test/unit/cli.test.js` |
 | --apply=false never falls back to auto | CLI-03 | `test/unit/cli.test.js` |
-| Real unmanaged directory is never replaced | SYNC-18 | `agent/src/sync.rs` tests |
+| A non-empty unmanaged directory is `OWNERSHIP_REQUIRED`, not a recursive replacement | SYNC-18 | `agent/src/sync.rs` tests |
+| Adopt M0 consent and post-adopt foreign paths | INV-01 | `agent/src/sync.rs` tests, `test/v1/invariant.test.js` |
+| Durable per-matcher grant, canonical digest and fixture | INV-02 | `agent/src/sync.rs`, `agent/src/ownership.rs` tests, `test/unit/operations.test.js` |
+| Created-root sweep and excluded/mount retention | INV-03, INV-11 | `agent/src/sync.rs` tests |
+| Policy-removal overwrite and conservative missing policy | INV-04 | `agent/src/sync.rs` tests |
+| Legacy state defaults to adopted | INV-05 | `agent/src/sync.rs` tests |
+| Path-based classification: recycled inode, hardlink, rename | INV-06 | `agent/src/sync.rs` tests |
+| Stat-cache independence of ownership classification | INV-07 | `agent/src/sync.rs` tests |
+| Folded alias is never deleted; alias children match managed names | INV-08 | `agent/src/sync.rs` tests |
+| Name probe, `NAME_COLLISION`, exact `Foo`/`foo`, preview hint vs claim probe | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/v1/protocol.test.js` |
+| File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
+| Pure sweep deepest-first, replaced delete vs overwrite, retained directory, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
+| Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
+| Root identity mismatch and unrecorded root retention | INV-13 | `agent/src/sync.rs` tests, `agent/src/pool.rs` tests |
+| `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
+| `workspace.list` managed/scratch/unreadable; `workspace.remove` plan, adopted/created/scratch rules, identity guards, retained orphans and rename rollback | WS-18…WS-25 | `agent/src/admin.rs` tests, `session::tests::workspace_list_and_remove_default_to_a_dry_run`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
+| Non-UTF-8, special file and non-preserving rejection | INV-15 | `agent/src/sync.rs` tests |
+| Full NFD and case folding | INV-16 | `agent/src/probe.rs` tests |
+| Legacy lease keeps the file and succeeds without a sweep | INV-17 | `agent/src/session.rs` test, `test/v1/invariant.test.js` |
 | One lease cannot start two jobs | EXEC-09 | `test/v1/protocol.test.js` |
 | Lock loss stops supervisor claims | HOST-10 | `test/unit/supervisor.test.js` |
 | Boolean false is an opt-out, not consent | CLI-04 | `test/unit/cli.test.js` |
 | Ownership is rechecked before the remote start | HOST-11 | `src/v1/operations.ts`, `src/supervisor/core.ts` |
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
+| Journal identity without ctime; hardlinked siblings update, delete and are overwritten | SYNC-25, SYNC-26 | `agent/src/sync.rs`, `agent/src/stat.rs` tests |
+| Crash mid-write with hardlinked siblings recovers | SYNC-27 | `agent/src/sync.rs` test, `test/v1/strategy-d.test.js` |
+| Directory birth-time identity, post-commit adoption and a recreated desired directory | SYNC-28, SYNC-29, INV-19, INV-20 | `agent/src/sync.rs`, `agent/src/stat.rs` tests, `test/v1/recovery-safety.test.js` |
+| Root identity classes, consent digest, journal/schema-3 remap and list preference | INV-13, INV-21, INV-22, INV-23 | `agent/src/workspace.rs`, `agent/src/sync.rs`, `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
+| Replica-0 consent through workspace.lease and `--accept-root` CLI parsing | INV-22 | `test/v1/recovery-safety.test.js`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
+| Consent drops the journal ownership grant before resume (claim and lease paths) | INV-22 | `pool::tests::reaccept_root_clears_the_journal_grant`, `pool::tests::claim_consent_clears_the_journal_grant_before_resume`, `session::tests::workspace_lease_consent_clears_the_journal_grant` |
+| Consent clears a state grant with no journal; workspace.lease txnId must name the journal | INV-24 | `pool::tests::no_journal_consent_clears_a_state_grant`, `session::tests::workspace_lease_requires_the_journal_txn_id` |
+| Recover with acceptRoot and no journal names the sync form | INV-21 | `test/unit/operations.test.js` |
+| Unresumable journal wins over root consent in replica.list; first materialization with a mismatched journal root is reported | INV-23 | `pool::tests::an_unresumable_journal_wins_over_root_consent_in_the_list`, `pool::tests::a_first_materialization_with_a_replaced_journal_root_is_reported` |
+| acceptRoot rejected with plan/planToken | — | `test/unit/operations.test.js`, `test/unit/cli.test.js` |
+| Root identity includes birth time; a reused inode is retained | INV-13 | `agent/src/pool.rs` test |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
-| Stale c0 skipped by pool; explicit/no-alternative recovery; legacy lease unchanged | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
-| Claim-time eviction of idle derived replicas only; held/0 survive; untracked removed | POOL-05 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
-| Legacy lease maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
+| Stale c0 skipped by pool; explicit/no-alternative recovery; recovery lock | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
+| Claim-time eviction of idle created derived replicas with a strong identity only; held/0/weak identities survive; untracked removed | POOL-05, POOL-16 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| Recovery lock maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
 | Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |
 | Pool policy persistence | POOL-08 | `agent/src/pool.rs` test |
 | Manifest publish/load/corrupt fallback | STORE-01 | `agent/src/store.rs` tests |
@@ -132,7 +167,21 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
-| Old controller against the replica-pool agent | compatibility gate | `test/v1/*.test.js` with `FLEET_AGENT_BIN` |
+| Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
+| Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/v1/clean-break.test.js` |
+| Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-20 | `test/v1/strategy-d.test.js`, `agent/src/sync.rs` tests |
+| Scratch TTL, origin/identity ownership, scratch lock, legacy adoption, statvfs preflight | WS-27 | `session::tests::scratch_ttl_sweeps_created_roots_but_keeps_adopted_roots`, `session::tests::a_running_scratch_job_blocks_removal_and_keeps_its_entry`, `test/unit/operations.test.js` |
+| Scratch TTL never selects a directory with managed markers; adoption/reopen removes a stale marker | WS-27 | `workspace::tests::scratch_ttl_skips_directories_with_managed_markers`, `workspace::tests::a_managed_open_removes_a_stale_scratch_marker_once_state_is_durable` |
+| Crashed `.remove-*` state and its root trash are collected by the next scratch open | WS-27 | `workspace::tests::an_unmanaged_open_collects_crashed_remove_leftovers` |
+| A transfer.get holds its shared scratch lock until the file is spooled | WS-27 | `session::tests::a_transfer_get_holds_the_scratch_lock_until_the_file_is_spooled` |
+| Optional workspace sizes with a shared walk budget | WS-28 | `admin::tests::size_walks_respect_the_entry_budget_and_do_not_follow_symlinks`, `test/unit/cli.test.js` |
+| Removal plan under the lock, size walk outside it | WS-29 | `admin::tests::remove_measures_deleted_bytes_outside_the_registry_lock` |
+| Plan metrics, exposed paths and byte-order top prefixes | SYNC-30 | `agent/src/sync.rs` `plan_metrics_*` tests |
+| Controller source report: special bits, special files, non-UTF-8 names, U+FFFD | SYNC-31 | `test/unit/workspace.test.js` |
+| Explicit replica eviction and CLI plan/apply | CTL-48, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
+| Advisory commit growth and replica capacity | CTL-49 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
+| Supervisor admission per host/workspace key and first-attempt retry window | CTL-46 | `test/unit/supervisor.test.js` |
+| Policy save read-modify-write | CTL-47 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
 
 ## Planned (the failure suite)
 
@@ -143,6 +192,13 @@ tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent
 | EXEC-05, EXEC-08 | Environment isolation test, crash-unknown |
 | ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
+
+## Current counts
+
+- `cd agent && nix develop .. -c cargo test`: 265 passed.
+- `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
+  v0.12 binary).
+- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.
 
 ## Rule
 

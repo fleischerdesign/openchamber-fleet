@@ -62,6 +62,8 @@ fleet init --host workstation --ssh philipp@10.10.100.20
 fleet run --host workstation -- cargo test --all-features
 fleet run --host auto --tag linux -- cargo test --all-features
 fleet sync --host workstation --plan
+fleet workspaces list --host workstation
+fleet workspaces remove old-workspace --host workstation --yes
 fleet fetch --host workstation --dest ./out -- target/release/app
 
 # projectless: explicit scratch, no project config
@@ -107,17 +109,19 @@ The repository builds three artifacts from one controller core:
 The extension contributes native tool cards/tables, a project configuration panel, a read-only Work
 Status section and the OpenCode plugin. It is a normal runtime extension: install it from Settings →
 Extensions and approve the declared service and plugin permissions. The panel edits the same local
-XDG configuration as the CLI: hosts are machine-level, projects only state requirements and own
-excludes; an allowlist is optional and a project file is optional too. An unconfigured project
-derives a safe, isolated workspace; a host's `allow` field can limit it to scratch or transfers.
-Nothing is written to the repository. It uses only public
+XDG configuration as the CLI: hosts are machine-level, projects state requirements and own
+excludes. A project file is required; run `fleet init` in the project. Without one the controller
+reports `CONFIG_MISSING`. On first run the panel fills both editors from the existing host
+registry, reports `configMissing`, and only writes the project file when the form is saved; it
+never invents a workspace. A host's `allow` field can limit it to scratch or transfers. Nothing is written to the repository. It uses only public
 OpenChamber SDK and OpenCode plugin APIs; Nix is an optional packaging path, not a runtime
 requirement.
 
 A chat without a project uses OpenChamber's internal chat-data directory. Fleet then falls back to a
 configured **default workspace** (`fleet default /path/to/project`); the status section names it and
-the tools operate on that project. A real project without Fleet configuration still reports that it
-is unconfigured; it never silently borrows another project. No `fleet.json` is required.
+the tools operate on that project. A real project without Fleet configuration is `CONFIG_MISSING`
+until `fleet init`; it never silently borrows another project. `fleet.json` is legacy only and is
+never required.
 
 Without OpenChamber, install the npm package and add `openchamber-fleet/plugin` to OpenCode's plugin
 list. That path provides the ten tools and the CLI, but not the OpenChamber panel or status section.
@@ -174,7 +178,7 @@ there is no per-run switch in the UI.
 
 - One writer: canonical → replica; conflicts cannot occur.
 - A command runs only at the generation the caller expected (`GENERATION_MISMATCH` otherwise).
-- Excluded and preserved paths are never deleted; unmanaged files are never touched.
+- Excluded paths are never deleted or repaired; unmanaged files are never touched.
 - An unreachable node fails; there is no local fallback.
 - A crashed sync leaves the previous generation or `RECOVERY`, never a half-applied tree marked
   current.
@@ -224,6 +228,9 @@ npm ci && npm run build
 cargo test --manifest-path agent/Cargo.toml
 npm test             # TypeScript tests; set FLEET_AGENT_BIN to the built agent
 ```
+
+The migration suite skips when `FLEET_AGENT_PREV_BIN` is unset; it names a v0.12.x agent and proves
+the clean-break refusals, not compatibility. Controller and agent must be upgraded together.
 
 ## License
 

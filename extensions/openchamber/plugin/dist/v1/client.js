@@ -66,26 +66,42 @@ export class AgentClient {
         let result;
         try {
             result = (await provisional.request('session.initialize', {
-                protocol: { major: 1, minor: 1 },
+                protocol: { major: 1, minor: 3 },
                 client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
                 capabilities: options.capabilities ?? [],
             }, options.timeoutMs ?? 15_000));
         }
         catch (error) {
+            const detail = provisional.stderrSummary();
+            provisional.close();
             if (error instanceof AgentError && error.code === 'INVALID_FRAME') {
-                const detail = provisional.stderrSummary();
-                provisional.close();
                 if (detail !== '') {
                     throw new AgentError('INVALID_FRAME', `agent connection failed: ${detail}`, error.retryable, error.details);
                 }
             }
+            // An older release refuses the protocol 1.3 required capabilities. There is exactly one
+            // connection attempt and no fallback: report the version mismatch, not a capability probe.
+            if (error instanceof AgentError && error.code === 'UNSUPPORTED_CAPABILITY') {
+                throw new AgentError('UNSUPPORTED_PROTOCOL', `the agent is not a protocol 1.3 peer (${error.message}); upgrade controller and agent together`, false, error.details);
+            }
             throw error;
         }
-        if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor < 1) {
-            throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide protocol 1.1');
+        if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor !== 3) {
+            provisional.close();
+            throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide exactly protocol 1.3; upgrade controller and agent together');
+        }
+        // One managed-sync contract. Every 1.3 agent provides all three; a missing one is a broken
+        // or mismatched install, never a reason to fall back.
+        for (const capability of ['workspace.replicas@1', 'workspace.policy@1', 'workspace.invariant@1']) {
+            const name = capability.split('@')[0];
+            if (result.capabilities?.[capability] !== 1 && result.capabilities?.[name] !== 1) {
+                provisional.close();
+                throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${capability}; upgrade controller and agent together`);
+            }
         }
         const maxData = result.limits?.maxData;
         if (typeof maxData !== 'number' || !Number.isFinite(maxData) || maxData <= DATA_HEADER_BYTES) {
+            provisional.close();
             throw new AgentError('UNSUPPORTED_CAPABILITY', `agent maxData ${String(maxData)} cannot carry a stream header`);
         }
         return new AgentClient(transport, result);

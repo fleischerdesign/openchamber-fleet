@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { compileExcludes } from '../../dist/config.js';
+import { compileMatcherDigest } from '../../dist/v1/operations.js';
 import {
   connectProcess,
   downloadFile,
@@ -33,7 +33,6 @@ fs.writeFileSync(path.join(source, 'src/app.txt'), 'hello v1\n');
 fs.mkdirSync(path.join(source, 'target'), { recursive: true });
 fs.writeFileSync(path.join(source, 'target/build.bin'), 'excluded\n');
 
-const matcher = compileExcludes(['target/']);
 let client;
 
 before(async () => {
@@ -47,7 +46,7 @@ after(async () => {
 
 describe('fleet.agent.v1 controller', { skip: !available && `agent binary not built at ${binary}` }, () => {
   test('syncs a workspace over the protocol', async () => {
-    const result = await syncWorkspace(client, matcher, {
+    const result = await syncWorkspace(client, {
       workspaceId: 'v1-test',
       source,
       root: replica,
@@ -58,7 +57,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     assert.equal(fs.readFileSync(path.join(replica, 'src/app.txt'), 'utf8'), 'hello v1\n');
     assert.equal(fs.existsSync(path.join(replica, 'target/build.bin')), false);
 
-    const second = await syncWorkspace(client, matcher, {
+    const second = await syncWorkspace(client, {
       workspaceId: 'v1-test',
       source,
       root: replica,
@@ -67,7 +66,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     });
     assert.deepEqual(second.changes, []);
 
-    const noop = await syncWorkspace(client, matcher, {
+    const noop = await syncWorkspace(client, {
       workspaceId: 'v1-test',
       source,
       root: replica,
@@ -76,6 +75,44 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     });
     assert.deepEqual(noop.changes, []);
     assert.equal(noop.generation, result.generation, 'a no-op apply must not bump the generation');
+  });
+
+  test('plans and applies names that differ only in case on an exact filesystem', async (t) => {
+    const caseSource = path.join(base, 'case-source');
+    const caseReplica = path.join(base, 'case-replica');
+    fs.mkdirSync(caseSource, { recursive: true });
+    fs.writeFileSync(path.join(caseSource, 'Makefile'), 'upper\n');
+    fs.writeFileSync(path.join(caseSource, 'makefile'), 'lower\n');
+    const probe = path.join(base, 'CASE-PROBE');
+    fs.writeFileSync(probe, '');
+    const folds = fs.existsSync(probe.toLowerCase());
+    fs.rmSync(probe, { force: true });
+    if (folds) {
+      t.skip('case-folding filesystem');
+      return;
+    }
+    const plan = await syncWorkspace(client, {
+      mode: 'plan',
+      workspaceId: 'v1-case-names',
+      source: caseSource,
+      root: caseReplica,
+      excludes: [],
+    });
+    assert.equal(
+      plan.changes.filter((change) => change.action === 'add').length,
+      2,
+      JSON.stringify(plan.changes),
+    );
+    const applied = await syncWorkspace(client, {
+      mode: 'apply',
+      workspaceId: 'v1-case-names',
+      source: caseSource,
+      root: caseReplica,
+      excludes: [],
+    });
+    assert.ok(applied.generation >= 1, JSON.stringify(applied));
+    assert.equal(fs.readFileSync(path.join(caseReplica, 'Makefile'), 'utf8'), 'upper\n');
+    assert.equal(fs.readFileSync(path.join(caseReplica, 'makefile'), 'utf8'), 'lower\n');
   });
 
   test('batches a manifest larger than one control frame', async () => {
@@ -87,7 +124,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     for (let index = 0; index < 1300; index += 1) {
       fs.symlinkSync(target, path.join(many, `${prefix}-${String(index).padStart(4, '0')}`));
     }
-    const result = await syncWorkspace(client, compileExcludes([]), {
+    const result = await syncWorkspace(client, {
       workspaceId: 'v1-many',
       source: many,
       root: manyReplica,
@@ -100,7 +137,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
 
   test('plan previews an absent replica without creating root or state', async () => {
     const previewRoot = path.join(base, 'preview-replica');
-    const result = await syncWorkspace(client, matcher, {
+    const result = await syncWorkspace(client, {
       workspaceId: 'v1-preview',
       source,
       root: previewRoot,
@@ -118,7 +155,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     const firstReplica = path.join(base, 'first-apply-replica');
     fs.mkdirSync(firstSource, { recursive: true });
     fs.writeFileSync(path.join(firstSource, 'first.txt'), 'first apply\n');
-    const planned = await syncWorkspace(client, compileExcludes([]), {
+    const planned = await syncWorkspace(client, {
       workspaceId: 'v1-first-apply',
       source: firstSource,
       root: firstReplica,
@@ -127,7 +164,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     });
     assert.ok(planned.planToken);
     assert.equal(fs.existsSync(firstReplica), false);
-    const applied = await syncWorkspace(client, compileExcludes([]), {
+    const applied = await syncWorkspace(client, {
       workspaceId: 'v1-first-apply',
       source: firstSource,
       root: firstReplica,
@@ -145,7 +182,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     fs.mkdirSync(bigSource, { recursive: true });
     const big = crypto.randomBytes(5 * 1024 * 1024);
     fs.writeFileSync(path.join(bigSource, 'big.bin'), big);
-    const result = await syncWorkspace(client, compileExcludes([]), {
+    const result = await syncWorkspace(client, {
       workspaceId: 'v1-big',
       source: bigSource,
       root: bigReplica,
@@ -156,19 +193,26 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     assert.equal(fs.readFileSync(path.join(bigReplica, 'big.bin')).length, big.length);
   });
 
-  test('plan refuses adopt before changing an existing directory', async () => {
+  test('plan previews an adopt without changing the existing directory', async () => {
     const root = path.join(base, 'adopt-replica');
     fs.mkdirSync(root, { recursive: true, mode: 0o755 });
     fs.chmodSync(root, 0o755);
-    await assert.rejects(syncWorkspace(client, matcher, {
-      workspaceId: 'v1-test',
+    fs.writeFileSync(path.join(root, 'existing.txt'), 'existing');
+    const result = await syncWorkspace(client, {
+      workspaceId: 'adopt-preview',
       source,
       root,
       excludes: ['target/'],
       mode: 'plan',
       adopt: true,
-    }), /adopt is only valid/);
+    });
+    assert.ok(
+      result.changes.some((change) => change.path === 'existing.txt' && change.action === 'delete'),
+      JSON.stringify(result.changes),
+    );
     assert.equal(fs.statSync(root).mode & 0o777, 0o755);
+    assert.equal(fs.readFileSync(path.join(root, 'existing.txt'), 'utf8'), 'existing');
+    assert.equal(fs.existsSync(path.join(state, 'adopt-preview/state.json')), false);
   });
 
   test('executes in the replica and streams output', async () => {
@@ -357,62 +401,68 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     assert.equal(fs.existsSync(path.join(state, 'readonly-absent')), false);
   });
 
-  test('binds a lease to the workspace that acquired it', async () => {
+  test('binds a claim to the workspace that acquired it', async () => {
     await client.request('workspace.open', {
       workspaceId: 'v1-transfer',
       root: path.join(base, 'transfer-replica'),
       adopt: false,
     });
-    const lease = await client.request('workspace.lease', {
+    const matcherDigest = await compileMatcherDigest(client, []);
+    const claim = await client.request('replica.claim', {
       workspaceId: 'v1-test',
-      operationId: 'cross-workspace-lease',
-      ttlMs: 60_000,
+      operationId: 'cross-workspace-claim',
+      excludes: [],
+      matcherDigest,
     });
     try {
       await assert.rejects(client.request('exec.start', {
         workspaceId: 'v1-transfer',
-        leaseId: lease.leaseId,
+        claimId: claim.claimId,
         expectedGeneration: 0,
         argv: ['true'],
       }), (error) => error.code === 'LEASE_MISMATCH');
     } finally {
-      await client.request('workspace.release', { leaseId: lease.leaseId });
+      await client.request('replica.release', { claimId: claim.claimId });
     }
   });
 
-  test('one lease cannot start two jobs in the same workspace', async () => {
+  test('one claim cannot start two jobs in the same workspace', async () => {
     const root = path.join(base, 'parallel-exec-replica');
     await client.request('workspace.open', { workspaceId: 'parallel-exec', root, adopt: false });
-    const granted = await client.request('workspace.lease', { workspaceId: 'parallel-exec', operationId: 'parallel', ttlMs: 60_000 });
+    const matcherDigest = await compileMatcherDigest(client, []);
+    const granted = await client.request('replica.claim', {
+      workspaceId: 'parallel-exec', operationId: 'parallel', excludes: [], matcherDigest,
+    });
     const first = await client.request('exec.start', {
       workspaceId: 'parallel-exec',
-      leaseId: granted.leaseId,
+      claimId: granted.claimId,
       expectedGeneration: 0,
       argv: ['sh', '-c', 'sleep 1'],
     });
     await assert.rejects(
       client.request('exec.start', {
         workspaceId: 'parallel-exec',
-        leaseId: granted.leaseId,
+        claimId: granted.claimId,
         expectedGeneration: 0,
         argv: ['true'],
       }),
       (error) => error.code === 'WORKSPACE_BUSY',
     );
     await client.request('exec.cancel', { jobId: first.jobId, graceMs: 1000 });
-    await client.request('workspace.release', { leaseId: granted.leaseId }).catch(() => {});
+    await client.request('replica.release', { claimId: granted.claimId }).catch(() => {});
   });
 
-  test('leases are agent-generated and cannot collide across workspaces', async () => {
+  test('claims are agent-generated and cannot collide across workspaces', async () => {
     const rootA = path.join(base, 'lease-a-replica');
     const rootB = path.join(base, 'lease-b-replica');
     await client.request('workspace.open', { workspaceId: 'lease-a', root: rootA, adopt: false });
     await client.request('workspace.open', { workspaceId: 'lease-b', root: rootB, adopt: false });
-    const a = await client.request('workspace.lease', { workspaceId: 'lease-a', operationId: 'same-operation', ttlMs: 60_000 });
-    const b = await client.request('workspace.lease', { workspaceId: 'lease-b', operationId: 'same-operation', ttlMs: 60_000 });
-    assert.notEqual(a.leaseId, b.leaseId);
-    await client.request('workspace.release', { leaseId: a.leaseId });
-    await client.request('workspace.release', { leaseId: b.leaseId });
+    const matcherDigest = await compileMatcherDigest(client, []);
+    const a = await client.request('replica.claim', { workspaceId: 'lease-a', operationId: 'same-operation', excludes: [], matcherDigest });
+    const b = await client.request('replica.claim', { workspaceId: 'lease-b', operationId: 'same-operation', excludes: [], matcherDigest });
+    assert.notEqual(a.claimId, b.claimId);
+    await client.request('replica.release', { claimId: a.claimId });
+    await client.request('replica.release', { claimId: b.claimId });
   });
 
   test('an apply only accepts the plan token it was given', async () => {
@@ -420,7 +470,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     const applyReplica = path.join(base, 'token-replica');
     fs.mkdirSync(applySource, { recursive: true });
     fs.writeFileSync(path.join(applySource, 'file.txt'), 'first\n');
-    await syncWorkspace(client, compileExcludes([]), {
+    await syncWorkspace(client, {
       workspaceId: 'v1-token',
       source: applySource,
       root: applyReplica,
@@ -428,7 +478,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
       mode: 'apply',
     });
     fs.writeFileSync(path.join(applySource, 'file.txt'), 'second\n');
-    const planned = await syncWorkspace(client, compileExcludes([]), {
+    const planned = await syncWorkspace(client, {
       workspaceId: 'v1-token',
       source: applySource,
       root: applyReplica,
@@ -437,7 +487,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
     });
     assert.ok(planned.planToken);
     fs.writeFileSync(path.join(applySource, 'file.txt'), 'third\n');
-    await assert.rejects(syncWorkspace(client, compileExcludes([]), {
+    await assert.rejects(syncWorkspace(client, {
       workspaceId: 'v1-token',
       source: applySource,
       root: applyReplica,
@@ -480,7 +530,7 @@ describe('fleet.agent.v1 controller', { skip: !available && `agent binary not bu
 
 describe('large artifact', { skip: !available && `agent binary not built at ${binary}` }, () => {
   test('fetches a multi-frame artifact with digest verification', async () => {
-    await syncWorkspace(client, matcher, {
+    await syncWorkspace(client, {
       workspaceId: 'v1-test',
       source,
       root: replica,

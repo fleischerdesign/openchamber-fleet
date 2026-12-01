@@ -63,7 +63,7 @@
     {
       "code": "UNSUPPORTED_METADATA",
       "retryable": false,
-      "meaning": "hardlink, special file, or non-portable mode"
+      "meaning": "a hardlink, non-UTF-8 name, special file, non-portable mode, or a destination that rewrites names without folding; data carries {path?, reason}"
     },
     {
       "code": "PLAN_MISMATCH",
@@ -144,6 +144,36 @@
       "code": "WORKSPACE_MANAGED",
       "retryable": false,
       "meaning": "workspace already has managed state and cannot be registered as unmanaged"
+    },
+    {
+      "code": "POLICY_MISMATCH",
+      "retryable": false,
+      "meaning": "the supplied matcherDigest does not name the matcher compiled from the raw excludes"
+    },
+    {
+      "code": "NAME_COLLISION",
+      "retryable": false,
+      "meaning": "two desired names fold to one entry on the destination filesystem"
+    },
+    {
+      "code": "OWNERSHIP_REQUIRED",
+      "retryable": false,
+      "meaning": "the plan would delete or overwrite foreign paths; inspect the list and grant ownership explicitly"
+    },
+    {
+      "code": "STATE_TOO_OLD",
+      "retryable": false,
+      "meaning": "the journal is older than this agent's schema 3; finish it with the agent that wrote it or move it aside deliberately, never by deleting the tree"
+    },
+    {
+      "code": "STATE_TOO_NEW",
+      "retryable": false,
+      "meaning": "the journal uses a newer schema than this agent supports; upgrade fleet-agent"
+    },
+    {
+      "code": "ROOT_MISMATCH",
+      "retryable": false,
+      "meaning": "the root's current (dev, ino, birthNs) does not match the identity recorded in state, the state records another root path, or a root has no journal or committed state (reason unrecorded); Unverifiable offers an opaque consentDigest, Replaced or Missing is never re-accepted"
     }
   ]
 }

@@ -2,12 +2,6 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { AgentError } from './errors.js';
-export function supportsReplicaPool(client) {
-    const capabilities = client?.info?.capabilities ?? {};
-    // The agent advertises capability names; accept the versioned spelling used by
-    // controllers that inspect the requested capability list as well.
-    return capabilities['workspace.replicas@1'] === 1 || capabilities['workspace.replicas'] === 1;
-}
 /** Stable affinity key for CLI and other non-plugin callers; operation ids distinguish runs. */
 export function processOwner(prefix = 'cli') {
     return `${prefix}@${os.hostname()}`;
@@ -21,7 +15,7 @@ class Claim {
     manifestDigest;
     created;
     verified;
-    legacy;
+    matcherDigest;
     synced = false;
     released = false;
     releasing;
@@ -34,7 +28,7 @@ class Claim {
         this.manifestDigest = value.manifestDigest;
         this.created = value.created;
         this.verified = value.verified;
-        this.legacy = value.legacy;
+        this.matcherDigest = value.matcherDigest;
     }
     markSynced(generation, manifestDigest) {
         this.generation = generation;
@@ -48,12 +42,7 @@ class Claim {
             return this.releasing;
         this.releasing = (async () => {
             try {
-                if (this.legacy) {
-                    await this.client.request('workspace.release', { leaseId: this.id });
-                }
-                else {
-                    await this.client.request('replica.release', { claimId: this.id });
-                }
+                await this.client.request('replica.release', { claimId: this.id });
                 this.released = true;
             }
             catch (error) {
@@ -80,36 +69,14 @@ function poolExhausted(error) {
     const text = Array.isArray(holders) && holders.length > 0 ? JSON.stringify(holders) : '[]';
     return new AgentError(error.code, `${error.message} (holders: ${text})`, error.retryable, error.details);
 }
-/**
- * Acquire one replica claim. A pool-capable agent gets `replica.claim`; an old
- * agent keeps the legacy workspace lease (replica 0).
- */
+/** Acquire one replica claim. Protocol 1.3 has one contract: the claim carries its matcher. */
 export async function acquireClaim(client, options) {
     throwIfAborted(options.signal);
+    if (options.matcherDigest === undefined) {
+        throw new AgentError('INVALID_REQUEST', 'a replica claim requires matcherDigest');
+    }
     const operation = options.operationId ?? `claim-${crypto.randomBytes(6).toString('hex')}`;
     try {
-        if (!supportsReplicaPool(client)) {
-            const result = (await client.request('workspace.lease', {
-                workspaceId: options.workspaceId,
-                operationId: operation,
-                ttlMs: 600_000,
-            }));
-            const claim = new Claim(client, {
-                id: result.leaseId,
-                replicaId: 0,
-                root: options.root,
-                generation: result.generation,
-                manifestDigest: '',
-                created: false,
-                verified: false,
-                legacy: true,
-            });
-            if (options.signal?.aborted) {
-                await claim.release();
-                throw new AgentError('CANCELLED', 'operation cancelled');
-            }
-            return claim;
-        }
         const result = (await client.request('replica.claim', {
             workspaceId: options.workspaceId,
             operationId: operation,
@@ -120,6 +87,9 @@ export async function acquireClaim(client, options) {
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
             ...(options.verify === undefined ? {} : { verify: options.verify }),
+            ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
+            matcherDigest: options.matcherDigest,
+            excludes: options.excludes,
         }));
         const claim = new Claim(client, {
             id: result.claimId,
@@ -129,7 +99,7 @@ export async function acquireClaim(client, options) {
             manifestDigest: result.manifestDigest,
             created: result.created === true,
             verified: result.verified === true,
-            legacy: false,
+            matcherDigest: result.matcherDigest ?? options.matcherDigest,
         });
         if (options.signal?.aborted) {
             await claim.release();

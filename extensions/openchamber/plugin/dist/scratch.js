@@ -1,6 +1,6 @@
 /** Explicit remote-only workspace for sessions without a local source tree. */
 import crypto from 'node:crypto';
-import { compileExcludes, loadHostsOnlyConfig } from './config.js';
+import { loadHostsOnlyConfig } from './config.js';
 export function scratchIdentity(seed) {
     const digest = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 16);
     return {
@@ -25,7 +25,6 @@ export function scratchConfig(options) {
         excludes: [],
         env: {},
         shell: 'bash',
-        excludeMatcher: compileExcludes([]),
         source: 'scratch',
     };
 }

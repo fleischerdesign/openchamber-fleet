@@ -3,7 +3,6 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  compileExcludes,
   hostAllows,
   isOpenChamberInternalDirectory,
   loadConfigDocuments,
@@ -24,7 +23,6 @@ import {
 import { poolSummary, replicaState } from '../../../src/status.js';
 import { AgentError } from '../../../src/v1/errors.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
-import { supportsReplicaPool } from '../../../src/v1/claim.js';
 import {
   connectSsh,
   inspectRecovery,
@@ -77,7 +75,7 @@ function errorLabel(error: unknown): string {
     case 'WORKSPACE_UNKNOWN':
       return 'Not synced';
     case 'config-missing':
-      return 'Not configured';
+      return 'Run fleet init';
     case 'config-invalid':
       return 'Configuration error';
     case 'node-unreachable':
@@ -176,7 +174,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
       ? `The configured Fleet default workspace is unusable: ${fields.message}`
       : missing
         ? internal
-          ? 'No project selected. Remote-only tools work with target="scratch"; set a default workspace for sync.'
+          ? 'No project selected. Run `fleet init` in a project, set a default workspace for sync, or use target="scratch" remotely.'
           : 'Fleet is not configured for this project. Use the Fleet panel or run `fleet init`; a legacy fleet.json is not required.'
         : `${fields.code}: ${fields.message}`;
     const view: GuestStatusView = {
@@ -200,9 +198,8 @@ async function refresh(directory: string): Promise<GuestStatusView> {
     const client = await connectSsh(host, { agentPath: agentPath() });
     try {
       const info = await status(client, config.name, host.root);
-      const supported = supportsReplicaPool(client);
       let pool = null;
-      if (supported) {
+      {
         try {
           await openWorkspaceReadOnly(client, config.name, host.root);
         } catch {
@@ -214,7 +211,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
           // A replica.list failure must not turn the host row into an error.
         }
       }
-      return { alias, info, summary: poolSummary({ supported, pool }) };
+      return { alias, info, summary: poolSummary({ supported: true, pool }) };
     } finally {
       client.close();
     }
@@ -352,7 +349,7 @@ const server = http.createServer(async (request, response) => {
       const excludes = [...new Set([...config.excludes, ...(Array.isArray(body.excludes) ? body.excludes.map(String) : [])])];
       const client = await connectSsh(host, { agentPath: agentPath() });
       try {
-        const result = await syncWorkspace(client, compileExcludes(excludes), {
+        const result = await syncWorkspace(client, {
           workspaceId: config.name,
           source: config.dir,
           root: host.root,
@@ -371,6 +368,7 @@ const server = http.createServer(async (request, response) => {
             planToken: result.planToken ?? null,
             changes: result.changes.length,
             needed: result.needed.length,
+            source: result.source,
             items: result.changes.slice(0, 200),
           },
         });

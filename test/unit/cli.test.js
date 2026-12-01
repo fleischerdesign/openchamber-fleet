@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { defaultWorkspaceName } from '../../dist/config.js';
+import { acquireClaim } from '../../dist/v1/claim.js';
+import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/v1/operations.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cli-'));
 const cli = path.resolve('bin/fleet.js');
@@ -77,6 +79,38 @@ describe('fail-closed command flags', () => {
     const fetch = spawnSync(process.execPath, [cli, 'fetch', '--host', 'mob', '--dest', '.', '--replica', '-1', '--config-dir', configDir, '--', 'artifact'], { cwd: root, encoding: 'utf8' });
     assert.equal(fetch.status, 2);
     assert.match(fetch.stderr, /--replica needs a non-negative integer/);
+  });
+
+  test('sync and recover reject a malformed --accept-root before SSH', () => {
+    const { root, configDir } = configured();
+    const badSync = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--apply', '--accept-root', '1:nope', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(badSync.status, 2);
+    assert.match(badSync.stderr, /accept-root/);
+    const badRecover = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'mob', '--accept-root', 'nope', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(badRecover.status, 2);
+    assert.match(badRecover.stderr, /accept-root/);
+    const conflict = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--apply', '--replica', '0',
+      '--accept-root', `1:sha256:${'0'.repeat(64)}`, '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(conflict.status, 2);
+    assert.match(conflict.stderr, /different replicas/);
+    const plan = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--plan', '--accept-root', `0:sha256:${'0'.repeat(64)}`,
+      '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(plan.status, 2);
+    assert.match(plan.stderr, /re-accept the root first/);
+    const token = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'mob', '--apply', '--plan-token', 'token',
+      '--accept-root', `0:sha256:${'0'.repeat(64)}`, '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(token.status, 2);
+    assert.match(token.stderr, /re-accept the root first/);
   });
 
   test('run treats --apply=false as invalid instead of falling back to auto', () => {
@@ -218,5 +252,479 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
     ], { cwd: root, encoding: 'utf8', env });
     assert.equal(fetched.status, 0, fetched.stderr);
     assert.equal(fs.readFileSync(path.join(destination, 'input.txt'), 'utf8'), 'scratch through the CLI\n');
+  });
+});
+
+describe('CLI workspaces own through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('lists the foreign paths and grants only with --yes', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'own-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, remoteRoot, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
+    fs.writeFileSync(path.join(remoteRoot, 'existing.txt'), 'existing\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'own-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+
+    const adopt = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'local', '--apply', '--adopt', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(adopt.status, 0, adopt.stderr);
+    fs.writeFileSync(path.join(remoteRoot, 'late.txt'), 'late\n');
+
+    const dry = spawnSync(process.execPath, [
+      cli, 'workspaces', 'own', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /foreign 1 path/);
+    assert.match(dry.stdout, /late\.txt/);
+    assert.match(dry.stdout, /not granted/);
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'late.txt')), true, 'a dry run must not grant or delete');
+
+    const granted = spawnSync(process.execPath, [
+      cli, 'workspaces', 'own', '--host', 'local', '--yes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(granted.status, 0, granted.stderr);
+    assert.match(granted.stdout, /late\.txt/);
+    assert.match(granted.stdout, /granted/);
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'late.txt')), false);
+
+    const clean = spawnSync(process.execPath, [
+      cli, 'workspaces', 'own', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.match(clean.stdout, /foreign 0 path/);
+    assert.match(clean.stdout, /no grant required/);
+  });
+});
+
+
+describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('reports every blocked replica instead of READY', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'recover-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'recover-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'recover-cli',
+        source: path.join(project),
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: 'recover-cli', root: remoteRoot, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, {
+          workspaceId: 'recover-cli',
+          source: path.join(project),
+          root: remoteRoot,
+          excludes: [],
+          mode: 'apply',
+          claim: derived,
+        });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+      // A state file that parses but records another root blocks the derived replica.
+      const stateFile = path.join(stateDir, 'recover-cli', 'replicas', '1', 'state.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      state.root = '/somewhere/else';
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+
+    const text = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /RECOVERY/);
+    assert.doesNotMatch(text.stdout, /READY/);
+    assert.match(text.stdout, /replica 1: ROOT_MISMATCH/);
+
+    const json = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(json.status, 0, json.stderr);
+    const result = JSON.parse(json.stdout);
+    assert.equal(result.state, 'RECOVERY');
+    assert.equal(result.blocked.length, 1);
+    assert.equal(result.blocked[0].replicaId, 1);
+    assert.equal(result.blocked[0].code, 'ROOT_MISMATCH');
+  });
+
+  test('prints consent for a journaled replica 0 whose recovery fails on the root', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'recover-consent-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'consent through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'recover-consent',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'recover-consent',
+        source: path.join(project),
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+
+    const workspaceState = path.join(stateDir, 'recover-consent');
+    const stateFile = path.join(workspaceState, 'state.json');
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const actual = fs.statSync(remoteRoot);
+    fs.writeFileSync(path.join(workspaceState, 'journal.json'), JSON.stringify({
+      schema: 3,
+      txnId: 'cli-consent-txn',
+      workspace: 'recover-consent',
+      baseGeneration: state.generation,
+      phase: 'applying',
+      policy: { excludes: [] },
+      matcherDigest: state.policy.matcherDigest,
+      claimId: 'cli-consent-claim',
+      replicaId: 0,
+      entries: [],
+      rootIdentity: { dev: actual.dev, ino: actual.ino },
+      startedAt: Date.now(),
+    }));
+    state.rootIdentity = { dev: actual.dev + 1, ino: actual.ino };
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+
+    const result = spawnSync(process.execPath, [
+      cli, 'recover', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /ROOT_MISMATCH/);
+    assert.match(result.stderr, /consent: fleet recover --host local --accept-root sha256:[0-9a-f]{64}/);
+  });
+});
+
+describe('CLI workspaces list/remove through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('lists a managed workspace and removes it only with --yes', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'admin-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'admin through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'admin-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'admin-cli',
+        source: project,
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+    const stateDirEntry = path.join(stateDir, 'admin-cli');
+    assert.equal(fs.existsSync(stateDirEntry), true);
+    assert.equal(fs.existsSync(remoteRoot), true);
+
+    const listed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'list', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(listed.status, 0, listed.stderr);
+    const workspaces = JSON.parse(listed.stdout).workspaces;
+    const entry = workspaces.find((workspace) => workspace.workspaceId === 'admin-cli');
+    assert.ok(entry, listed.stdout);
+    assert.equal(entry.kind, 'managed');
+    assert.equal(entry.root, remoteRoot);
+
+    const sized = spawnSync(process.execPath, [
+      cli, 'workspaces', 'list', '--host', 'local', '--sizes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(sized.status, 0, sized.stderr);
+    assert.match(sized.stdout, /size: \d+ bytes in \d+ entries/);
+
+    const plan = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'admin-cli', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /not removed/);
+    assert.equal(fs.existsSync(stateDirEntry), true);
+    assert.equal(fs.existsSync(remoteRoot), true);
+
+    const removed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'admin-cli', '--host', 'local', '--yes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(fs.existsSync(stateDirEntry), false);
+    assert.equal(fs.existsSync(remoteRoot), false);
+  });
+
+  test('evicts one derived replica only with --yes and refuses a held-backed replica', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'evict-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'evict through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'evict-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'evict-cli',
+        source: project,
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: 'evict-cli', root: remoteRoot, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, {
+          workspaceId: 'evict-cli',
+          source: project,
+          root: remoteRoot,
+          excludes: [],
+          mode: 'apply',
+          claim: derived,
+        });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+    const derivedState = path.join(stateDir, 'evict-cli', 'replicas', '1');
+    const derivedRoot = path.join(remoteRoot + '.fleet', 'replicas', '1');
+    assert.equal(fs.existsSync(derivedState), true);
+    assert.equal(fs.existsSync(derivedRoot), true);
+
+    const plan = spawnSync(process.execPath, [
+      cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /would evict/);
+    assert.equal(fs.existsSync(derivedRoot), true, 'a plan must not evict');
+
+    // An adopted derived replica is not Fleet-owned: --yes reports evicted:false and exits non-zero.
+    // Edit the origin as text: birthNs exceeds JS's safe integer range and must not be round-tripped
+    // through JSON.parse/stringify.
+    const stateFile = path.join(derivedState, 'state.json');
+    const original = fs.readFileSync(stateFile, 'utf8');
+    const adopted = original.replace(/"origin":\s*"created"/, '"origin": "adopted"');
+    assert.notEqual(adopted, original, 'the derived state must record its origin');
+    fs.writeFileSync(stateFile, adopted);
+    const refused = spawnSync(process.execPath, [
+      cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--yes', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.notEqual(refused.status, 0);
+    assert.equal(JSON.parse(refused.stdout).evicted, false, `${refused.stdout}\n${refused.stderr}`);
+    assert.match(refused.stderr, /not-owned/);
+    assert.equal(fs.existsSync(derivedRoot), true);
+
+    fs.writeFileSync(stateFile, original);
+    const evicted = spawnSync(process.execPath, [
+      cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--yes', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(evicted.status, 0, evicted.stderr);
+    const applied = JSON.parse(evicted.stdout);
+    assert.equal(applied.evicted, true);
+    assert.equal(applied.replicaId, 1);
+    assert.equal(fs.existsSync(derivedRoot), false);
+    assert.equal(fs.existsSync(derivedState), false);
+  });
+
+  test('lists and removes with only a host registry', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'admin-hosts-only-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'hosts only\n');
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { local: { ssh: 'u@local', port: 22 } },
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'hosts-only',
+        source: project,
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+    const stateDirEntry = path.join(stateDir, 'hosts-only');
+    assert.equal(fs.existsSync(stateDirEntry), true);
+
+    const listed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'list', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(listed.status, 0, listed.stderr);
+    const workspaces = JSON.parse(listed.stdout).workspaces;
+    assert.deepEqual(workspaces.map((entry) => entry.workspaceId), ['hosts-only']);
+    assert.equal(workspaces[0].root, remoteRoot);
+
+    const removed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'hosts-only', '--host', 'local', '--yes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(fs.existsSync(stateDirEntry), false);
+    assert.equal(fs.existsSync(remoteRoot), false);
+
+    const tombstone = path.join(stateDir, '.remove-ghost@123');
+    fs.mkdirSync(tombstone);
+
+    const unknown = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'ghost', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(unknown.status, 0, unknown.stderr);
+    const parsed = JSON.parse(unknown.stdout);
+    assert.equal(parsed.workspaceId, 'ghost');
+    assert.equal(parsed.removed, false);
+    assert.equal(parsed.reason, 'unknown');
+    assert.equal(fs.existsSync(tombstone), true, 'a dry run must not collect the tombstone');
+
+    const healed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'ghost', '--host', 'local', '--yes', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(healed.status, 0, healed.stderr);
+    assert.equal(JSON.parse(healed.stdout).reason, 'unknown');
+    assert.equal(fs.existsSync(tombstone), false, 'the CLI must call the agent to heal a tombstone');
   });
 });

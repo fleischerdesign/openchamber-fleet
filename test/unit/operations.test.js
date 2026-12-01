@@ -3,11 +3,48 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
 import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+describe('admin request timeouts', () => {
+  test('remove and evict allow long synchronous measurements', async () => {
+    const calls = [];
+    const client = {
+      request: async (method, params, timeoutMs) => {
+        calls.push([method, params, timeoutMs]);
+        if (method === 'workspace.remove') return { workspaceId: 'w', dryRun: true, removed: false };
+        if (method === 'replica.evict') {
+          return { workspaceId: 'w', replicaId: 1, dryRun: true, evicted: false, wouldEvict: true, root: '/r' };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await removeWorkspace(client, 'w', '/replica', true, false);
+    await evictReplica(client, 'w', '/replica', 1, true);
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.remove', 'replica.evict']);
+    assert.deepEqual(calls.map(([, , timeout]) => timeout), [1_800_000, 1_800_000]);
+  });
+});
+
+describe('scratch space preflight', () => {
+  test('refuses below 1 GiB and accepts a healthy filesystem', () => {
+    assert.throws(
+      () => checkScratchSpace({ freeBytes: MIN_SCRATCH_FREE_BYTES - 1, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES }),
+      (error) => error.code === 'DISK_FULL' && /at least 1 GiB/.test(error.message),
+    );
+    assert.doesNotThrow(() => checkScratchSpace({ freeBytes: MIN_SCRATCH_FREE_BYTES, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES }));
+    // A download keeps the warning but is not refused on a full node.
+    assert.doesNotThrow(() => checkScratchSpace(
+      { freeBytes: MIN_SCRATCH_FREE_BYTES - 1, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES },
+      { refuseLowSpace: false },
+    ));
+    assert.doesNotThrow(() => checkScratchSpace(undefined));
+  });
+});
 
 describe('local artifact targets', () => {
   test('resolves destination symlinks before authorization and writing', () => {
@@ -36,19 +73,20 @@ describe('sync cancellation cleanup', () => {
     const begin = new Promise((resolve) => { beginResolve = resolve; });
     const calls = [];
     const client = {
-      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1, 'workspace.policy': 1, 'workspace.replicas': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'workspace.open') return { generation: 1, manifestDigest: 'sha256:x', recovery: false };
-        if (method === 'workspace.lease') return { leaseId: 'lease', generation: 1 };
+        if (method === 'replica.claim') return { claimId: 'claim', replicaId: 0, root: '/replica', generation: 1, manifestDigest: 'sha256:x', matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return begin;
         if (method === 'sync.abort') return { ok: true };
-        if (method === 'workspace.release') return { ok: true };
+        if (method === 'replica.release') return { released: true };
         throw new Error(`unexpected ${method}`);
       },
       close: () => {},
     };
-    const operation = syncWorkspace(client, { matches: () => false }, {
+    const operation = syncWorkspace(client, {
       workspaceId: 'workspace',
       source,
       root: '/replica',
@@ -66,7 +104,156 @@ describe('sync cancellation cleanup', () => {
     for (let attempt = 0; attempt < 20 && !calls.some(([method]) => method === 'sync.abort'); attempt += 1) {
       await new Promise((resolve) => setImmediate(resolve));
     }
-    assert.ok(calls.some(([method, params]) => method === 'sync.abort' && params.txnId === 'txn-1' && typeof params.leaseId === 'string'));
+    assert.ok(calls.some(([method, params]) => method === 'sync.abort' && params.txnId === 'txn-1' && params.claimId === 'claim'));
+  });
+});
+
+describe('root consent claim parameters', () => {
+  test('acquireClaim sends prefer and acceptRoot together', async () => {
+    const calls = [];
+    const digest = `sha256:${'0'.repeat(64)}`;
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'replica.claim') {
+          return {
+            claimId: 'claim',
+            replicaId: 1,
+            root: '/replica',
+            generation: 1,
+            manifestDigest: digest,
+            matcherDigest: digest,
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await acquireClaim(client, {
+      workspaceId: 'workspace',
+      root: '/replica',
+      matcherDigest: digest,
+      excludes: [],
+      prefer: 1,
+      acceptRoot: { replicaId: 1, consentDigest: digest },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'replica.claim');
+    assert.equal(calls[0][1].prefer, 1);
+    assert.deepEqual(calls[0][1].acceptRoot, { replicaId: 1, consentDigest: digest });
+  });
+
+  test('syncWorkspace refuses acceptRoot with a conflicting preferReplica', async () => {
+    await assert.rejects(
+      syncWorkspace({}, {
+        workspaceId: 'workspace',
+        source: base,
+        root: '/replica',
+        excludes: [],
+        mode: 'apply',
+        acceptRoot: { replicaId: 1, consentDigest: `sha256:${'0'.repeat(64)}` },
+        preferReplica: 0,
+      }),
+      (error) => error.code === 'INVALID_REQUEST',
+    );
+  });
+
+  test('syncWorkspace rejects acceptRoot with a plan or planToken', async () => {
+    const digest = `sha256:${'0'.repeat(64)}`;
+    for (const options of [
+      { mode: 'plan', acceptRoot: { replicaId: 1, consentDigest: digest } },
+      { mode: 'apply', planToken: 'token', acceptRoot: { replicaId: 1, consentDigest: digest } },
+    ]) {
+      await assert.rejects(
+        syncWorkspace({}, {
+          workspaceId: 'workspace',
+          source: base,
+          root: '/replica',
+          excludes: [],
+          ...options,
+        }),
+        (error) => error.code === 'INVALID_REQUEST' && /re-accept the root first/.test(error.message),
+      );
+    }
+  });
+});
+
+describe('recover accept-root without a journal', () => {
+  test('names the sync form instead of silently dropping consent', async () => {
+    const digest = `sha256:${'1'.repeat(64)}`;
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method) => {
+        if (method === 'sync.inspect') return { state: 'RECOVERY' };
+        if (method === 'replica.list') {
+          return {
+            replicas: [{
+              replicaId: 0,
+              root: '/replica',
+              state: 'FREE',
+              generation: 0,
+              manifestDigest: `sha256:${'0'.repeat(64)}`,
+              lastUsedAt: 0,
+              recovery: {
+                code: 'ROOT_MISMATCH',
+                message: 'unverifiable',
+                data: { reaccept: true, consentDigest: digest },
+              },
+              entries: 0,
+            }],
+            store: { blobs: 0, bytes: 0, manifests: 0 },
+            maxReplicas: 4,
+            idleMs: 1,
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await assert.rejects(
+      recoverWorkspace(client, 'workspace', '/replica', 'recover', undefined, digest),
+      (error) => error.code === 'INVALID_REQUEST'
+        && error.message.includes(`fleet sync --apply --accept-root 0:${digest}`),
+    );
+  });
+});
+
+describe('admin workspace operations', () => {
+  test('list defaults to including retained workspaces and can opt out', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'workspace.list') return { workspaces: [] };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    assert.deepEqual(await listWorkspaces(client), { workspaces: [] });
+    await listWorkspaces(client, { includeRetained: false });
+    assert.deepEqual(calls[0], ['workspace.list', {}]);
+    assert.deepEqual(calls[1], ['workspace.list', { includeRetained: false }]);
+  });
+
+  test('remove defaults to a dry run and only executes when told to', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'workspace.remove') return { workspaceId: 'ws', dryRun: params.dryRun, removed: false };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await removeWorkspace(client, 'ws', '/replica');
+    await removeWorkspace(client, 'ws', '/replica', false);
+    await removeWorkspace(client, 'ghost', undefined, true, true);
+    assert.deepEqual(calls[0], ['workspace.remove', { workspaceId: 'ws', root: '/replica', dryRun: true }]);
+    assert.deepEqual(calls[1], ['workspace.remove', { workspaceId: 'ws', root: '/replica', dryRun: false }]);
+    assert.deepEqual(calls[2], ['workspace.remove', { workspaceId: 'ghost', dryRun: true, expectUnknown: true }]);
   });
 });
 
@@ -105,6 +292,17 @@ describe('plan approval binding', () => {
     // Policy order and duplicates do not change the desired state.
     assert.equal(syncPlanToken({ ...baseToken, excludes: ['target/', '.git', '.git'] }), token);
   });
+
+  test('binds the foreign ownership digest when the plan reports one', () => {
+    const token = syncPlanToken({ ...baseToken, foreignDigest: 'sha256:foreign' });
+    assert.notEqual(syncPlanToken(baseToken), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, foreignDigest: 'sha256:other' }), token);
+  });
+
+  test('the canonical ownership digest matches the protocol fixture', () => {
+    const fixture = JSON.parse(fs.readFileSync(path.resolve('protocol/fixtures/ownership.json'), 'utf8'));
+    assert.equal(ownershipDigest(fixture.entries), fixture.digest);
+  });
 });
 
 describe('read-only planning', () => {
@@ -113,19 +311,29 @@ describe('read-only planning', () => {
     fs.mkdirSync(source);
     const calls = [];
     const client = {
-      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1, 'workspace.policy': 1, 'workspace.replicas': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
+        if (method === 'workspace.open') return { generation: 0, manifestDigest: 'sha256:x', recovery: false, state: 'ABSENT' };
+        if (method === 'replica.list') return { replicas: [], store: { blobs: 0, bytes: 0, manifests: 0 }, maxReplicas: 4, idleMs: 1 };
         if (method === 'sync.previewBegin') return { txnId: 'preview-1', generation: 0, state: 'ABSENT' };
         if (method === 'sync.previewEntries') return { accepted: true };
-        if (method === 'sync.previewPlan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.previewPlan') {
+          return {
+            planDigest: 'sha256:plan',
+            changes: 0,
+            needed: 0,
+            metrics: { bytes: { desired: 3, changed: 1, needed: 2 }, topPrefixes: [], exposed: null },
+          };
+        }
         if (method === 'sync.previewPage') return { items: [], total: 0, offset: 0 };
         if (method === 'sync.previewEnd') return { ok: true };
         throw new Error(`unexpected ${method}`);
       },
       close: () => {},
     };
-    const result = await syncWorkspace(client, { matches: () => false }, {
+    const result = await syncWorkspace(client, {
       workspaceId: 'absent-plan',
       source,
       root: '/replica',
@@ -134,15 +342,24 @@ describe('read-only planning', () => {
     });
     assert.equal(result.changes.length, 0);
     assert.ok(result.planToken);
+    assert.deepEqual(result.metrics, {
+      bytes: { desired: 3, changed: 1, needed: 2 },
+      topPrefixes: [],
+      exposed: null,
+    });
     const methods = calls.map(([method]) => method);
     assert.deepEqual(methods, [
+      'policy.compile',
+      'workspace.open',
+      'replica.list',
       'sync.previewBegin',
       'sync.previewPlan',
       'sync.previewPage',
       'sync.previewPage',
+      'sync.previewPage',
       'sync.previewEnd',
     ]);
-    assert.equal(methods.includes('workspace.open'), false);
+    assert.equal(calls.some(([method, params]) => method === 'workspace.open' && params.readOnly !== true), false);
     assert.equal(methods.includes('sync.begin'), false);
   });
 
@@ -151,9 +368,17 @@ describe('read-only planning', () => {
     fs.mkdirSync(source);
     const calls = [];
     const client = {
-      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1, 'workspace.policy': 1, 'workspace.replicas': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method) => {
         calls.push(method);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
+        if (method === 'workspace.open') return { generation: 0, manifestDigest: 'sha256:x', recovery: false, state: 'ABSENT' };
+        if (method === 'replica.list') return { replicas: [], store: {}, maxReplicas: 4, idleMs: 1 };
+        if (method === 'sync.previewBegin') return { txnId: 'preview-token', generation: 0, state: 'ABSENT' };
+        if (method === 'sync.previewEntries') return { accepted: true };
+        if (method === 'sync.previewPlan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.previewPage') return { items: [], total: 0, offset: 0 };
+        if (method === 'sync.previewEnd') return { ok: true };
         throw new Error(`unexpected ${method}`);
       },
       close: () => {},
@@ -164,7 +389,7 @@ describe('read-only planning', () => {
       excludes: [],
       desiredManifestDigest: 'sha256:a-different-desired-state',
     });
-    await assert.rejects(syncWorkspace(client, { matches: () => false }, {
+    await assert.rejects(syncWorkspace(client, {
       workspaceId: 'root-token',
       source,
       root: '/configured-root',
@@ -172,7 +397,8 @@ describe('read-only planning', () => {
       mode: 'apply',
       planToken: token,
     }), (error) => error.code === 'PLAN_STALE');
-    assert.deepEqual(calls, []);
+    assert.equal(calls.includes('replica.claim'), false);
+    assert.equal(calls.includes('sync.begin'), false);
   });
 
   test('a stale apply is refused before workspace.open can provision', async () => {
@@ -180,9 +406,10 @@ describe('read-only planning', () => {
     fs.mkdirSync(source);
     const calls = [];
     const client = {
-      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1, 'workspace.policy': 1, 'workspace.replicas': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.previewBegin') return { txnId: 'preview-stale', generation: 0, state: 'ABSENT' };
         if (method === 'sync.previewEntries') return { accepted: true };
         if (method === 'sync.previewPlan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
@@ -193,7 +420,7 @@ describe('read-only planning', () => {
       },
       close: () => {},
     };
-    await assert.rejects(syncWorkspace(client, { matches: () => false }, {
+    await assert.rejects(syncWorkspace(client, {
       workspaceId: 'stale-apply',
       source,
       root: '/replica',
@@ -201,7 +428,7 @@ describe('read-only planning', () => {
       mode: 'apply',
       planToken: 'sha256:not-the-plan',
     }), (error) => error.code === 'PLAN_STALE');
-    assert.equal(calls.some(([method]) => method === 'workspace.open'), false);
+    assert.equal(calls.some(([method, params]) => method === 'workspace.open' && params.readOnly !== true), false);
   });
 });
 
@@ -215,7 +442,7 @@ describe('supplied claim lifecycle', () => {
       manifestDigest: '',
       created: false,
       verified: false,
-      legacy: false,
+      matcherDigest: `sha256:${'0'.repeat(64)}`,
       synced: false,
       markSynced(generation, manifestDigest) {
         this.generation = generation;
@@ -235,19 +462,27 @@ describe('supplied claim lifecycle', () => {
     const calls = [];
     const active = claim();
     const client = {
-      info: { capabilities: { 'workspace.replicas': 1, 'workspace.preview': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.replicas': 1, 'workspace.preview': 1, 'workspace.policy': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { txnId: 'txn-1', mode: 'entries' };
         if (method === 'sync.entries') return { accepted: true };
-        if (method === 'sync.plan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
+        if (method === 'sync.plan') {
+          return {
+            planDigest: 'sha256:plan',
+            changes: 0,
+            needed: 0,
+            metrics: { bytes: { desired: 9, changed: 0, needed: 0 }, topPrefixes: [], exposed: 0 },
+          };
+        }
         if (method === 'sync.planPage') return { items: [], more: false };
         if (method === 'sync.commit') return { generation: 1, manifestDigest: 'sha256:committed' };
         throw new Error(`unexpected ${method}`);
       },
       close: () => {},
     };
-    const result = await syncWorkspace(client, { matches: () => false }, {
+    const result = await syncWorkspace(client, {
       workspaceId: 'supplied',
       source,
       root: '/replica',
@@ -258,6 +493,11 @@ describe('supplied claim lifecycle', () => {
     assert.equal(result.mode, 'entries');
     assert.equal(result.replicaId, 1);
     assert.equal(result.manifestDigest, 'sha256:committed');
+    assert.deepEqual(result.metrics, {
+      bytes: { desired: 9, changed: 0, needed: 0 },
+      topPrefixes: [],
+      exposed: 0,
+    });
     assert.equal(active.synced, true);
     assert.equal(active.generation, 1);
     const methods = calls.map(([method]) => method);
@@ -283,15 +523,16 @@ describe('supplied claim lifecycle', () => {
     const active = claim();
     const calls = [];
     const client = {
-      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.replicas': 1, 'workspace.policy': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method) => {
         calls.push(method);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:current' };
         throw new Error(`unexpected ${method}`);
       },
       close: () => {},
     };
-    const result = await syncWorkspace(client, { matches: () => false }, {
+    const result = await syncWorkspace(client, {
       workspaceId: 'supplied-noop',
       source,
       root: '/replica',
@@ -302,7 +543,7 @@ describe('supplied claim lifecycle', () => {
     assert.equal(result.mode, 'noop');
     assert.equal(result.generation, 4);
     assert.equal(result.manifestDigest, 'sha256:current');
-    assert.deepEqual(calls, ['sync.begin']);
+    assert.deepEqual(calls, ['policy.compile', 'sync.begin']);
     assert.equal(active.synced, true);
     assert.equal(active.generation, 4);
   });
@@ -313,9 +554,10 @@ describe('supplied claim lifecycle', () => {
     const active = claim();
     const calls = [];
     const client = {
-      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test-agent' } },
+      info: { capabilities: { 'workspace.replicas': 1, 'workspace.policy': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { txnId: 'txn-known', mode: 'known' };
         if (method === 'sync.plan') return { planDigest: 'sha256:plan', changes: 0, needed: 0 };
         if (method === 'sync.planPage') return { items: [], more: false };
@@ -324,7 +566,7 @@ describe('supplied claim lifecycle', () => {
       },
       close: () => {},
     };
-    const result = await syncWorkspace(client, { matches: () => false }, {
+    const result = await syncWorkspace(client, {
       workspaceId: 'supplied-known',
       source,
       root: '/replica',
@@ -350,7 +592,7 @@ describe('ensureReplica', () => {
       manifestDigest: 'sha256:current',
       created: false,
       verified: false,
-      legacy: false,
+      matcherDigest: `sha256:${'0'.repeat(64)}`,
       synced: false,
       markSynced(generation, manifestDigest) {
         this.generation = generation;
@@ -370,6 +612,7 @@ describe('ensureReplica', () => {
     const client = {
       request: async (method) => {
         calls.push(method);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:desired' };
         throw new Error(`unexpected ${method}`);
       },
@@ -389,11 +632,12 @@ describe('ensureReplica', () => {
     const client = {
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { mode: 'noop', generation: 4, manifestDigest: 'sha256:desired' };
         throw new Error(`unexpected ${method}`);
       },
     };
-    const policy = { excludes: ['secret/'], preserve: [], deleteManaged: true };
+    const policy = { excludes: ['secret/'] };
     await ensureReplica(client, active, 'sha256:desired', policy);
     assert.deepEqual(calls[0][1].policy, policy);
     assert.equal(calls[0][1].verifyOnly, true);
@@ -405,6 +649,7 @@ describe('ensureReplica', () => {
     const client = {
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { mode: 'known', txnId: 'txn-known' };
         if (method === 'sync.plan') return { planDigest: 'sha256:plan' };
         if (method === 'sync.commit') return { generation: 5, manifestDigest: 'sha256:desired' };
@@ -429,6 +674,7 @@ describe('ensureReplica', () => {
     const client = {
       request: async (method) => {
         calls.push(method);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { mode: 'entries', txnId: 'txn-entries' };
         if (method === 'sync.abort') return { ok: true };
         throw new Error(`unexpected ${method}`);
@@ -442,146 +688,23 @@ describe('ensureReplica', () => {
     assert.equal(active.synced, false);
   });
 
-  test('a legacy claim has no store materialization path', async () => {
-    await assert.rejects(
-      ensureReplica({ request: async () => { throw new Error('must not call'); } }, claim({ legacy: true }), 'sha256:x'),
-      (error) => error.code === 'INVALID_REQUEST',
-    );
-  });
-});
-
-describe('exec ownership', () => {
-  test('a lost owner is refused before the remote start', async () => {
+  test('a successful release is idempotent', async () => {
     const calls = [];
     const client = {
-      request: async (method) => {
-        calls.push(method);
-        if (method === 'workspace.open') return { generation: 0, manifestDigest: 'sha256:x', recovery: false };
-        if (method === 'workspace.lease') return { leaseId: 'lease-1', generation: 0 };
-        if (method === 'workspace.release') return { ok: true };
-        if (method === 'exec.start') return { jobId: 'unexpected', stdoutStream: 1, stderrStream: 2 };
-        throw new Error(`unexpected ${method}`);
-      },
-      close: () => {},
-    };
-    await assert.rejects(startExecCommand(client, {
-      workspaceId: 'ownership',
-      root: '/replica',
-      argv: ['true'],
-      assertOwnership: () => false,
-    }), (error) => error.code === 'CANCELLED');
-    assert.equal(calls.includes('exec.start'), false);
-    assert.equal(calls.includes('workspace.release'), true);
-  });
-});
-
-describe('exec failure cleanup', () => {
-  test('a stream failure cancels the remote job before releasing the lease', async () => {
-    const calls = [];
-    const client = {
-      closed: false,
-      request: async (method, params) => {
-        calls.push(method);
-        if (method === 'workspace.probe') return { state: 'READY', generation: 1, manifestDigest: 'sha256:x', recovery: false, root: '/replica' };
-        if (method === 'workspace.open') return { generation: 1, manifestDigest: 'sha256:x', recovery: false };
-        if (method === 'workspace.lease') return { leaseId: 'lease', generation: 1 };
-        if (method === 'exec.start') return { jobId: 'job-1', stdoutStream: 1, stderrStream: 2 };
-        if (method === 'exec.cancel') {
-          assert.equal(client.closed, false);
-          return { accepted: true };
-        }
-        if (method === 'workspace.release') return { ok: true };
-        throw new Error(`unexpected ${method}`);
-      },
-      collect: async () => { throw new Error('stream failed'); },
-      close: () => { client.closed = true; },
-    };
-    const handle = await startExecCommand(client, {
-      workspaceId: 'workspace',
-      root: '/replica',
-      argv: ['sleep', '5'],
-    });
-    await assert.rejects(handle.result, /stream failed/);
-    assert.ok(calls.indexOf('exec.cancel') >= 0);
-    assert.ok(calls.indexOf('exec.cancel') < calls.indexOf('workspace.release'));
-  });
-});
-
-describe('claim policy', () => {
-  test('maxReplicas and idleMs reach replica.claim', async () => {
-    const calls = [];
-    const client = {
-      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
       request: async (method, params) => {
         calls.push([method, params]);
-        if (method === 'replica.claim') {
-          return {
-            claimId: 'claim-1',
-            replicaId: 1,
-            root: '/replica',
-            generation: 3,
-            manifestDigest: 'sha256:m',
-            created: false,
-            verified: false,
-          };
-        }
+        if (method === 'replica.claim') return {
+          claimId: 'claim-release', replicaId: 0, root: '/replica', generation: 0,
+          manifestDigest: 'sha256:x', matcherDigest: `sha256:${'0'.repeat(64)}`,
+        };
         if (method === 'replica.release') return { released: true };
         throw new Error(`unexpected ${method}`);
       },
     };
     const claim = await acquireClaim(client, {
-      workspaceId: 'policy',
-      root: '/replica',
-      owner: 'session:policy',
-      maxReplicas: 12,
-      idleMs: 3_600_000,
+      workspaceId: 'release', root: '/replica', excludes: [],
+      matcherDigest: `sha256:${'0'.repeat(64)}`,
     });
-    const params = calls.find(([method]) => method === 'replica.claim')[1];
-    assert.equal(params.maxReplicas, 12);
-    assert.equal(params.idleMs, 3_600_000);
-    await claim.release();
-  });
-});
-
-describe('claim release and owner', () => {
-  function poolClient(releaseError) {
-    const calls = [];
-    const client = {
-      info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
-      request: async (method, params) => {
-        calls.push([method, params]);
-        if (method === 'replica.claim') {
-          return {
-            claimId: 'claim-release',
-            replicaId: 1,
-            root: '/replica',
-            generation: 1,
-            manifestDigest: 'sha256:m',
-            created: false,
-            verified: false,
-          };
-        }
-        if (method === 'replica.release') {
-          if (releaseError !== undefined) throw releaseError;
-          return { released: true };
-        }
-        throw new Error(`unexpected ${method}`);
-      },
-    };
-    return { calls, client };
-  }
-
-  test('a failed release stays unreleased and is retried on the next call', async () => {
-    const { calls, client } = poolClient(new Error('claim still owns a job'));
-    const claim = await acquireClaim(client, { workspaceId: 'release', root: '/replica' });
-    await claim.release();
-    await claim.release();
-    assert.equal(calls.filter(([method]) => method === 'replica.release').length, 2);
-  });
-
-  test('a successful release is idempotent', async () => {
-    const { calls, client } = poolClient();
-    const claim = await acquireClaim(client, { workspaceId: 'release', root: '/replica' });
     await claim.release();
     await claim.release();
     assert.equal(calls.filter(([method]) => method === 'replica.release').length, 1);
@@ -603,7 +726,7 @@ describe('exec materialization policy', () => {
       manifestDigest,
       created: false,
       verified: false,
-      legacy: false,
+      matcherDigest: `sha256:${'0'.repeat(64)}`,
       synced: false,
       markSynced(generation, digest) {
         this.generation = generation;
@@ -621,6 +744,7 @@ describe('exec materialization policy', () => {
       info: { capabilities: { 'workspace.replicas': 1 }, agent: { installationId: 'test' } },
       request: async (method, params) => {
         calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
         if (method === 'sync.begin') return { mode: 'noop', generation: 3, manifestDigest: digest };
         if (method === 'exec.start') return { jobId: 'job-policy', stdoutStream: 1, stderrStream: 2 };
         if (method === 'exec.status') return { state: 'succeeded', exitCode: 0, signal: null };
@@ -639,12 +763,12 @@ describe('exec materialization policy', () => {
       argv: ['true'],
       claim: activeClaim(digest),
       expectedManifestDigest: digest,
-      syncPolicy: { excludes: ['.env'], preserve: [], deleteManaged: true },
+      syncPolicy: { excludes: ['.env'] },
     });
     await handle.result;
     const begin = calls.find(([method]) => method === 'sync.begin');
     assert.ok(begin, 'sync.begin must run for a supplied policy');
-    assert.deepEqual(begin[1].policy, { excludes: ['.env'], preserve: [], deleteManaged: true });
+    assert.deepEqual(begin[1].policy, { excludes: ['.env'] });
     assert.equal(begin[1].desiredManifestDigest, digest);
   });
 
@@ -668,7 +792,7 @@ describe('exec materialization policy', () => {
       root: '/replica',
       argv: ['true'],
       claim: activeClaim(''),
-      syncPolicy: { excludes: ['.env'], preserve: [], deleteManaged: true },
+      syncPolicy: { excludes: ['.env'] },
     });
     await handle.result;
     assert.equal(calls.some(([method]) => method === 'sync.begin'), false);
