@@ -71,6 +71,7 @@ not compatibility.
 | Plain exec verifies/restores the committed manifest without a sync policy | EXEC-11 | `test/v1/legacy-state.test.js` |
 | Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
 | Damaged replicas remain selectable and heal; corrupt c0 manifest is STORE_CORRUPT when reached | CTL-43 | `agent/src/pool.rs` tests |
+| Replica list reports recovery only for human causes; live and self-healing journals are `state` | WS-15 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
 | verifyOnly drift with a missing blob is STORE_CORRUPT; with the blob it repairs | CTL-44 | `test/v1/legacy-state.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/v1/pool.test.js` |

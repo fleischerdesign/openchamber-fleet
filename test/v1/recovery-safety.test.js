@@ -404,6 +404,155 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     }
   });
 
+  test('a held derived journal is SYNCING and does not block recovery', { timeout: 90_000 }, async () => {
+    const name = 'recovery-live-derived';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const first = await connectProcess(binary);
+    const second = await connectProcess(binary);
+    let zero;
+    let derived;
+    let txnId;
+    try {
+      await syncWorkspace(first, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(first, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      zero = await acquireClaim(first, { ...options, prefer: 0 });
+      derived = await acquireClaim(first, { ...options, prefer: 1 });
+      assert.equal(derived.replicaId, 1);
+      ({ txnId } = await first.request('sync.begin', {
+        workspaceId: name,
+        claimId: derived.id,
+        baseGeneration: derived.generation,
+        policy: { excludes: [] },
+        matcherDigest,
+      }));
+
+      await openWorkspace(second, name, root);
+      const inspected = await inspectRecovery(second, name, root);
+      assert.equal(inspected.state, 'READY', JSON.stringify(inspected));
+      assert.deepEqual(inspected.blocked, [], JSON.stringify(inspected));
+      const pool = await poolStatus(second, name, root);
+      const info = pool.replicas.find((replica) => replica.replicaId === 1);
+      assert.equal(info.state, 'SYNCING', JSON.stringify(pool));
+      assert.equal(info.recovery, undefined, JSON.stringify(pool));
+      const recovered = await recoverWorkspace(second, name, root);
+      assert.equal(recovered.state, 'READY', JSON.stringify(recovered));
+    } finally {
+      if (txnId !== undefined && derived !== undefined) {
+        await first.request('sync.abort', { txnId, claimId: derived.id }).catch(() => {});
+      }
+      if (derived) await derived.release().catch(() => {});
+      if (zero) await zero.release().catch(() => {});
+      first.close();
+      second.close();
+    }
+  });
+
+  test('a free pre-applying derived journal is STALE and the next claim discards it', { timeout: 90_000 }, async () => {
+    const name = 'recovery-stale-derived';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    let first = await connectProcess(binary);
+    try {
+      await syncWorkspace(first, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(first, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      const zero = await acquireClaim(first, { ...options, prefer: 0 });
+      const derived = await acquireClaim(first, { ...options, prefer: 1 });
+      assert.equal(derived.replicaId, 1);
+      await syncWorkspace(first, { ...options, source, mode: 'apply', claim: derived });
+      await first.request('sync.begin', {
+        workspaceId: name,
+        claimId: derived.id,
+        baseGeneration: derived.generation,
+        policy: { excludes: [] },
+        matcherDigest,
+      });
+      // Close without abort: the kernel releases the claim and the planned journal stays free.
+      zero.release().catch(() => {});
+      derived.release().catch(() => {});
+      first.close();
+      first = undefined;
+
+      const second = await connectProcess(binary);
+      try {
+        await openWorkspace(second, name, root);
+        const deadline = Date.now() + 15_000;
+        let pool;
+        do {
+          pool = await poolStatus(second, name, root);
+          const info = pool.replicas.find((replica) => replica.replicaId === 1);
+          if (info?.state === 'STALE') break;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        } while (Date.now() < deadline);
+        const stale = pool.replicas.find((replica) => replica.replicaId === 1);
+        assert.equal(stale.state, 'STALE', JSON.stringify(pool));
+        assert.equal(stale.recovery, undefined, JSON.stringify(pool));
+        const inspected = await inspectRecovery(second, name, root);
+        assert.equal(inspected.state, 'READY', JSON.stringify(inspected));
+        assert.deepEqual(inspected.blocked, [], JSON.stringify(inspected));
+
+        const reclaimed = await acquireClaim(second, {
+          ...options,
+          prefer: 1,
+          createDerived: false,
+        });
+        try {
+          assert.equal(reclaimed.replicaId, 1);
+          assert.equal(
+            fs.existsSync(path.join(replicaStateOf(name, 1), 'journal.json')),
+            false,
+            'the next claim discards a pre-applying journal',
+          );
+        } finally {
+          await reclaimed.release();
+        }
+      } finally {
+        second.close();
+      }
+    } finally {
+      first?.close();
+    }
+  });
+
+  test('state-too-old stays a human-blocked cause', { timeout: 90_000 }, async () => {
+    const name = 'recovery-old-journal-derived';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, { ...options, prefer: 1 });
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+      fs.writeFileSync(
+        path.join(replicaStateOf(name, 1), 'journal.json'),
+        JSON.stringify({ schema: 1, txnId: 'old', phase: 'applying' }),
+      );
+
+      const inspected = await inspectRecovery(client, name, root);
+      assert.equal(inspected.state, 'RECOVERY', JSON.stringify(inspected));
+      assert.equal(inspected.blocked.length, 1, JSON.stringify(inspected));
+      assert.equal(inspected.blocked[0].replicaId, 1);
+      assert.equal(inspected.blocked[0].code, 'STATE_TOO_OLD');
+      const recovered = await recoverWorkspace(client, name, root);
+      assert.equal(recovered.state, 'RECOVERY', JSON.stringify(recovered));
+      assert.equal(recovered.recovered, undefined);
+      assert.equal(recovered.blocked[0].code, 'STATE_TOO_OLD');
+    } finally {
+      client.close();
+    }
+  });
+
   test('r1: a third party that changes a planned path after a crash is never overwritten', { timeout: 240_000 }, async () => {
     const cases = [
       {

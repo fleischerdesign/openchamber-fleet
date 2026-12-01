@@ -203,6 +203,11 @@ FREE ─────────────────────────
 - `STALE`: claim probe succeeds and a journal exists. Pool selection skips a stale replica 0;
   explicit replica 0 or no usable alternative returns `RECOVERY_REQUIRED`, while a derived replica
   heals on its next claim.
+- `replica.list` reports a human cause in `recovery` only: a journal from another schema or one
+  the agent cannot read, unloadable authoritative state, a stored-root mismatch or a root-identity
+  mismatch. A readable current-schema journal is described by `state`; `SYNCING` and the
+  self-healing `STALE` are not blocked. `fleet recover` reports `READY` when replica 0 is clean and
+  no human-blocked replica exists.
 
 Derived healing under a fresh claim:
 

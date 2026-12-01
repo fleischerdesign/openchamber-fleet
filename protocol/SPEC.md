@@ -285,8 +285,12 @@ never created as an empty fallback. When every existing replica is held the erro
 `replica.list {workspaceId, root?}` → `{replicas:[{replicaId, root, state, generation,
 manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, recovery?:{code,message?}, entries}], store:{blobs, bytes,
 manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
-no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present for
-a retained replica and names why it may not be wiped or evicted. The call is read-only: it
+no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present only
+when a human must resolve the cause: a journal from another schema or one this agent cannot read,
+`state.json`/`manifest.json` that does not load, a stored root that differs from the replica root,
+or a root identity that is missing or different. A readable current-schema journal is described by
+`state`: a held journal is a live `SYNCING` transaction and a free one is `STALE` and heals under
+its next claim; neither is `recovery`. The call is read-only: it
 never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
@@ -771,8 +775,9 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 - `sync.inspect {workspaceId}` → `{state:"RECOVERY"|"SYNCING"|"READY", txnId?, phase?, planDigest?,
   startedAt?}`. A journal whose claim is free is `RECOVERY`; a held journal is `SYNCING`; no
   journal is `READY`. It describes replica 0. The controller combines it with `replica.list` for
-  `fleet recover`, reports every retained replica as `blocked:[{replicaId,root,code,message}]`, and
-  does not report `READY` while one exists.
+  `fleet recover`, reports every replica that needs a human as
+  `blocked:[{replicaId,root,code,message}]`, and does not report `READY` while one exists. A live
+  `SYNCING` replica and a self-healing `STALE` replica are not blocked.
 - `sync.abort {txnId, claimId|leaseId}` clears a transaction that has not started applying. A
   recovery lock acquired with `recovery:true` is accepted for an orphan journal and bound to its
   `txnId`.
@@ -791,7 +796,9 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   skips a retained replica without wiping it, keeps its slot against `maxReplicas`, and reports
   `RECOVERY_REQUIRED` with
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}` when nothing usable or creatable
-  remains, or when `prefer` names it. `replica.list` reports `recovery:{code}` for it.
+  remains, or when `prefer` names it. `replica.list` reports `recovery:{code}` only for the causes a
+  human must resolve; a readable current-schema journal is reported by `state` (`SYNCING` or
+  `STALE`).
 - Replica 0 with a stale journal is skipped by pool claims; derived replicas remain usable.
   `prefer:0`, a pool limited to replica 0, or no usable alternative after selection/creation/
   eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The recovery lock also claims

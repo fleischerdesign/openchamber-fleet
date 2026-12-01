@@ -24,6 +24,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | WS-03 | A second lease/claim is `WORKSPACE_BUSY` or selects another replica; the kernel releases a dead claim | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
 | WS-04 | Generation mismatch is refused at `begin` and `exec.start` | `sync::tests::generation_mismatch_is_refused` |
 | WS-05 | A journal with a free claim is STALE/RECOVERY; a held journal is SYNCING and does not block derived replicas | `test/v1/failure.test.js`, `agent/src/pool.rs` tests |
+| WS-15 | `replica.list` reports `recovery` only for a human cause; a held SYNCING journal and a free pre-applying STALE journal are not blocked and `fleet recover` reports READY | `test/v1/recovery-safety.test.js`, `agent/src/pool.rs` tests |
 | WS-06 | Workspace state is `0700`, files `0600` | planned |
 
 ## Synchronization

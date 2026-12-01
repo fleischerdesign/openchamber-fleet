@@ -1760,7 +1760,9 @@ pub struct ReplicaInfo {
     pub last_used_at: u64,
     #[serde(skip_serializing_if = "Option::is_none", rename = "journalPhase")]
     pub journal_phase: Option<String>,
-    /// Why this replica is retained from wiping/eviction. A human must resolve it.
+    /// Why a human must resolve this replica before it can be claimed or read: another journal
+    /// schema, unreadable authoritative state, a stored-root mismatch or a root-identity mismatch.
+    /// A readable current-schema journal is described by `state` (`SYNCING`/`STALE`), not here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Retention>,
     pub entries: usize,
@@ -1815,7 +1817,10 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
         last_owner: meta.last_owner,
         last_used_at: meta.last_used_at.unwrap_or(0),
         journal_phase: phase,
-        recovery: retained(&state, &root),
+        // `retained` is the wipe/eviction guard: it retains any unfinished transaction. The list
+        // only reports causes a human must resolve. A readable current-schema journal is a live or
+        // self-healing transaction, described by `state`, and is not a blocked replica.
+        recovery: retained(&state, &root).filter(|cause| cause.code != "RECOVERY_REQUIRED"),
         entries: 0,
     })
     .map(|mut info| {
@@ -3087,6 +3092,79 @@ mod tests {
         let listing = list(&ws, 4, DEFAULT_IDLE_MS).unwrap();
         assert_eq!(listing.replicas[0].state, "STALE");
         fs::remove_file(ws.state.join("journal.json")).unwrap();
+    }
+
+    #[test]
+    fn list_reports_a_readable_journal_by_state_not_recovery() {
+        let base = temp("list-recovery");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
+        let mut hold = request("owner");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        let mut prefer = request("owner-2");
+        prefer.prefer = Some(1);
+        prefer.create_derived = false;
+        let derived = claim(&ws, &prefer, load_policy(&ws)).unwrap();
+        assert_eq!(derived.replica_id, 1);
+        let journal = state1.join("journal.json");
+        let current = json!({
+            "schema": 2,
+            "matcherDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "txnId": "t",
+            "phase": "planned"
+        });
+        fs::write(&journal, current.to_string()).unwrap();
+
+        let holding = |listing: &ReplicaList| {
+            let info = listing
+                .replicas
+                .iter()
+                .find(|replica| replica.replica_id == 1)
+                .unwrap();
+            (
+                info.state.clone(),
+                info.recovery.as_ref().map(|cause| cause.code),
+            )
+        };
+        // A held readable journal is a live transaction, not a human-blocked replica.
+        assert_eq!(
+            holding(&list(&ws, 4, DEFAULT_IDLE_MS).unwrap()),
+            ("SYNCING".into(), None)
+        );
+        drop(derived);
+        // A free readable journal heals under the next claim; the list describes it as STALE.
+        assert_eq!(
+            holding(&list(&ws, 4, DEFAULT_IDLE_MS).unwrap()),
+            ("STALE".into(), None)
+        );
+
+        // A journal this agent cannot resume is a human-blocked cause and stays one.
+        fs::write(&journal, b"not json").unwrap();
+        assert_eq!(
+            holding(&list(&ws, 4, DEFAULT_IDLE_MS).unwrap()),
+            ("STALE".into(), Some("STORE_CORRUPT"))
+        );
+        fs::write(
+            &journal,
+            json!({"schema": 1, "txnId": "t", "phase": "applying"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            holding(&list(&ws, 4, DEFAULT_IDLE_MS).unwrap()),
+            ("STALE".into(), Some("STATE_TOO_OLD"))
+        );
+        fs::remove_file(&journal).unwrap();
+
+        // The root identity is a human-blocked cause too.
+        fs::rename(&root1, base.join("replaced-root-aside")).unwrap();
+        fs::create_dir(&root1).unwrap();
+        assert_eq!(
+            holding(&list(&ws, 4, DEFAULT_IDLE_MS).unwrap()),
+            ("FREE".into(), Some("ROOT_MISMATCH"))
+        );
+        drop(zero);
     }
 
     #[test]
