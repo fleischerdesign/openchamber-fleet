@@ -268,3 +268,14 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 
 Planned rows are the definition of the failure-injection suite; they are not implemented yet and are
 not claimed as done.
+
+## Known limitation: root ancestry and the post-check delete window
+
+The removal guards cover Fleet's own names: `<root>.fleet`, `<root>.fleet/replicas`,
+`<root>.fleet/trash` and `<state>/replicas` must be real directories, never symlinks or
+non-directories. They do not cover a symlinked **ancestor** of the configured root, or a swap of
+the root path between the guard and the delete that runs outside the registry lock. The idle sweep
+follows the same root path and shares both limitations. The guarantee is therefore against
+concurrent Fleet processes and ordinary user files, not an adversary with same-user write access to
+the root's parent directory. See
+`admin::tests::symlinked_fleet_or_replica_state_namespaces_refuse_removal`.
