@@ -200,6 +200,63 @@ export interface WorkspaceProbe {
 }
 
 /** Inspect a workspace without provisioning its root or state. */
+export interface AdminWorkspaceReplica {
+  readonly replicaId: number;
+  readonly root: string;
+  readonly state: string;
+  readonly origin: string;
+  readonly generation: number;
+  readonly manifestDigest: string;
+  readonly retained?: { code: string; message: string; data?: unknown };
+}
+
+export interface AdminWorkspace {
+  readonly workspaceId: string;
+  readonly root: string | null;
+  readonly kind: 'managed' | 'scratch';
+  readonly origin: string | null;
+  readonly generation: number;
+  readonly manifestDigest: string;
+  readonly state: 'READY' | 'RECOVERY' | 'SYNCING' | 'UNMANAGED' | 'UNREADABLE' | 'RETAINED';
+  readonly retained?: { code: string; message: string; data?: unknown };
+  readonly error?: string;
+  readonly replicas: readonly AdminWorkspaceReplica[];
+}
+
+export interface AdminWorkspaceList {
+  readonly workspaces: readonly AdminWorkspace[];
+}
+
+export interface AdminWorkspaceRemove {
+  readonly workspaceId: string;
+  readonly dryRun: boolean;
+  readonly removed: boolean;
+  readonly rootKept?: boolean;
+  readonly stateDir?: string;
+  readonly replicas?: readonly { replicaId: number; root: string; state: string }[];
+  readonly deletedBytes?: number;
+  readonly reason?: string;
+  readonly remains?: readonly { path: string; error: string }[];
+}
+
+export async function listWorkspaces(
+  client: AgentClient,
+  options: { readonly includeRetained?: boolean } = {},
+): Promise<AdminWorkspaceList> {
+  return (await client.request('workspace.list', {
+    ...(options.includeRetained === undefined ? {} : { includeRetained: options.includeRetained }),
+  })) as AdminWorkspaceList;
+}
+
+export async function removeWorkspace(
+  client: AgentClient,
+  workspaceId: string,
+  root: string,
+  dryRun = true,
+): Promise<AdminWorkspaceRemove> {
+  return (await client.request('workspace.remove', { workspaceId, root, dryRun })) as AdminWorkspaceRemove;
+}
+
 export async function probeWorkspace(
   client: AgentClient,
   workspaceId: string,

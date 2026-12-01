@@ -472,3 +472,76 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     assert.match(result.stderr, /consent: fleet recover --host local --accept-root sha256:[0-9a-f]{64}/);
   });
 });
+
+describe('CLI workspaces list/remove through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('lists a managed workspace and removes it only with --yes', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'admin-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'admin through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'admin-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'admin-cli',
+        source: project,
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+    const stateDirEntry = path.join(stateDir, 'admin-cli');
+    assert.equal(fs.existsSync(stateDirEntry), true);
+    assert.equal(fs.existsSync(remoteRoot), true);
+
+    const listed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'list', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(listed.status, 0, listed.stderr);
+    const workspaces = JSON.parse(listed.stdout).workspaces;
+    const entry = workspaces.find((workspace) => workspace.workspaceId === 'admin-cli');
+    assert.ok(entry, listed.stdout);
+    assert.equal(entry.kind, 'managed');
+    assert.equal(entry.root, remoteRoot);
+
+    const plan = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'admin-cli', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /not removed/);
+    assert.equal(fs.existsSync(stateDirEntry), true);
+    assert.equal(fs.existsSync(remoteRoot), true);
+
+    const removed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'admin-cli', '--host', 'local', '--yes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(fs.existsSync(stateDirEntry), false);
+    assert.equal(fs.existsSync(remoteRoot), false);
+  });
+});

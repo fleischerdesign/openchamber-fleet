@@ -66,7 +66,7 @@ export interface WorkspaceConfig {
   readonly shell: Shell;
   readonly projectId?: string;
   /** Where this effective workspace came from; shown to the model and the panel. */
-  readonly source?: 'legacy' | 'project' | 'derived' | 'default' | 'scratch';
+  readonly source?: 'legacy' | 'project' | 'default' | 'scratch';
 }
 
 export interface HostRegistryEntry {
@@ -106,8 +106,8 @@ export interface ConfigDocuments {
   readonly hosts: HostRegistry;
   readonly project: ProjectConfigFile;
   readonly legacy: boolean;
-  /** file: an explicit project file; derived: computed safe defaults; legacy: fleet.json. */
-  readonly configSource?: 'file' | 'derived' | 'legacy';
+  /** file: an explicit project file; legacy: fleet.json. */
+  readonly configSource?: 'file' | 'legacy';
   /** Content hash of both local documents; a save must present the revision it loaded. */
   readonly revision: string;
 }
@@ -343,11 +343,14 @@ export function loadConfig(cwd: string = process.cwd(), options: LoadConfigOptio
   if (explicit) return loadLegacyConfig(path.resolve(cwd, explicit), options);
 
   const paths = configPaths(cwd, options);
-  if (fs.existsSync(paths.projectFile)) return loadSplitConfig(paths);
-
-  const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
-  if (fs.existsSync(legacy)) return loadLegacyConfig(legacy, options);
-
+  if (!fs.existsSync(paths.projectFile)) {
+    const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
+    if (fs.existsSync(legacy)) return loadLegacyConfig(legacy, options);
+    throw new FleetError('config-missing', `no Fleet project configuration at ${paths.projectFile}`, {
+      file: paths.projectFile,
+      hint: 'run `fleet init` in the project to create it',
+    });
+  }
   return loadSplitConfig(paths);
 }
 
@@ -376,15 +379,13 @@ export function loadConfigDocuments(
   const hasProject = fs.existsSync(paths.projectFile);
   const project = hasProject
     ? readProjectConfig(paths.projectFile, false, name)
-    : Object.keys(hosts.hosts).length > 0 && !isOpenChamberInternalDirectory(paths.workspaceRoot)
-      ? derivedProjectConfig(paths)
-      : defaultProjectConfig(name);
+    : defaultProjectConfig(name);
   return {
     ...paths,
     hosts,
     project,
     legacy: false,
-    configSource: hasProject ? 'file' : Object.keys(hosts.hosts).length > 0 ? 'derived' : 'file',
+    configSource: 'file',
     revision: configRevision(paths),
   };
 }
@@ -491,9 +492,9 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
       && !isOpenChamberInternalDirectory(paths.workspaceRoot)
       && (options.scope === 'checkout' || Object.keys(registryHosts).length > 0)
     ) {
-      // `fleet init` on a project that was using the safe derived view must
-      // persist that view, including checkout identity and default excludes.
-      project = { ...derivedProjectConfig(paths), name, scope: 'checkout' };
+      // A project without a project file that already has a host registry used the
+      // A host registry without a project file used the old implicit checkout identity.
+      project = { ...defaultProjectConfig(name), scope: 'checkout' };
     } else {
       project = defaultProjectConfig(name);
     }
@@ -633,7 +634,7 @@ function selectedAliases(project: ProjectConfigFile, registry: HostRegistry): st
   });
 }
 
-function derivedWorkspaceName(paths: ConfigPaths): string {
+function checkoutWorkspaceName(paths: ConfigPaths): string {
   const base = defaultWorkspaceName(paths.workspaceRoot).slice(0, 48);
   const digest = crypto
     .createHash('sha256')
@@ -643,30 +644,13 @@ function derivedWorkspaceName(paths: ConfigPaths): string {
   return `${base}-${digest}`;
 }
 
-/** A project that was never explicitly configured still gets safe, isolated defaults. */
-function derivedProjectConfig(paths: ConfigPaths): ProjectConfigFile {
-  return {
-    version: CONFIG_VERSION,
-    name: derivedWorkspaceName(paths),
-    roots: {},
-    excludes: ['.git', '.direnv/', 'result*'],
-    env: {},
-    shell: 'bash',
-  };
-}
-
 function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
   const registry = readHostRegistry(paths.hostsFile, false);
-  const explicit = fs.existsSync(paths.projectFile);
-  const project = explicit
-    ? readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot))
-    : isOpenChamberInternalDirectory(paths.workspaceRoot)
-      ? readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot))
-      : derivedProjectConfig(paths);
+  const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
   validateProjectSelection(project, registry, paths);
 
   const scoped = project.scope === 'checkout';
-  const workspaceName = scoped ? derivedWorkspaceName(paths) : project.name;
+  const workspaceName = scoped ? checkoutWorkspaceName(paths) : project.name;
   const hosts: Record<string, HostConfig> = {};
   for (const alias of selectedAliases(project, registry)) {
     const entry = registry.hosts[alias]!;
@@ -675,7 +659,7 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
       ? defaultRemoteRoot(workspaceName)
       : scoped
         // A checkout-scoped project shares settings, never a replica root.
-        // An explicit root is a base directory; the derived identity is
+        // An explicit root is a base directory; the checkout identity is
         // appended so two clones cannot claim the same tree.
         ? `${configuredRoot.replace(/\/+$/, '')}/${workspaceName}`
         : configuredRoot;
@@ -693,7 +677,7 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
 
   return {
     name: workspaceName,
-    label: scoped || !explicit ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
+    label: scoped ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
     dir: paths.workspaceRoot,
     file: paths.projectFile,
     hosts,
@@ -701,7 +685,7 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
     env: project.env,
     shell: project.shell,
     projectId: paths.projectId,
-    source: explicit ? 'project' : 'derived',
+    source: 'project',
   };
 }
 

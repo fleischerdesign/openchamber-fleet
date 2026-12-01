@@ -33,7 +33,7 @@ interface ConfigDocuments {
   hosts: HostsFile;
   project: ProjectFile;
   legacy: boolean;
-  configSource?: 'file' | 'derived' | 'legacy';
+  configSource?: 'file' | 'legacy';
   revision: string;
 }
 
@@ -261,11 +261,8 @@ function fill(documents: ConfigDocuments, directory: string): void {
       ? ` · ${problems} need attention`
       : '';
   const legacy = documents.legacy ? ' Legacy fleet.json detected; saving migrates it to local configuration.' : '';
-  const derived = documents.configSource === 'derived'
-    ? ' Derived configuration; saving creates the project file.'
-    : '';
   const warning = explicit !== undefined && (explicit.length === 0 || problems > 0);
-  showNotice(`${count} host(s), ${scope}${requirement}${attention}.${derived}${legacy}`, warning ? 'warning' : 'success');
+  showNotice(`${count} host(s), ${scope}${requirement}${attention}.${legacy}`, warning ? 'warning' : 'success');
 }
 
 async function load(): Promise<void> {
@@ -286,7 +283,7 @@ async function load(): Promise<void> {
     projectConfig.value = draft?.project ?? '';
     hostsView.replaceChildren();
     if (error instanceof HostRequestError && /not found/i.test(error.message)) {
-      showNotice('No local Fleet project configuration yet. Add a host and save.', 'warning');
+      showNotice('No Fleet project yet. Run `fleet init` in the project, then reload.', 'warning');
     } else {
       showNotice(error instanceof Error ? error.message : String(error), 'error');
     }

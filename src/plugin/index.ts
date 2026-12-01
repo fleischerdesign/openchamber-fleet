@@ -146,7 +146,7 @@ async function workspaceOfTarget(
     if (error instanceof AgentError && error.code === 'CONFIG_MISSING' && target === undefined) {
       throw new AgentError(
         'TARGET_REQUIRED',
-        'This chat has no project workspace. Pass target="scratch" for remote-only execution, or open a project / set a default workspace.',
+        'This chat has no project workspace. Run `fleet init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.',
       );
     }
     throw error;

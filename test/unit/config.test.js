@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,6 +8,8 @@ import { after, describe, test } from 'node:test';
 import { selectHost } from '../../dist/hosts.js';
 import {
   compileExcludes,
+  configPaths,
+  defaultWorkspaceName,
   initProjectConfig,
   isOpenChamberInternalDirectory,
   loadConfig,
@@ -148,42 +151,37 @@ describe('split host registry and project configuration', () => {
     assert.deepEqual(secondConfig.excludes, ['target/']);
   });
 
-  test('a real project without a project file derives a safe workspace', () => {
-    const workspace = fs.mkdtempSync(path.join(tmp, 'derived-project-'));
-    const configDir = fs.mkdtempSync(path.join(tmp, 'derived-config-'));
+  test('a real project without a project file is CONFIG_MISSING until fleet init', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'missing-project-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'missing-config-'));
     fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
       version: 1,
       hosts: { node: { ssh: 'u@h' } },
     }));
 
-    const config = loadConfig(workspace, { configDir });
-    assert.equal(config.source, 'derived');
-    assert.equal(config.label, path.basename(workspace).toLowerCase());
-    assert.match(config.name, /^[a-z0-9._-]+-[0-9a-f]{10}$/);
-    assert.deepEqual(config.excludes, ['.git', '.direnv/', 'result*']);
-    assert.equal(config.hosts.node.root, `~/.cache/openchamber-fleet/${config.name}`);
-
+    assert.throws(
+      () => loadConfig(workspace, { configDir }),
+      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+    );
     const documents = loadConfigDocuments(workspace, { configDir });
-    assert.equal(documents.configSource, 'derived');
-    assert.equal(documents.project.name, config.name);
-    assert.deepEqual(documents.project.excludes, ['.git', '.direnv/', 'result*']);
+    assert.equal(documents.project.name, path.basename(workspace).toLowerCase());
+    assert.deepEqual(documents.project.excludes, []);
 
-    const saved = saveConfigDocuments(workspace, documents.hosts, documents.project, { configDir });
-    assert.equal(saved.configSource, 'file');
-    assert.equal(loadConfig(workspace, { configDir }).source, 'project');
+    initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
+    const config = loadConfig(workspace, { configDir });
+    assert.equal(config.source, 'project');
+    assert.match(config.name, /^[a-z0-9._-]+-[0-9a-f]{10}$/);
   });
 
-  test('two checkouts with the same basename derive distinct replicas', () => {
+  test('checkout scope gives two checkouts distinct workspace identities', () => {
     const first = path.join(tmp, 'same-name', 'a', 'project');
     const second = path.join(tmp, 'same-name', 'b', 'project');
     fs.mkdirSync(first, { recursive: true });
     fs.mkdirSync(second, { recursive: true });
     const configDir = fs.mkdtempSync(path.join(tmp, 'same-name-config-'));
-    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
-      version: 1,
-      hosts: { node: { ssh: 'u@h' } },
-    }));
 
+    initProjectConfig(first, { alias: 'node', ssh: 'u@h', name: 'project', scope: 'checkout', configDir });
+    initProjectConfig(second, { alias: 'node', ssh: 'u@h', name: 'project', scope: 'checkout', configDir });
     const left = loadConfig(first, { configDir });
     const right = loadConfig(second, { configDir });
     assert.equal(left.label, 'project');
@@ -192,7 +190,7 @@ describe('split host registry and project configuration', () => {
     assert.notEqual(left.hosts.node.root, right.hosts.node.root);
   });
 
-  test('saving a derived config keeps replica identity per checkout', () => {
+  test('saving a project-less editor creates checkout scope per checkout', () => {
     const remote = 'https://example.invalid/team/shared.git';
     const first = path.join(tmp, 'scoped', 'first');
     const second = path.join(tmp, 'scoped', 'second');
@@ -220,18 +218,17 @@ describe('split host registry and project configuration', () => {
     assert.notEqual(left.hosts.node.root, right.hosts.node.root);
   });
 
-  test('a real project derives its own workspace instead of borrowing the default', () => {
-    const workspace = fs.mkdtempSync(path.join(tmp, 'derived-vs-default-'));
-    const defaultProject = fs.mkdtempSync(path.join(tmp, 'derived-default-project-'));
-    const configDir = fs.mkdtempSync(path.join(tmp, 'derived-default-config-'));
+  test('a real project without a project file does not borrow the default', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'missing-vs-default-'));
+    const defaultProject = fs.mkdtempSync(path.join(tmp, 'missing-default-project-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'missing-default-config-'));
     initProjectConfig(defaultProject, { alias: 'node', ssh: 'u@h', name: 'default-project', configDir });
     saveDefaults(defaultProject, { configDir });
 
-    const resolved = loadSessionConfig(workspace, { configDir });
-    assert.equal(resolved.fallback, false);
-    assert.equal(resolved.config.dir, fs.realpathSync(workspace));
-    assert.equal(resolved.config.source, 'derived');
-    assert.notEqual(resolved.config.name, 'default-project');
+    assert.throws(
+      () => loadSessionConfig(workspace, { configDir }),
+      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+    );
   });
 
   test('an implicit project uses every registry host', () => {
@@ -452,6 +449,7 @@ describe('split host registry and project configuration', () => {
   test('host operation allowances are parsed, enforced and round-tripped', () => {
     const workspace = fs.mkdtempSync(path.join(tmp, 'allow-ops-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'allow-ops-config-'));
+    initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
     fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
       version: 1,
       hosts: { scratch: { ssh: 'u@h', allow: ['scratch'] } },
@@ -470,6 +468,7 @@ describe('split host registry and project configuration', () => {
   test('invalid host operation allowances are refused', () => {
     const workspace = fs.mkdtempSync(path.join(tmp, 'bad-allow-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'bad-allow-config-'));
+    initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
     fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
       version: 1,
       hosts: { node: { ssh: 'u@h', allow: ['everything'] } },
@@ -742,10 +741,10 @@ describe('projectless default workspace', () => {
     assert.equal(isOpenChamberInternalDirectory(chat), true);
     assert.equal(isOpenChamberInternalDirectory(project), false);
     assert.throws(() => loadSessionConfig(chat, { configDir }), (error) => error.code === 'config-missing');
-    const derived = loadSessionConfig(unconfigured, { configDir });
-    assert.equal(derived.fallback, false);
-    assert.equal(derived.config.source, 'derived');
-    assert.notEqual(derived.config.name, 'default-project');
+    assert.throws(
+      () => loadSessionConfig(unconfigured, { configDir }),
+      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+    );
 
     const saved = saveDefaults(project, { configDir });
     assert.equal(saved.directory, fs.realpathSync(project));
@@ -754,9 +753,7 @@ describe('projectless default workspace', () => {
     assert.equal(resolved.fallback, true);
     assert.equal(resolved.config.name, 'default-project');
     assert.equal(loadHostsOnlyConfig(chat, { configDir }).hosts.mob.ssh, 'u@h');
-    const stillDerived = loadSessionConfig(unconfigured, { configDir });
-    assert.equal(stillDerived.fallback, false);
-    assert.equal(stillDerived.config.source, 'derived');
+    assert.throws(() => loadSessionConfig(unconfigured, { configDir }), (error) => error.code === 'config-missing');
 
     saveDefaults(null, { configDir });
     assert.throws(() => loadSessionConfig(chat, { configDir }), /no default workspace/);
@@ -836,18 +833,48 @@ describe('host policy and checkout identity', () => {
     assert.deepEqual(saved.hosts.node.tags, ['linux']);
   });
 
-  test('init on a derived project persists checkout scope and safe excludes', () => {
-    const configDir = fs.mkdtempSync(path.join(tmp, 'derived-init-config-'));
-    const other = fs.mkdtempSync(path.join(tmp, 'derived-init-other-'));
+  test('init over an existing host registry keeps the old checkout identity without default excludes', () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'checkout-init-config-'));
+    const other = fs.mkdtempSync(path.join(tmp, 'checkout-init-other-'));
     initProjectConfig(other, { alias: 'node', ssh: 'u@h', configDir });
-    const workspace = fs.mkdtempSync(path.join(tmp, 'derived-init-'));
-    assert.equal(loadSessionConfig(workspace, { configDir }).config.source, 'derived');
+    const workspace = fs.mkdtempSync(path.join(tmp, 'checkout-init-'));
     const documents = initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
     assert.equal(documents.project.scope, 'checkout');
-    assert.deepEqual(documents.project.excludes, ['.git', '.direnv/', 'result*']);
+    assert.deepEqual(documents.project.excludes, []);
+    const paths = configPaths(workspace, { configDir });
+    const base = defaultWorkspaceName(paths.workspaceRoot).slice(0, 48);
+    const digest = crypto.createHash('sha256')
+      .update(`${paths.projectId}\0${path.resolve(paths.workspaceRoot)}`)
+      .digest('hex').slice(0, 10);
     const loaded = loadConfig(workspace, { configDir });
     assert.equal(loaded.source, 'project');
-    assert.match(loaded.name, /^[a-z0-9._-]+-[0-9a-f]{10}$/);
+    assert.equal(loaded.name, `${base}-${digest}`);
+  });
+
+  test('a fresh init without hosts keeps the plain default scope and no excludes', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'fresh-init-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'fresh-init-config-'));
+    const documents = initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
+    assert.equal(documents.project.scope, undefined);
+    assert.deepEqual(documents.project.excludes, []);
+    const loaded = loadConfig(workspace, { configDir });
+    assert.equal(loaded.name, defaultWorkspaceName(workspace));
+    const matcher = compileExcludes(loaded.excludes);
+    assert.equal(matcher.matches('results.ts', false), false);
+    assert.equal(matcher.matches('result_parser.go', false), false);
+    assert.equal(matcher.matches('app/results/page.tsx', false), false);
+  });
+
+  test('checkout scope reproduces the old derived workspace name', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'checkout-name-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'checkout-name-config-'));
+    initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', scope: 'checkout', configDir });
+    const paths = configPaths(workspace, { configDir });
+    const base = defaultWorkspaceName(paths.workspaceRoot).slice(0, 48);
+    const digest = crypto.createHash('sha256')
+      .update(`${paths.projectId}\0${path.resolve(paths.workspaceRoot)}`)
+      .digest('hex').slice(0, 10);
+    assert.equal(loadConfig(workspace, { configDir }).name, `${base}-${digest}`);
   });
 
   test('a checkout-scoped root is a base, never a shared exact root', () => {

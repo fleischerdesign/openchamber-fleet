@@ -46,6 +46,7 @@ export {
   fetchArtifact,
   ensureReplica,
   inspectRecovery,
+  listWorkspaces,
   localDigest,
   openWorkspace,
   openWorkspaceUnmanaged,
@@ -53,6 +54,7 @@ export {
   pinManifest,
   poolStatus,
   recoverWorkspace,
+  removeWorkspace,
   resolveReadReplica,
   startExecCommand,
   status,
@@ -61,6 +63,10 @@ export {
   unpinManifest,
 } from './v1/operations.js';
 export type {
+  AdminWorkspace,
+  AdminWorkspaceList,
+  AdminWorkspaceRemove,
+  AdminWorkspaceReplica,
   ExecHandle,
   ExecOptions,
   ExecProgress,

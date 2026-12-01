@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, ownershipDigest, recoverWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, listWorkspaces, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
 import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
@@ -179,6 +179,42 @@ describe('recover accept-root without a journal', () => {
       (error) => error.code === 'INVALID_REQUEST'
         && error.message.includes(`fleet sync --apply --accept-root 0:${digest}`),
     );
+  });
+});
+
+describe('admin workspace operations', () => {
+  test('list defaults to including retained workspaces and can opt out', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'workspace.list') return { workspaces: [] };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    assert.deepEqual(await listWorkspaces(client), { workspaces: [] });
+    await listWorkspaces(client, { includeRetained: false });
+    assert.deepEqual(calls[0], ['workspace.list', {}]);
+    assert.deepEqual(calls[1], ['workspace.list', { includeRetained: false }]);
+  });
+
+  test('remove defaults to a dry run and only executes when told to', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'workspace.remove') return { workspaceId: 'ws', dryRun: params.dryRun, removed: false };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await removeWorkspace(client, 'ws', '/replica');
+    await removeWorkspace(client, 'ws', '/replica', false);
+    assert.deepEqual(calls[0], ['workspace.remove', { workspaceId: 'ws', root: '/replica', dryRun: true }]);
+    assert.deepEqual(calls[1], ['workspace.remove', { workspaceId: 'ws', root: '/replica', dryRun: false }]);
   });
 });
 

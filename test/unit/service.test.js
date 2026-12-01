@@ -80,7 +80,7 @@ describe('Fleet service configuration route', () => {
       assert.equal(chatView.status, 200);
       assert.equal(chatView.body.rows[0].tone, 'muted');
       assert.match(chatView.body.rows[0].text, /No project selected/);
-      assert.doesNotMatch(chatView.body.rows[0].text, /fleet init/);
+      assert.match(chatView.body.rows[0].text, /fleet init/);
 
       const projectView = await request(service, 'GET', `/status-view?directory=${encodeURIComponent(project)}`);
       assert.equal(projectView.status, 200);

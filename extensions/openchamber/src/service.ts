@@ -75,7 +75,7 @@ function errorLabel(error: unknown): string {
     case 'WORKSPACE_UNKNOWN':
       return 'Not synced';
     case 'config-missing':
-      return 'Not configured';
+      return 'Run fleet init';
     case 'config-invalid':
       return 'Configuration error';
     case 'node-unreachable':
@@ -174,7 +174,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
       ? `The configured Fleet default workspace is unusable: ${fields.message}`
       : missing
         ? internal
-          ? 'No project selected. Remote-only tools work with target="scratch"; set a default workspace for sync.'
+          ? 'No project selected. Run `fleet init` in a project, set a default workspace for sync, or use target="scratch" remotely.'
           : 'Fleet is not configured for this project. Use the Fleet panel or run `fleet init`; a legacy fleet.json is not required.'
         : `${fields.code}: ${fields.message}`;
     const view: GuestStatusView = {
