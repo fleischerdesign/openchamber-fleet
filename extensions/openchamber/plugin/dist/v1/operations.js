@@ -84,6 +84,9 @@ function delay(ms, signal) {
         signal?.addEventListener('abort', onAbort, { once: true });
     });
 }
+/** A scratch root below this many free bytes is refused before a transfer or job. */
+export const MIN_SCRATCH_FREE_BYTES = 1024 ** 3;
+const SCRATCH_FREE_WARN_RATIO = 0.05;
 export async function openWorkspace(client, workspaceId, root, adopt = false, signal, expected) {
     throwIfAborted(signal);
     const result = (await client.request('workspace.open', {
@@ -105,19 +108,37 @@ export async function openWorkspaceReadOnly(client, workspaceId, root, signal) {
     return result;
 }
 /** Register a root as unmanaged scratch; the agent creates no state directory or manifest. */
-export async function openWorkspaceUnmanaged(client, workspaceId, root, signal) {
+export async function openWorkspaceUnmanaged(client, workspaceId, root, signal, idleMs) {
     throwIfAborted(signal);
     const result = (await client.request('workspace.open', {
         workspaceId,
         root,
         unmanaged: true,
+        ...(idleMs === undefined ? {} : { idleMs }),
     }));
     throwIfAborted(signal);
+    checkScratchSpace(result.space);
     return result;
+}
+/**
+ * Refuse an obviously full node before a job starts. The agent reports free/total from `statvfs`;
+ * a host that omits the field is not refused here (the write itself still fails honestly).
+ */
+export function checkScratchSpace(space) {
+    if (space === undefined)
+        return;
+    if (space.freeBytes < MIN_SCRATCH_FREE_BYTES) {
+        const free = (space.freeBytes / 1024 ** 3).toFixed(2);
+        throw new AgentError('DISK_FULL', `the scratch root has ${free} GiB free; at least 1 GiB is required`);
+    }
+    if (space.totalBytes > 0 && space.freeBytes / space.totalBytes < SCRATCH_FREE_WARN_RATIO) {
+        process.stderr.write(`fleet: warning: the scratch root is ${(100 * space.freeBytes / space.totalBytes).toFixed(1)}% free\n`);
+    }
 }
 export async function listWorkspaces(client, options = {}) {
     return (await client.request('workspace.list', {
         ...(options.includeRetained === undefined ? {} : { includeRetained: options.includeRetained }),
+        ...(options.sizes === true ? { sizes: true } : {}),
     }));
 }
 export async function removeWorkspace(client, workspaceId, root, dryRun = true, expectUnknown = false) {

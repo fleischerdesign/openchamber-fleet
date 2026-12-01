@@ -11,7 +11,7 @@ import { processOwner } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
 import { connectSsh, downloadFile, evictReplica, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
-const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes']);
+const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes']);
 export async function main(argv) {
     try {
         const parsed = parse(argv);
@@ -801,13 +801,21 @@ async function cmdDownload(parsed) {
         client.close();
     }
 }
-function printWorkspaceEntry(entry) {
+function printWorkspaceEntry(entry, sizes) {
     const root = entry.root ?? '-';
     process.stdout.write(`${entry.workspaceId}\t${entry.kind}\t${entry.state}\t${entry.origin ?? '-'}\t${entry.replicas.length}\t${root}\n`);
     if (entry.retained)
         process.stdout.write(`  retained: ${entry.retained.code}: ${entry.retained.message}\n`);
     if (entry.error)
         process.stdout.write(`  error: ${entry.error}\n`);
+    if (sizes && entry.size) {
+        process.stdout.write(`  size: ${entry.size.bytes} bytes in ${entry.size.entries} entries${entry.size.complete ? '' : ' (partial)'}\n`);
+        for (const replica of entry.replicas) {
+            if (replica.size) {
+                process.stdout.write(`  replica ${replica.replicaId} size: ${replica.size.bytes} bytes in ${replica.size.entries} entries${replica.size.complete ? '' : ' (partial)'}\n`);
+            }
+        }
+    }
 }
 async function cmdWorkspacesList(parsed) {
     if (parsed.positional.length > 1) {
@@ -815,9 +823,10 @@ async function cmdWorkspacesList(parsed) {
     }
     const config = configOf(parsed.flags, true);
     const host = hostOf(config, parsed.flags, 'workspace');
+    const sizes = flagSet(parsed.flags, 'sizes');
     const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
     try {
-        const result = await listWorkspaces(client);
+        const result = await listWorkspaces(client, { sizes });
         if (flagSet(parsed.flags, 'json')) {
             process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
             return;
@@ -828,7 +837,7 @@ async function cmdWorkspacesList(parsed) {
         }
         process.stdout.write('workspace\tkind\tstate\torigin\treplicas\troot\n');
         for (const entry of result.workspaces)
-            printWorkspaceEntry(entry);
+            printWorkspaceEntry(entry, sizes);
     }
     finally {
         client.close();
@@ -1088,7 +1097,7 @@ function printHelp() {
         '  fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
         '               accept an unverifiable replica-0 root explicitly; the digest comes from status/recover output',
         '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
-        '  fleet workspaces list --host <alias> [--json]',
+        '  fleet workspaces list --host <alias> [--sizes] [--json]',
         '               lists managed and scratch workspaces on the host',
         '  fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
         '               plans the removal; --yes re-plans on the agent, whose execution plan is authoritative',

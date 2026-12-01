@@ -132,7 +132,13 @@ export interface WorkspaceInfo {
   recovery: boolean;
   root?: string;
   state?: 'ABSENT' | 'UNMANAGED' | 'READY' | 'RECOVERY';
+  /** Scratch preflight from `statvfs`; absent for a managed open. */
+  space?: { freeBytes: number; totalBytes: number };
 }
+
+/** A scratch root below this many free bytes is refused before a transfer or job. */
+export const MIN_SCRATCH_FREE_BYTES = 1024 ** 3;
+const SCRATCH_FREE_WARN_RATIO = 0.05;
 
 export interface WorkspaceExpectation {
   readonly root?: string;
@@ -180,15 +186,38 @@ export async function openWorkspaceUnmanaged(
   workspaceId: string,
   root: string,
   signal?: AbortSignal,
+  idleMs?: number,
 ): Promise<WorkspaceInfo> {
   throwIfAborted(signal);
   const result = (await client.request('workspace.open', {
     workspaceId,
     root,
     unmanaged: true,
+    ...(idleMs === undefined ? {} : { idleMs }),
   })) as WorkspaceInfo;
   throwIfAborted(signal);
+  checkScratchSpace(result.space);
   return result;
+}
+
+/**
+ * Refuse an obviously full node before a job starts. The agent reports free/total from `statvfs`;
+ * a host that omits the field is not refused here (the write itself still fails honestly).
+ */
+export function checkScratchSpace(space: WorkspaceInfo['space']): void {
+  if (space === undefined) return;
+  if (space.freeBytes < MIN_SCRATCH_FREE_BYTES) {
+    const free = (space.freeBytes / 1024 ** 3).toFixed(2);
+    throw new AgentError(
+      'DISK_FULL',
+      `the scratch root has ${free} GiB free; at least 1 GiB is required`,
+    );
+  }
+  if (space.totalBytes > 0 && space.freeBytes / space.totalBytes < SCRATCH_FREE_WARN_RATIO) {
+    process.stderr.write(
+      `fleet: warning: the scratch root is ${(100 * space.freeBytes / space.totalBytes).toFixed(1)}% free\n`,
+    );
+  }
 }
 
 export interface WorkspaceProbe {
@@ -200,6 +229,12 @@ export interface WorkspaceProbe {
 }
 
 /** Inspect a workspace without provisioning its root or state. */
+export interface AdminWorkspaceSize {
+  readonly bytes: number;
+  readonly entries: number;
+  readonly complete: boolean;
+}
+
 export interface AdminWorkspaceReplica {
   readonly replicaId: number;
   readonly root: string;
@@ -208,6 +243,7 @@ export interface AdminWorkspaceReplica {
   readonly generation: number;
   readonly manifestDigest: string;
   readonly retained?: { code: string; message: string; data?: unknown };
+  readonly size?: AdminWorkspaceSize;
 }
 
 export interface AdminWorkspace {
@@ -221,6 +257,7 @@ export interface AdminWorkspace {
   readonly retained?: { code: string; message: string; data?: unknown };
   readonly error?: string;
   readonly replicas: readonly AdminWorkspaceReplica[];
+  readonly size?: AdminWorkspaceSize;
 }
 
 export interface AdminWorkspaceList {
@@ -245,10 +282,11 @@ export interface AdminWorkspaceRemove {
 
 export async function listWorkspaces(
   client: AgentClient,
-  options: { readonly includeRetained?: boolean } = {},
+  options: { readonly includeRetained?: boolean; readonly sizes?: boolean } = {},
 ): Promise<AdminWorkspaceList> {
   return (await client.request('workspace.list', {
     ...(options.includeRetained === undefined ? {} : { includeRetained: options.includeRetained }),
+    ...(options.sizes === true ? { sizes: true } : {}),
   })) as AdminWorkspaceList;
 }
 

@@ -529,6 +529,12 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.equal(entry.kind, 'managed');
     assert.equal(entry.root, remoteRoot);
 
+    const sized = spawnSync(process.execPath, [
+      cli, 'workspaces', 'list', '--host', 'local', '--sizes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(sized.status, 0, sized.stderr);
+    assert.match(sized.stdout, /size: \d+ bytes in \d+ entries/);
+
     const plan = spawnSync(process.execPath, [
       cli, 'workspaces', 'remove', 'admin-cli', '--host', 'local', '--config-dir', configDir,
     ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });

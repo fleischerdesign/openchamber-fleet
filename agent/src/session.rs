@@ -140,6 +140,8 @@ struct Upload {
     file: File,
     overwrite: bool,
     result_path: String,
+    /// Shared scratch lock held for the lifetime of a scratch transfer.
+    _scratch_lock: Option<File>,
 }
 
 /// What a connection-held lock can do. A replica claim is the one sync/exec credential; a
@@ -201,6 +203,8 @@ pub struct Session {
     previews: HashMap<String, PreviewTxn>,
     uploads: HashMap<u32, Upload>,
     jobs: HashMap<String, Arc<Job>>,
+    /// Shared scratch locks held by running claim-less jobs, keyed by job id.
+    scratch_locks: HashMap<String, File>,
     out_streams: HashMap<u32, OutStream>,
     next_stream: u32,
 }
@@ -242,6 +246,7 @@ impl Session {
             previews: HashMap::new(),
             uploads: HashMap::new(),
             jobs: HashMap::new(),
+            scratch_locks: HashMap::new(),
             out_streams: HashMap::new(),
             next_stream: 1,
         })
@@ -436,8 +441,12 @@ impl Session {
             .get("unmanaged")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let unmanaged_idle_ms = request.params.get("idleMs").and_then(Value::as_u64);
         if read_only && unmanaged {
             return usage_error(request, "readOnly and unmanaged are mutually exclusive");
+        }
+        if unmanaged_idle_ms.is_some() && !unmanaged {
+            return usage_error(request, "idleMs is only valid with unmanaged:true");
         }
         let expected_root = request.params.get("expectedRoot").and_then(Value::as_str);
         let expected_manifest = request
@@ -450,7 +459,8 @@ impl Session {
             workspace::preview_workspace(id, root, false).map_err(workspace::OpenError::from)
         } else if unmanaged {
             // Scratch has bookkeeping but no managed state, journal or manifest.
-            workspace::open_unmanaged(id, root).map_err(workspace::OpenError::from)
+            workspace::open_unmanaged(id, root, unmanaged_idle_ms)
+                .map_err(workspace::OpenError::from)
         } else {
             workspace::open_workspace(
                 id,
@@ -465,7 +475,11 @@ impl Session {
             Ok(workspace) => {
                 let absent = workspace.state_label == "ABSENT";
                 let state = workspace.state_label;
-                let result = json!({
+                let space = unmanaged
+                    .then(|| workspace::free_space(&workspace.root))
+                    .flatten()
+                    .map(|(free, total)| json!({"freeBytes": free, "totalBytes": total}));
+                let mut result = json!({
                     "workspaceId": workspace.id,
                     "root": workspace.root.to_string_lossy(),
                     "generation": workspace.generation,
@@ -474,6 +488,9 @@ impl Session {
                     "absent": absent,
                     "state": state,
                 });
+                if let Some(space) = space {
+                    result["space"] = space;
+                }
                 self.registry.insert(workspace);
                 Action::Reply(rpc::response(&request.id, result))
             }
@@ -744,7 +761,12 @@ impl Session {
             .get("includeRetained")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        match crate::admin::list(include_retained) {
+        let sizes = request
+            .params
+            .get("sizes")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match crate::admin::list(include_retained, sizes) {
             Ok(value) => Action::Reply(rpc::response(&request.id, value)),
             Err(error) => Action::Reply(pool_error_response(&request.id, error)),
         }
@@ -2043,6 +2065,7 @@ impl Session {
                 file,
                 overwrite: true,
                 result_path: String::new(),
+                _scratch_lock: None,
             },
         );
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
@@ -2079,9 +2102,21 @@ impl Session {
                 false,
             ));
         };
-        if let Err(error) = self.live_registration(workspace) {
-            return Action::Reply(error_response(&request.id, &error));
-        }
+        let scratch = match self.live_registration(workspace) {
+            Ok(registration) => registration == LiveRegistration::Scratch,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let scratch_lock = if scratch {
+            match workspace::acquire_scratch_shared(&workspace.state) {
+                Ok(lock) => {
+                    let _ = workspace::touch_scratch(&workspace.state, unix_ms());
+                    Some(lock)
+                }
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
+        } else {
+            None
+        };
         let target = match workspace::safe_join(&workspace.root, path, true) {
             Ok(path) => path,
             Err(error) => {
@@ -2128,6 +2163,7 @@ impl Session {
                 file,
                 overwrite,
                 result_path: path.to_string(),
+                _scratch_lock: scratch_lock,
             },
         );
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
@@ -2153,9 +2189,21 @@ impl Session {
             .get("replicaId")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if let Err(error) = self.live_registration(workspace) {
-            return Action::Reply(error_response(&request.id, &error));
-        }
+        let scratch = match self.live_registration(workspace) {
+            Ok(registration) => registration == LiveRegistration::Scratch,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let _scratch_lock = if scratch {
+            match workspace::acquire_scratch_shared(&workspace.state) {
+                Ok(lock) => {
+                    let _ = workspace::touch_scratch(&workspace.state, unix_ms());
+                    Some(lock)
+                }
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
+        } else {
+            None
+        };
         let root = match self.replica_root(workspace, replica_id) {
             Ok(root) => root,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
@@ -2883,6 +2931,19 @@ impl Session {
                 },
             )
         };
+        // A claim-less exec is scratch only. Hold a shared scratch lock for the job's lifetime so
+        // a remove or TTL sweep cannot take the root away underneath it.
+        let scratch_lock = if claim_id.is_empty() {
+            match workspace::acquire_scratch_shared(&workspace.state) {
+                Ok(lock) => {
+                    let _ = workspace::touch_scratch(&workspace.state, unix_ms());
+                    Some(lock)
+                }
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
+        } else {
+            None
+        };
         // A root replaced after a sync is still replaced. Check on every start, not only when the
         // claim verify path runs.
         if let Err(error) = sync::check_root_identity(&replica) {
@@ -3065,6 +3126,9 @@ impl Session {
                 );
                 let record = job.status();
                 let _ = exec::persist(&replica.state, &record);
+                if let Some(lock) = scratch_lock {
+                    self.scratch_locks.insert(job_id.clone(), lock);
+                }
                 self.jobs.insert(job_id.clone(), Arc::new(job));
                 if !claim_id.is_empty() {
                     self.job_claims.insert(job_id.clone(), claim_id.clone());
@@ -3097,6 +3161,9 @@ impl Session {
             return Action::Reply(rpc::error(&request.id, "OPERATION_UNKNOWN", job_id, false));
         };
         let record = job.status();
+        if record.is_terminal() {
+            self.scratch_locks.remove(job_id);
+        }
         Action::Reply(rpc::response(
             &request.id,
             serde_json::to_value(record).unwrap_or(Value::Null),
@@ -3120,6 +3187,15 @@ impl Session {
     }
 
     fn exec_list(&mut self, request: &Request) -> Action {
+        let finished: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.status().is_terminal())
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        for job_id in finished {
+            self.scratch_locks.remove(&job_id);
+        }
         let records: Vec<Value> = self
             .jobs
             .values()
@@ -3250,6 +3326,13 @@ fn identity_fragment() -> String {
         .map(|value| value.as_nanos())
         .unwrap_or(0);
     format!("{:x}{:x}", nanos, std::process::id())
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn usage_error(request: &Request, message: &str) -> Action {
@@ -4606,40 +4689,183 @@ mod tests {
     }
 
     #[test]
-    fn a_scratch_job_outliving_its_entry_does_not_recreate_state() {
-        let (root, state, _env) = pool_workspace("scratch-outlives");
+    fn a_running_scratch_job_blocks_removal_and_keeps_its_entry() {
+        let (base_root, state, _env) = pool_workspace("scratch-busy-remove");
+        let root = base_root.with_file_name("scratch-busy-remove");
         let mut session = Session::new().unwrap();
         init(&mut session);
         let opened = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
-                "workspaceId":"scratch-outlives","root":root.to_string_lossy(),
+                "workspaceId":"scratch-busy-remove","root":root.to_string_lossy(),
                 "unmanaged":true}}),
         );
         assert!(opened.get("result").is_some(), "{opened}");
-        let state_dir = state.join("scratch-outlives");
+        let state_dir = state.join("scratch-busy-remove");
         assert!(state_dir.join("scratch.json").exists());
 
         let exec = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
-                "workspaceId":"scratch-outlives","argv":["sh","-c","sleep 0.15; touch finished"]}}),
+                "workspaceId":"scratch-busy-remove","argv":["sh","-c","sleep 0.15; touch finished"]}}),
         );
         assert!(exec.get("result").is_some(), "{exec}");
         let job_id = exec["result"]["jobId"].as_str().unwrap().to_string();
         let removed = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
-                "workspaceId":"scratch-outlives","root":root.to_string_lossy(),"dryRun":false}}),
+                "workspaceId":"scratch-busy-remove","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["error"]["code"], "WORKSPACE_BUSY", "{removed}");
+        assert!(
+            removed["error"]["data"]["holders"][0]["lock"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("scratch.lock"),
+            "{removed}"
+        );
+        assert!(state_dir.join("scratch.json").exists());
+        assert!(root.exists());
+
+        // The entry is still listed while the job runs.
+        let listed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.list","params":{}}),
+        );
+        assert!(
+            listed["result"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["workspaceId"] == "scratch-busy-remove"),
+            "{listed}"
+        );
+
+        wait_terminal(&mut session, &job_id);
+        assert!(root.join("finished").exists(), "the job did not finish");
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"workspace.remove","params":{
+                "workspaceId":"scratch-busy-remove","root":root.to_string_lossy(),"dryRun":false}}),
         );
         assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert_eq!(removed["result"]["rootKept"], false, "{removed}");
         assert!(!state_dir.exists());
-        wait_terminal(&mut session, &job_id);
-        assert!(root.join("finished").exists(), "the job did not continue");
         assert!(
-            !state_dir.exists(),
-            "the completion write recreated the state directory"
+            !root.exists(),
+            "a created scratch root is deleted with its entry"
         );
+    }
+
+    #[test]
+    fn scratch_ttl_sweeps_created_roots_but_keeps_adopted_roots() {
+        let (base_root, state, _env) = pool_workspace("scratch-ttl");
+        let base = base_root.parent().unwrap().to_path_buf();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let open = |session: &mut Session, id: &str, root: &std::path::Path, idle: Option<u64>| {
+            let mut params = json!({
+                "workspaceId": id,
+                "root": root.to_string_lossy(),
+                "unmanaged": true,
+            });
+            if let Some(idle) = idle {
+                params["idleMs"] = json!(idle);
+            }
+            call(
+                session,
+                json!({"jsonrpc":"2.0","id":format!("open-{id}"),"method":"workspace.open","params":params}),
+            )
+        };
+        let expired_root = base.join("expired");
+        let expired_state = state.join("scratch-expired");
+        let opened = open(&mut session, "scratch-expired", &expired_root, None);
+        assert!(opened.get("result").is_some(), "{opened}");
+        assert!(
+            opened["result"]["space"]["freeBytes"].as_u64().unwrap() > 0,
+            "{opened}"
+        );
+        let adopted_root = base.join("adopted");
+        fs::create_dir_all(&adopted_root).unwrap();
+        let adopted_state = state.join("scratch-adopted");
+        let opened = open(&mut session, "scratch-adopted", &adopted_root, None);
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        for state_dir in [&expired_state, &adopted_state] {
+            let file = state_dir.join("scratch.json");
+            let mut value: workspace::ScratchState =
+                serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            value.last_used_at = Some(0);
+            fs::write(&file, serde_json::to_string(&value).unwrap()).unwrap();
+        }
+        let swept = open(
+            &mut session,
+            "scratch-new",
+            &base.join("new"),
+            Some(60 * 60 * 1000),
+        );
+        assert!(swept.get("result").is_some(), "{swept}");
+        assert!(
+            !expired_state.exists(),
+            "a created scratch entry was not swept"
+        );
+        assert!(
+            !expired_root.exists(),
+            "a created scratch root was not deleted with its entry"
+        );
+        assert!(
+            !adopted_state.exists(),
+            "an adopted scratch entry was not unregistered"
+        );
+        assert!(
+            adopted_root.exists(),
+            "an adopted scratch root must survive the TTL sweep"
+        );
+
+        // A legacy entry without the new fields loads as adopted and is only unregistered.
+        let legacy_root = base.join("legacy-root");
+        fs::create_dir_all(&legacy_root).unwrap();
+        fs::write(legacy_root.join("keep.txt"), "keep").unwrap();
+        let legacy_state = state.join("legacy");
+        fs::create_dir_all(&legacy_state).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        fs::write(
+            legacy_state.join("scratch.json"),
+            serde_json::to_string(&json!({
+                "root": legacy_root.to_string_lossy(),
+                "createdAt": now.saturating_sub(200 * 60 * 60 * 1000),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let listed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ls","method":"workspace.list","params":{"sizes":true}}),
+        );
+        let row = listed["result"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["workspaceId"] == "legacy")
+            .unwrap()
+            .clone();
+        assert_eq!(row["origin"], "adopted", "{row}");
+        assert_eq!(row["size"]["bytes"], 4, "{row}");
+        assert_eq!(row["size"]["complete"], true, "{row}");
+        let reopened = open(&mut session, "legacy", &legacy_root, None);
+        assert!(reopened.get("result").is_some(), "{reopened}");
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"rm","method":"workspace.remove","params":{
+                "workspaceId":"legacy","root":legacy_root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert_eq!(removed["result"]["rootKept"], true, "{removed}");
+        assert!(!legacy_state.exists());
+        assert!(legacy_root.join("keep.txt").exists());
     }
 
     #[test]

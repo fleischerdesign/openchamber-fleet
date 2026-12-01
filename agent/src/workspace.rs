@@ -179,6 +179,115 @@ pub struct ScratchState {
     pub created_at: u64,
     #[serde(default, rename = "installationId")]
     pub installation_id: Option<String>,
+    /// Who owns the root. A legacy entry without the field is adopted, never deleted by TTL or
+    /// removal. Only `created` may delete the root, and only with a recorded birth time and a
+    /// matching identity.
+    #[serde(default)]
+    pub origin: Origin,
+    #[serde(default, rename = "rootIdentity")]
+    pub root_identity: Option<RootIdentity>,
+    /// Last scratch open, exec or transfer. TTL falls back to `createdAt` when absent.
+    #[serde(default, rename = "lastUsedAt")]
+    pub last_used_at: Option<u64>,
+}
+
+pub const DEFAULT_SCRATCH_IDLE_MS: u64 = 168 * 60 * 60 * 1000;
+
+pub fn scratch_lock_path(state: &Path) -> PathBuf {
+    state.join("scratch.lock")
+}
+
+/// Whether an exclusive scratch lock can be taken now. A missing lock is free. This probe never
+/// creates the file and never follows a symlink: it opens the existing path read-write.
+pub fn scratch_lock_is_free(state: &Path) -> bool {
+    let path = scratch_lock_path(state);
+    if !path.exists() {
+        return true;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+        return false;
+    };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Take a shared scratch lock for an exec or transfer. A remove or TTL sweep holds the exclusive
+/// lock only while it stages the entry, so a shared acquisition that collides is retried briefly
+/// like a claim probe. The lock is held until the file description is dropped.
+pub fn acquire_scratch_shared(state: &Path) -> Result<File, String> {
+    let path = scratch_lock_path(state);
+    for attempt in 0..5 {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(io_message)?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if result == 0 {
+            let _ = set_mode(&path, 0o600);
+            return Ok(file);
+        }
+        if attempt == 4 {
+            return Err("WORKSPACE_BUSY the scratch workspace is being removed".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Err("WORKSPACE_BUSY the scratch workspace is being removed".into())
+}
+
+/// Take the exclusive scratch lock non-blocking. `None` means a job or transfer holds it.
+pub fn acquire_scratch_exclusive(state: &Path) -> Result<Option<File>, String> {
+    ensure_dir(state)?;
+    let path = scratch_lock_path(state);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(io_message)?;
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        let _ = set_mode(&path, 0o600);
+        Ok(Some(file))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Refresh `lastUsedAt` for a registered scratch entry. Advisory: a removed entry is not recreated.
+pub fn touch_scratch(state: &Path, now: u64) -> Result<(), String> {
+    let _lock = registry_lock()?;
+    if !state.join("scratch.json").exists() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(state.join("scratch.json")).map_err(io_message)?;
+    let mut scratch: ScratchState =
+        serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    scratch.last_used_at = Some(now);
+    write_json_atomic(&state.join("scratch.json"), &scratch)
+}
+
+/// Bytes available and total on the filesystem holding `path` (`statvfs`). Advisory preflight.
+pub fn free_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let fragment = stat.f_frsize as u64;
+    Some((
+        (stat.f_bavail as u64).saturating_mul(fragment),
+        (stat.f_blocks as u64).saturating_mul(fragment),
+    ))
 }
 
 /// One materialized tree: replica 0 (the configured root, whose state lives in the workspace
@@ -1486,110 +1595,253 @@ pub fn preview_workspace(
 
 /// Register an existing or absent root as an unmanaged scratch workspace. A `scratch.json`
 /// bookkeeping entry is created, but no `state.json`, manifest, claim or journal; the root itself
-/// is created private if absent.
-pub fn open_unmanaged(id: &str, root_input: &str) -> Result<Workspace, String> {
+/// is created private if absent. Every unmanaged open also sweeps expired scratch entries (a busy
+/// entry is skipped) and refreshes this entry's `lastUsedAt`.
+pub fn open_unmanaged(
+    id: &str,
+    root_input: &str,
+    idle_ms: Option<u64>,
+) -> Result<Workspace, String> {
     validate_workspace_id(id)?;
-    let _lock = registry_lock()?;
-    let root = resolve_root(root_input)?;
-    assert_root_unowned(id, &root)?;
-    let state = state_root().join(id);
-    let state_file = state.join("state.json");
-    if state_file.exists() {
-        // A scratch id may have been created by an old agent/controller as managed state. Convert
-        // it once, only for scratch ids, only for the same root, and only while it is idle.
-        if !id.starts_with("scratch-") {
-            return Err(format!(
-                "WORKSPACE_MANAGED workspace {id} is already managed; refusing to make it unmanaged"
-            ));
-        }
-        let value: WorkspaceState =
-            serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
-                .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
-        if !same_root(&value.root, &root) {
-            return Err(format!(
-                "WORKSPACE_MANAGED scratch workspace {id} is registered at {} not {}",
-                value.root,
-                root.display()
-            ));
-        }
-        let derived_busy = fs::read_dir(state.join(REPLICA_STATE_DIR))
-            .map(|entries| {
-                entries.flatten().any(|entry| {
-                    let replica = entry.path();
-                    journal_exists(&replica) || !claim_is_free(&replica.join("claim.lock"))
+    let mut trash = Vec::new();
+    let workspace;
+    {
+        let _lock = registry_lock()?;
+        let root = resolve_root(root_input)?;
+        assert_root_unowned(id, &root)?;
+        let state = state_root().join(id);
+        let state_file = state.join("state.json");
+        if state_file.exists() {
+            // A scratch id may have been created by an old agent/controller as managed state. Convert
+            // it once, only for scratch ids, only for the same root, and only while it is idle.
+            if !id.starts_with("scratch-") {
+                return Err(format!(
+                    "WORKSPACE_MANAGED workspace {id} is already managed; refusing to make it unmanaged"
+                ));
+            }
+            let value: WorkspaceState =
+                serde_json::from_str(&fs::read_to_string(&state_file).map_err(io_message)?)
+                    .map_err(|error| {
+                        format!("STORE_CORRUPT workspace state is corrupt: {error}")
+                    })?;
+            if !same_root(&value.root, &root) {
+                return Err(format!(
+                    "WORKSPACE_MANAGED scratch workspace {id} is registered at {} not {}",
+                    value.root,
+                    root.display()
+                ));
+            }
+            let derived_busy = fs::read_dir(state.join(REPLICA_STATE_DIR))
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        let replica = entry.path();
+                        journal_exists(&replica) || !claim_is_free(&replica.join("claim.lock"))
+                    })
                 })
-            })
-            .unwrap_or(false);
-        if journal_exists(&state) || !claim_is_free(&state.join("lease.lock")) || derived_busy {
-            return Err(format!(
-                "WORKSPACE_BUSY scratch workspace {id} still has a journal or a held claim"
-            ));
+                .unwrap_or(false);
+            if journal_exists(&state) || !claim_is_free(&state.join("lease.lock")) || derived_busy {
+                return Err(format!(
+                    "WORKSPACE_BUSY scratch workspace {id} still has a journal or a held claim"
+                ));
+            }
+            let backup = state.with_file_name(format!("{id}.managed-legacy"));
+            if backup.exists() {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            fs::rename(&state, &backup).map_err(io_message)?;
+            // A backup directory with state.json would still look like a workspace to the root
+            // registry, and its own root would overlap this one. Keep the files, drop the marker.
+            let _ = fs::remove_file(backup.join("state.json"));
         }
-        let backup = state.with_file_name(format!("{id}.managed-legacy"));
-        if backup.exists() {
-            let _ = fs::remove_dir_all(&backup);
+        let mut created = false;
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "WORKSPACE_ROOT_CONFLICT root {} exists and is not a directory",
+                    root.display()
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&root).map_err(io_message)?;
+                set_mode(&root, 0o700)?;
+                created = true;
+            }
+            Err(error) => return Err(io_message(error)),
         }
-        fs::rename(&state, &backup).map_err(io_message)?;
-        // A backup directory with state.json would still look like a workspace to the root
-        // registry, and its own root would overlap this one. Keep the files, drop the marker.
-        let _ = fs::remove_file(backup.join("state.json"));
-    }
-    match fs::symlink_metadata(&root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => {
-            return Err(format!(
-                "WORKSPACE_ROOT_CONFLICT root {} exists and is not a directory",
-                root.display()
-            ))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&root).map_err(io_message)?;
-            set_mode(&root, 0o700)?;
-        }
-        Err(error) => return Err(io_message(error)),
-    }
-    let root_identity = current_root_identity(&root);
-    let scratch_file = state.join("scratch.json");
-    if scratch_file.exists() {
-        let value: ScratchState =
-            serde_json::from_str(&fs::read_to_string(&scratch_file).map_err(io_message)?)
-                .map_err(|error| format!("STORE_CORRUPT scratch state is corrupt: {error}"))?;
-        if !same_root(&value.root, &root) {
-            return Err(format!(
-                "WORKSPACE_ROOT_CONFLICT scratch workspace {id} is registered at {} not {}",
-                value.root,
-                root.display()
-            ));
-        }
-    } else {
-        ensure_dir(&state)?;
+        let root_identity = current_root_identity(&root);
+        let scratch_file = state.join("scratch.json");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as u64)
             .unwrap_or(0);
-        write_json_atomic(
-            &scratch_file,
-            &ScratchState {
+        let mut scratch = if scratch_file.exists() {
+            let value: ScratchState =
+                serde_json::from_str(&fs::read_to_string(&scratch_file).map_err(io_message)?)
+                    .map_err(|error| format!("STORE_CORRUPT scratch state is corrupt: {error}"))?;
+            if !same_root(&value.root, &root) {
+                return Err(format!(
+                    "WORKSPACE_ROOT_CONFLICT scratch workspace {id} is registered at {} not {}",
+                    value.root,
+                    root.display()
+                ));
+            }
+            value
+        } else {
+            ensure_dir(&state)?;
+            ScratchState {
                 root: root.to_string_lossy().to_string(),
                 created_at: now,
                 installation_id: None,
-            },
-        )?;
+                origin: if created {
+                    Origin::Created
+                } else {
+                    Origin::Adopted
+                },
+                root_identity,
+                last_used_at: Some(now),
+            }
+        };
+        // A legacy entry loads as adopted; its next open records the current identity without
+        // upgrading ownership.
+        if scratch.root_identity.is_none() {
+            scratch.root_identity = root_identity;
+        }
+        scratch.last_used_at = Some(now);
+        write_json_atomic(&scratch_file, &scratch)?;
+        // Opportunistic TTL sweep of other scratch entries. The caller's entry is skipped: its
+        // `lastUsedAt` was just refreshed and it must not expire under its own open.
+        trash.extend(sweep_scratch_locked(
+            &state_root(),
+            now,
+            idle_ms.unwrap_or(DEFAULT_SCRATCH_IDLE_MS),
+            Some(id),
+        )?);
+        workspace = Workspace {
+            id: id.to_string(),
+            root,
+            state,
+            generation: 0,
+            manifest: Manifest::empty(),
+            recovery: None,
+            state_label: "UNMANAGED",
+            policy_digest: None,
+            origin: scratch.origin,
+            ownership: None,
+            policy: None,
+            root_identity: scratch.root_identity,
+        };
     }
-    Ok(Workspace {
-        id: id.to_string(),
-        root,
-        state,
-        generation: 0,
-        manifest: Manifest::empty(),
-        recovery: None,
-        state_label: "UNMANAGED",
-        policy_digest: None,
-        origin: Origin::Adopted,
-        ownership: None,
-        policy: None,
-        root_identity,
-    })
+    for path in trash {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "fleet-agent: could not delete scratch trash {}: {error}",
+                path.display()
+            ),
+        }
+    }
+    Ok(workspace)
+}
+
+/// Stage every expired scratch entry under the registry lock. The caller holds `.registry.lock`.
+/// A busy entry (a running job or transfer) is skipped. The root is deleted only with
+/// `origin:created`, a recorded birth time and a `Same`/`Renumbered` identity; an adopted or
+/// weak-identity root is kept while its entry is unregistered.
+fn sweep_scratch_locked(
+    base: &Path,
+    now: u64,
+    idle_ms: u64,
+    skip_id: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut trash = Vec::new();
+    let Ok(entries) = fs::read_dir(base) else {
+        return Ok(trash);
+    };
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().to_string();
+        if skip_id == Some(id.as_str())
+            || is_internal_state_name(&id)
+            || !entry.path().is_dir()
+            || !entry.path().join("scratch.json").exists()
+        {
+            continue;
+        }
+        let state = entry.path();
+        let Ok(text) = fs::read_to_string(state.join("scratch.json")) else {
+            continue;
+        };
+        let Ok(scratch) = serde_json::from_str::<ScratchState>(&text) else {
+            continue;
+        };
+        let last_used = scratch.last_used_at.unwrap_or(scratch.created_at);
+        if now.saturating_sub(last_used) < idle_ms {
+            continue;
+        }
+        let root = PathBuf::from(&scratch.root);
+        if assert_fleet_dir_safe(&root).is_err() {
+            continue;
+        }
+        let Some(lock) = acquire_scratch_exclusive(&state)? else {
+            continue;
+        };
+        // Re-read under the lock: a concurrent open may have refreshed the entry or removed it.
+        let Ok(text) = fs::read_to_string(state.join("scratch.json")) else {
+            drop(lock);
+            continue;
+        };
+        let Ok(scratch) = serde_json::from_str::<ScratchState>(&text) else {
+            drop(lock);
+            continue;
+        };
+        let last_used = scratch.last_used_at.unwrap_or(scratch.created_at);
+        if now.saturating_sub(last_used) < idle_ms {
+            drop(lock);
+            continue;
+        }
+        let delete_root = scratch.origin == Origin::Created
+            && scratch.root_identity.is_some_and(|identity| {
+                identity.birth_ns.is_some()
+                    && current_root_identity(&root).is_some_and(|current| {
+                        matches!(
+                            identity.compare(&current),
+                            RootComparison::Same | RootComparison::Renumbered
+                        )
+                    })
+            });
+        let stamp = scratch_stamp();
+        let mut moves = Vec::new();
+        let mut root_trash = None;
+        if delete_root {
+            let trash_dir = fleet_dir(&root).join("trash");
+            ensure_dir(&trash_dir)?;
+            let destination = trash_dir.join(format!("{id}-{stamp}"));
+            moves.push((root.clone(), destination.clone()));
+            root_trash = Some(destination);
+        }
+        let state_trash = base.join(format!(".remove-{id}@{stamp}"));
+        moves.push((state.clone(), state_trash.clone()));
+        match rename_all_or_rollback(&moves) {
+            Ok(()) => {
+                if let Some(path) = root_trash {
+                    trash.push(path);
+                }
+                trash.push(state_trash);
+            }
+            Err(error) => eprintln!("fleet-agent: could not expire scratch {id}: {error}"),
+        }
+        drop(lock);
+    }
+    Ok(trash)
+}
+
+fn scratch_stamp() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}-{:x}", std::process::id())
 }
 
 /// Load a derived replica for a read-only preview. Never creates a root, state directory,

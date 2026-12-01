@@ -3,11 +3,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, ensureReplica, listWorkspaces, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
 import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+describe('scratch space preflight', () => {
+  test('refuses below 1 GiB and accepts a healthy filesystem', () => {
+    assert.throws(
+      () => checkScratchSpace({ freeBytes: MIN_SCRATCH_FREE_BYTES - 1, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES }),
+      (error) => error.code === 'DISK_FULL' && /at least 1 GiB/.test(error.message),
+    );
+    assert.doesNotThrow(() => checkScratchSpace({ freeBytes: MIN_SCRATCH_FREE_BYTES, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES }));
+    assert.doesNotThrow(() => checkScratchSpace(undefined));
+  });
+});
 
 describe('local artifact targets', () => {
   test('resolves destination symlinks before authorization and writing', () => {

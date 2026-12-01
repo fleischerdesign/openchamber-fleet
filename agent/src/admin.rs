@@ -123,7 +123,69 @@ fn replica_origin(state_dir: &Path, id: u64) -> Origin {
         .unwrap_or(Origin::Created)
 }
 
-fn managed_entry(id: &str, state_dir: &Path) -> Result<Value, String> {
+/// One call-level entry budget shared by every root in a `workspace.list {sizes:true}` response.
+struct SizeBudget {
+    remaining: u64,
+}
+
+fn root_size(root: &Path, budget: &mut SizeBudget) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = fs::symlink_metadata(root) else {
+        return json!({"bytes": 0, "entries": 0, "complete": false});
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return json!({"bytes": metadata.len(), "entries": 1, "complete": true});
+    }
+    let device = metadata.dev();
+    let mut bytes = 0u64;
+    let mut entries = 0u64;
+    let mut complete = true;
+    let mut stack: Vec<PathBuf> = match fs::read_dir(root) {
+        Ok(children) => children.flatten().map(|entry| entry.path()).collect(),
+        Err(_) => {
+            complete = false;
+            Vec::new()
+        }
+    };
+    while let Some(path) = stack.pop() {
+        if budget.remaining == 0 {
+            complete = false;
+            break;
+        }
+        budget.remaining -= 1;
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            complete = false;
+            continue;
+        };
+        entries += 1;
+        if metadata.file_type().is_symlink() {
+            // Never followed; the target length is the entry's own size.
+            bytes += metadata.len();
+            continue;
+        }
+        if metadata.is_dir() {
+            if metadata.dev() != device {
+                // Never cross a mount; the entry is counted but its contents are not.
+                complete = false;
+                continue;
+            }
+            match fs::read_dir(&path) {
+                Ok(children) => stack.extend(children.flatten().map(|entry| entry.path())),
+                Err(_) => complete = false,
+            }
+        } else if metadata.is_file() {
+            bytes += metadata.len();
+        }
+    }
+    json!({"bytes": bytes, "entries": entries, "complete": complete})
+}
+
+fn managed_entry(
+    id: &str,
+    state_dir: &Path,
+    sizes: bool,
+    budget: &mut SizeBudget,
+) -> Result<Value, String> {
     let state = read_state(state_dir)?;
     let root = PathBuf::from(&state.root);
     let workspace = Workspace {
@@ -142,6 +204,7 @@ fn managed_entry(id: &str, state_dir: &Path) -> Result<Value, String> {
     };
     let listing = pool::list(&workspace, pool::HARD_MAX_REPLICAS, pool::DEFAULT_IDLE_MS)?;
     let mut retained = None;
+    let mut replica0_size: Option<Value> = None;
     let replicas: Vec<Value> = listing
         .replicas
         .iter()
@@ -165,6 +228,16 @@ fn managed_entry(id: &str, state_dir: &Path) -> Result<Value, String> {
                 "generation": replica.generation,
                 "manifestDigest": replica.manifest_digest,
             });
+            if sizes {
+                let size = if replica.replica_id == 0 {
+                    replica0_size
+                        .get_or_insert_with(|| root_size(&root, budget))
+                        .clone()
+                } else {
+                    root_size(Path::new(&replica.root), budget)
+                };
+                value["size"] = size;
+            }
             if let Some(cause) = cause {
                 value["retained"] = cause;
             }
@@ -200,24 +273,37 @@ fn managed_entry(id: &str, state_dir: &Path) -> Result<Value, String> {
         "state": state_label,
         "replicas": replicas,
     });
+    if sizes {
+        let size = replica0_size.unwrap_or_else(|| root_size(&root, budget));
+        entry["size"] = size;
+    }
     if let Some(retained) = retained {
         entry["retained"] = retained;
     }
     Ok(entry)
 }
 
-fn scratch_entry(id: &str, state_dir: &Path) -> Result<Value, String> {
+fn scratch_entry(
+    id: &str,
+    state_dir: &Path,
+    sizes: bool,
+    budget: &mut SizeBudget,
+) -> Result<Value, String> {
     let scratch = read_scratch(state_dir)?;
-    Ok(json!({
+    let mut entry = json!({
         "workspaceId": id,
         "root": scratch.root,
         "kind": "scratch",
-        "origin": Origin::Adopted,
+        "origin": scratch.origin,
         "generation": 0,
         "manifestDigest": Manifest::empty().digest,
         "state": "UNMANAGED",
         "replicas": [],
-    }))
+    });
+    if sizes {
+        entry["size"] = root_size(Path::new(&scratch.root), budget);
+    }
+    Ok(entry)
 }
 
 fn unreadable_entry(id: &str, error: String) -> Value {
@@ -235,8 +321,13 @@ fn unreadable_entry(id: &str, error: String) -> Value {
 }
 
 /// List every workspace state entry. A corrupt entry is one `UNREADABLE` row, not a failed call.
-pub fn list(include_retained: bool) -> Result<Value, PoolError> {
+/// `sizes` is off by default; when on, each listed root is walked without following symlinks or
+/// crossing mounts, sharing one 1,000,000-entry budget across the whole response.
+pub fn list(include_retained: bool, sizes: bool) -> Result<Value, PoolError> {
     let base = workspace::state_root();
+    let mut budget = SizeBudget {
+        remaining: 1_000_000,
+    };
     let entries = match fs::read_dir(&base) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -254,9 +345,11 @@ pub fn list(include_retained: bool) -> Result<Value, PoolError> {
         }
         let state_dir = entry.path();
         let value = if state_dir.join("state.json").exists() {
-            managed_entry(&id, &state_dir).unwrap_or_else(|error| unreadable_entry(&id, error))
+            managed_entry(&id, &state_dir, sizes, &mut budget)
+                .unwrap_or_else(|error| unreadable_entry(&id, error))
         } else if state_dir.join("scratch.json").exists() {
-            scratch_entry(&id, &state_dir).unwrap_or_else(|error| unreadable_entry(&id, error))
+            scratch_entry(&id, &state_dir, sizes, &mut budget)
+                .unwrap_or_else(|error| unreadable_entry(&id, error))
         } else if looks_like_state_dir(&state_dir) {
             unreadable_entry(
                 &id,
@@ -462,15 +555,31 @@ fn derived_plan(state_dir: &Path, root: &Path, id: u64) -> PlannedReplica {
     planned
 }
 
-fn plan_removal(
-    state_dir: &Path,
-    root: &Path,
-    state: Option<&WorkspaceState>,
-    ids: &[u64],
-) -> RemovalPlan {
+fn scratch_root_plan(scratch: &ScratchState, root: &Path) -> (bool, Option<&'static str>) {
+    if scratch.origin != Origin::Created {
+        return (false, None);
+    }
+    let Some(recorded) = scratch.root_identity else {
+        return (false, Some("unverifiable"));
+    };
+    if recorded.birth_ns.is_none() {
+        return (false, Some("unverifiable"));
+    }
+    let Some(current) = workspace::current_root_identity(root) else {
+        return (false, Some("missing"));
+    };
+    match recorded.compare(&current) {
+        RootComparison::Same | RootComparison::Renumbered => (true, None),
+        RootComparison::Unverifiable => (false, Some("unverifiable")),
+        RootComparison::Replaced => (false, Some("replaced")),
+    }
+}
+
+fn plan_removal(state_dir: &Path, root: &Path, entry: &EntryState, ids: &[u64]) -> RemovalPlan {
     let mut replicas = Vec::new();
     let mut retained = Vec::new();
-    let (root_kept, root_identity) = if let Some(state) = state {
+    let root_exists = fs::symlink_metadata(root).is_ok();
+    let (root_kept, root_identity) = if let Some(state) = entry.state.as_ref() {
         let (delete_root, reason) = replica0_plan(state, root);
         replicas.push(PlannedReplica {
             id: 0,
@@ -479,7 +588,19 @@ fn plan_removal(
             delete_root,
             delete_state: false,
             reason: None,
-            root_exists: fs::symlink_metadata(root).is_ok(),
+            root_exists,
+        });
+        (!delete_root, reason)
+    } else if let Some(scratch) = entry.scratch.as_ref() {
+        let (delete_root, reason) = scratch_root_plan(scratch, root);
+        replicas.push(PlannedReplica {
+            id: 0,
+            root: root.to_path_buf(),
+            state: state_dir.to_path_buf(),
+            delete_root,
+            delete_state: false,
+            reason: None,
+            root_exists,
         });
         (!delete_root, reason)
     } else {
@@ -490,7 +611,7 @@ fn plan_removal(
             delete_root: false,
             delete_state: false,
             reason: None,
-            root_exists: fs::symlink_metadata(root).is_ok(),
+            root_exists,
         });
         (true, None)
     };
@@ -606,13 +727,26 @@ fn stamp() -> String {
     format!("{nanos:x}-{:x}", std::process::id())
 }
 
-fn read_entry(state_dir: &Path) -> Result<Option<WorkspaceState>, PoolError> {
+struct EntryState {
+    state: Option<WorkspaceState>,
+    scratch: Option<ScratchState>,
+}
+
+fn read_entry(state_dir: &Path) -> Result<EntryState, PoolError> {
     if state_dir.join("state.json").exists() {
         let state =
             read_state(state_dir).map_err(|error| PoolError::new("STORE_CORRUPT", error, false))?;
-        Ok(Some(state))
+        Ok(EntryState {
+            state: Some(state),
+            scratch: None,
+        })
     } else if state_dir.join("scratch.json").exists() {
-        Ok(None)
+        let scratch = read_scratch(state_dir)
+            .map_err(|error| PoolError::new("STORE_CORRUPT", error, false))?;
+        Ok(EntryState {
+            state: None,
+            scratch: Some(scratch),
+        })
     } else {
         Err(PoolError::new(
             "STORE_CORRUPT",
@@ -622,20 +756,24 @@ fn read_entry(state_dir: &Path) -> Result<Option<WorkspaceState>, PoolError> {
     }
 }
 
-fn stored_root_of(state_dir: &Path, state: &Option<WorkspaceState>) -> Result<PathBuf, PoolError> {
-    match state {
-        Some(state) => Ok(PathBuf::from(&state.root)),
-        None => {
-            let scratch = read_scratch(state_dir)
-                .map_err(|error| PoolError::new("STORE_CORRUPT", error, false))?;
-            Ok(PathBuf::from(&scratch.root))
-        }
+fn stored_root_of(state_dir: &Path, entry: &EntryState) -> Result<PathBuf, PoolError> {
+    if let Some(state) = &entry.state {
+        return Ok(PathBuf::from(&state.root));
+    }
+    let _ = state_dir;
+    match &entry.scratch {
+        Some(scratch) => Ok(PathBuf::from(&scratch.root)),
+        None => Err(PoolError::new(
+            "STORE_CORRUPT",
+            "workspace state directory has no state.json or scratch.json",
+            false,
+        )),
     }
 }
 
-/// A registered workspace snapshot used by removal: the managed state (or `None` for scratch),
-/// its stored root, and every derived replica id.
-type RegisteredState = Option<(Option<WorkspaceState>, PathBuf, Vec<u64>)>;
+/// A registered workspace snapshot used by removal: managed state or scratch bookkeeping, its
+/// stored root, and every derived replica id.
+type RegisteredState = Option<(EntryState, PathBuf, Vec<u64>)>;
 
 /// Read one registration and run the same root and claim/journal guards. `None` means the state
 /// directory is gone; a concurrent remove already won.
@@ -647,8 +785,8 @@ fn registered_state(
     if !state_dir.is_dir() {
         return Ok(None);
     }
-    let state = read_entry(state_dir)?;
-    let stored_root = stored_root_of(state_dir, &state)?;
+    let entry = read_entry(state_dir)?;
+    let stored_root = stored_root_of(state_dir, &entry)?;
     if let Some(requested) = requested {
         if !workspace::root_path_matches(&stored_root.to_string_lossy(), requested) {
             return Err(PoolError::new(
@@ -668,7 +806,19 @@ fn registered_state(
     workspace::assert_fleet_dir_safe(&stored_root).map_err(PoolError::from_message)?;
     let ids = replica_ids(state_dir, &stored_root)?;
     guard(state_dir, &stored_root, &ids)?;
-    Ok(Some((state, stored_root, ids)))
+    Ok(Some((entry, stored_root, ids)))
+}
+
+fn scratch_busy(state_dir: &Path) -> PoolError {
+    PoolError::new(
+        "WORKSPACE_BUSY",
+        "a scratch job or transfer is running",
+        true,
+    )
+    .with_data(json!({"holders": [{
+        "replicaId": 0,
+        "lock": workspace::scratch_lock_path(state_dir),
+    }]}))
 }
 
 fn unknown_removal(id: &str, state_dir: &Path, dry_run: bool) -> Value {
@@ -839,8 +989,8 @@ pub fn evict(
         )
         .with_data(json!({"replicaId": replica_id})));
     }
-    let state = read_entry(&state_dir)?;
-    let Some(state) = state else {
+    let entry = read_entry(&state_dir)?;
+    let Some(state) = entry.state else {
         return Err(PoolError::new(
             "REPLICA_UNKNOWN",
             format!("replica {replica_id} does not exist for a scratch workspace"),
@@ -988,7 +1138,7 @@ pub fn remove(
         }
         return Ok(unknown_removal(id, &state_dir, dry_run));
     }
-    let Some((state, stored_root, ids)) = registered_state(id, &state_dir, requested.as_deref())?
+    let Some((entry, stored_root, ids)) = registered_state(id, &state_dir, requested.as_deref())?
     else {
         // No registration. Collect a crash tombstone for this id so a failed remove heals on the
         // next call; the response stays the documented unknown-id answer.
@@ -997,7 +1147,10 @@ pub fn remove(
         }
         return Ok(unknown_removal(id, &state_dir, dry_run));
     };
-    let plan = plan_removal(&state_dir, &stored_root, state.as_ref(), &ids);
+    if entry.scratch.is_some() && !workspace::scratch_lock_is_free(&state_dir) {
+        return Err(scratch_busy(&state_dir));
+    }
+    let plan = plan_removal(&state_dir, &stored_root, &entry, &ids);
     let planned = removal_response(id, &state_dir, &plan, true, false);
     if dry_run {
         return Ok(planned);
@@ -1017,12 +1170,22 @@ pub fn remove(
         under_remove_lock();
         // The hook may have taken a claim or staged the directory. Recheck once more before any
         // path is moved.
-        let Some((state, stored_root, ids)) =
+        let Some((entry, stored_root, ids)) =
             registered_state(id, &state_dir, requested.as_deref())?
         else {
             return Ok(unknown_removal(id, &state_dir, dry_run));
         };
-        let plan = plan_removal(&state_dir, &stored_root, state.as_ref(), &ids);
+        let _scratch_lock = if entry.scratch.is_some() {
+            match workspace::acquire_scratch_exclusive(&state_dir)
+                .map_err(PoolError::from_message)?
+            {
+                Some(lock) => Some(lock),
+                None => return Err(scratch_busy(&state_dir)),
+            }
+        } else {
+            None
+        };
+        let plan = plan_removal(&state_dir, &stored_root, &entry, &ids);
         let stamp = stamp();
         let state_tombstone = workspace::state_root().join(format!(".remove-{id}@{stamp}"));
         let trash = if plan
@@ -1213,6 +1376,9 @@ mod tests {
                 root: scratch_root.to_string_lossy().to_string(),
                 created_at: 1,
                 installation_id: None,
+                origin: Origin::Adopted,
+                root_identity: None,
+                last_used_at: None,
             })
             .unwrap(),
         )
@@ -1222,7 +1388,7 @@ mod tests {
         fs::create_dir_all(broken.join("replicas")).unwrap();
         fs::write(broken.join("state.json"), "{").unwrap();
 
-        let value = list(true).unwrap();
+        let value = list(true, false).unwrap();
         assert!(
             !state_root.join(".registry.lock").exists(),
             "list must not take the registry lock"
@@ -1345,6 +1511,9 @@ mod tests {
                 root: root.to_string_lossy().to_string(),
                 created_at: 1,
                 installation_id: None,
+                origin: Origin::Adopted,
+                root_identity: None,
+                last_used_at: None,
             })
             .unwrap(),
         )
@@ -1568,7 +1737,7 @@ mod tests {
             workspace::open_workspace("new", &root_text, true, None, None, None).unwrap();
         assert_eq!(reopened.id, "new");
 
-        let listed = list(true).unwrap();
+        let listed = list(true, false).unwrap();
         assert!(
             listed["workspaces"]
                 .as_array()
@@ -1598,7 +1767,7 @@ mod tests {
         write_state(&legacy, &root, Origin::Adopted);
         assert!(legacy.join("manifest.json").exists());
 
-        let listed = list(true).unwrap();
+        let listed = list(true, false).unwrap();
         assert!(
             listed["workspaces"]
                 .as_array()
@@ -1662,7 +1831,7 @@ mod tests {
                 .unwrap();
         assert_eq!(opened.id, "new");
 
-        let listed = list(true).unwrap();
+        let listed = list(true, false).unwrap();
         let row = listed["workspaces"]
             .as_array()
             .unwrap()
@@ -2168,6 +2337,34 @@ mod tests {
         std::os::unix::fs::symlink(&replicas_aside, &replicas).unwrap();
         let error = evict("ws", root.to_str().unwrap(), 1, true).unwrap_err();
         assert_eq!(error.code, "WORKSPACE_ROOT_CONFLICT", "{error:?}");
+    }
+
+    #[test]
+    fn size_walks_respect_the_entry_budget_and_do_not_follow_symlinks() {
+        let (base, _state_root, _guard) = temp("sizes");
+        let root = base.join("root");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("a"), vec![b'a'; 10]).unwrap();
+        fs::write(root.join("dir/b"), vec![b'b'; 5]).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("large"), vec![b'x'; 1000]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let mut full = SizeBudget {
+            remaining: 1_000_000,
+        };
+        let value = root_size(&root, &mut full);
+        let link_len = fs::symlink_metadata(root.join("link")).unwrap().len();
+        assert_eq!(value["entries"], 4, "{value}");
+        assert_eq!(value["bytes"], 15 + link_len, "{value}");
+        assert_eq!(value["complete"], true, "{value}");
+
+        let mut small = SizeBudget { remaining: 2 };
+        let value = root_size(&root, &mut small);
+        assert_eq!(value["entries"], 2, "{value}");
+        assert_eq!(value["complete"], false, "the budget was exhausted");
+        assert_eq!(small.remaining, 0);
     }
 
     #[test]
