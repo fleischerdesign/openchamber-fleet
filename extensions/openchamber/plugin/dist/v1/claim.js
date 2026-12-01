@@ -87,6 +87,7 @@ export async function acquireClaim(client, options) {
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             ...(options.createDerived === undefined ? {} : { createDerived: options.createDerived }),
             ...(options.verify === undefined ? {} : { verify: options.verify }),
+            ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
             matcherDigest: options.matcherDigest,
             excludes: options.excludes,
         }));

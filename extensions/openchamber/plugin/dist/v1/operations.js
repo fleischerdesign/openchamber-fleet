@@ -276,6 +276,11 @@ export async function syncWorkspace(client, options) {
     if (options.mode === 'plan' && options.grantOwnership === true) {
         throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
     }
+    if (options.acceptRoot !== undefined
+        && options.preferReplica !== undefined
+        && options.preferReplica !== options.acceptRoot.replicaId) {
+        throw new AgentError('INVALID_REQUEST', 'acceptRoot and preferReplica name different replicas');
+    }
     if (options.unmanaged === true) {
         throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
     }
@@ -397,7 +402,12 @@ export async function syncWorkspace(client, options) {
             workspaceId: options.workspaceId,
             root: options.root,
             ...(options.owner === undefined ? {} : { owner: options.owner }),
-            ...(options.preferReplica === undefined ? {} : { prefer: options.preferReplica }),
+            ...(options.acceptRoot === undefined
+                ? options.preferReplica === undefined
+                    ? {}
+                    : { prefer: options.preferReplica }
+                : { prefer: options.acceptRoot.replicaId }),
+            ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
             operationId: operationId(),
             desiredManifestDigest,
             ...(options.maxReplicas === undefined ? {} : { maxReplicas: options.maxReplicas }),
@@ -707,7 +717,7 @@ export async function inspectRecovery(client, workspaceId, root, signal) {
         blocked,
     };
 }
-export async function recoverWorkspace(client, workspaceId, root, mode = 'recover', signal) {
+export async function recoverWorkspace(client, workspaceId, root, mode = 'recover', signal, acceptRoot) {
     const inspected = await inspectRecovery(client, workspaceId, root, signal);
     if (inspected.state === 'READY')
         return inspected;
@@ -727,6 +737,7 @@ export async function recoverWorkspace(client, workspaceId, root, mode = 'recove
         ttlMs: 600_000,
         recovery: true,
         txnId: inspected.txnId,
+        ...(acceptRoot === undefined ? {} : { acceptRoot: { consentDigest: acceptRoot } }),
     }));
     const lease = leaseInfo.leaseId;
     try {
