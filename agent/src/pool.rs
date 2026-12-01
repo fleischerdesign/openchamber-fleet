@@ -2585,6 +2585,12 @@ fn growth_summary(growth: &GrowthFile, id: u64) -> GrowthSummary {
     }
 }
 
+/// Estimate how many further commits fit when the store and the replica root may be on different
+/// filesystems: the smaller free space bounds both.
+fn estimated_runs(store_free: u64, root_free: u64, median_store_bytes: u64) -> Option<u64> {
+    (median_store_bytes > 0).then(|| store_free.min(root_free) / median_store_bytes)
+}
+
 fn capacity_summary(replica: &Replica, median_store_bytes: u64) -> CapacitySummary {
     let store_root = workspace::store_root_for(replica.id, &replica.state);
     let store_free = workspace::free_space(&store_root)
@@ -2596,10 +2602,7 @@ fn capacity_summary(replica: &Replica, median_store_bytes: u64) -> CapacitySumma
     CapacitySummary {
         store_free_bytes: store_free,
         root_free_bytes: root_free,
-        // A run grows the store and the replica root; when they live on different filesystems
-        // the smaller free space bounds the estimate.
-        estimated_runs: (median_store_bytes > 0)
-            .then(|| store_free.min(root_free) / median_store_bytes),
+        estimated_runs: estimated_runs(store_free, root_free, median_store_bytes),
     }
 }
 
@@ -2752,8 +2755,7 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
             CapacitySummary {
                 store_free_bytes: store_free,
                 root_free_bytes: root_free,
-                estimated_runs: (growth.median_store_bytes > 0)
-                    .then(|| root_free / growth.median_store_bytes),
+                estimated_runs: estimated_runs(store_free, root_free, growth.median_store_bytes),
             }
         }
     };
@@ -5258,6 +5260,13 @@ mod tests {
             Some(released_at),
             "the stale caller copy erased a concurrent release"
         );
+    }
+
+    #[test]
+    fn estimated_runs_uses_the_smaller_free_space() {
+        assert_eq!(estimated_runs(100, 40, 10), Some(4));
+        assert_eq!(estimated_runs(40, 100, 10), Some(4));
+        assert_eq!(estimated_runs(1, 1, 0), None);
     }
 
     #[test]
