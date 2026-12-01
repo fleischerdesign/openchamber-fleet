@@ -578,6 +578,26 @@ impl Session {
                 false,
             ));
         }
+        let journal_value = match workspace::read_journal(&workspace.state) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                return Action::Reply(rpc::error(
+                    &request.id,
+                    "INVALID_REQUEST",
+                    "the workspace journal disappeared before the lease",
+                    false,
+                ))
+            }
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        if journal_value.get("txnId").and_then(Value::as_str) != recovery_txn.as_deref() {
+            return Action::Reply(rpc::error(
+                &request.id,
+                "INVALID_REQUEST",
+                "workspace.lease txnId does not name the workspace journal",
+                false,
+            ));
+        }
         if !workspace::claim_is_free(&workspace.state.join("lease.lock")) {
             return Action::Reply(pool_error_response(
                 &request.id,
@@ -3505,7 +3525,7 @@ mod tests {
             "needed": [],
             "ownership": [],
             "ownershipGrant": {
-                "matcherDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "matcherDigest": empty_matcher(),
                 "foreignDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
                 "grantedAt": 1
             },
@@ -3565,6 +3585,51 @@ mod tests {
                 "txnId":txn_id,"claimId":claim_id,"planDigest":plan_digest}}),
         );
         assert_eq!(commit["error"]["code"], "OWNERSHIP_REQUIRED", "{commit}");
+    }
+
+    #[test]
+    fn workspace_lease_requires_the_journal_txn_id() {
+        let (root, state, _guard) = pool_workspace("lease-txn-id");
+        let workspace_id = "lease-txn-id";
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"open","method":"workspace.open","params":{
+                "workspaceId":workspace_id,"root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        workspace::write_journal(
+            &state.join(workspace_id),
+            &json!({
+                "schema": 3,
+                "txnId": "the-journal",
+                "matcherDigest": empty_matcher(),
+                "phase": "planned"
+            }),
+        )
+        .unwrap();
+
+        let wrong = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"wrong","method":"workspace.lease","params":{
+                "workspaceId":workspace_id,"operationId":"wrong","ttlMs":60000,
+                "recovery":true,"txnId":"not-the-journal"}}),
+        );
+        assert_eq!(wrong["error"]["code"], "INVALID_REQUEST", "{wrong}");
+        let right = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"right","method":"workspace.lease","params":{
+                "workspaceId":workspace_id,"operationId":"right","ttlMs":60000,
+                "recovery":true,"txnId":"the-journal"}}),
+        );
+        assert!(right.get("result").is_some(), "{right}");
+        let lease_id = right["result"]["leaseId"].as_str().unwrap();
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"release","method":"workspace.release","params":{
+                "leaseId":lease_id}}),
+        );
     }
 
     #[test]
@@ -4264,7 +4329,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&state).unwrap();
-        std::env::set_var("FLEET_AGENT_STATE_DIR", &state);
+        let _guard = workspace::set_test_state_root(state.clone());
 
         let mut session = Session::new().unwrap();
         init(&mut session);
@@ -4369,7 +4434,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&state).unwrap();
-        std::env::set_var("FLEET_AGENT_STATE_DIR", &state);
+        let _guard = workspace::set_test_state_root(state.clone());
         let mut session = Session::new().unwrap();
         init(&mut session);
         reply(&mut session, &json!({"jsonrpc":"2.0","id":"1","method":"workspace.open","params":{"workspaceId":"exec-demo","root":root.to_string_lossy(),"adopt":true}}).to_string());
@@ -4433,7 +4498,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&state).unwrap();
-        std::env::set_var("FLEET_AGENT_STATE_DIR", &state);
+        let _guard = workspace::set_test_state_root(state.clone());
         fs::write(root.join("out.bin"), b"artifact").unwrap();
         let mut session = Session::new().unwrap();
         init(&mut session);

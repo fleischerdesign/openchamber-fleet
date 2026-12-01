@@ -2428,7 +2428,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    fn temp_workspace(name: &str) -> (PathBuf, PathBuf) {
+    fn temp_workspace(name: &str) -> (PathBuf, PathBuf, workspace::TestStateRootGuard) {
         let base =
             std::env::temp_dir().join(format!("fleet-agent-test-{}-{}", name, std::process::id()));
         let root = base.join("replica");
@@ -2436,8 +2436,8 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(state.join("test")).unwrap();
-        std::env::set_var("FLEET_AGENT_STATE_DIR", &state);
-        (root, state)
+        let guard = workspace::set_test_state_root(state.clone());
+        (root, state, guard)
     }
 
     fn replica(root: &Path, state: &Path) -> Replica {
@@ -2536,7 +2536,7 @@ mod tests {
 
     #[test]
     fn a_schema_three_journal_without_pre_skips_deletes_instead_of_deleting() {
-        let (root, state) = temp_workspace("no-pre-delete");
+        let (root, state, _guard) = temp_workspace("no-pre-delete");
         let mut replica = replica(&root, &state);
         fs::write(root.join("gone"), b"managed").unwrap();
         let mut record = applying_record(
@@ -2566,7 +2566,7 @@ mod tests {
 
     #[test]
     fn a_schema_three_journal_without_pre_blocks_a_planned_write() {
-        let (root, state) = temp_workspace("no-pre-write");
+        let (root, state, _guard) = temp_workspace("no-pre-write");
         let mut replica = replica(&root, &state);
         fs::write(root.join("up"), b"old").unwrap();
         let (entry, _) = file_entry("up", "new");
@@ -2586,7 +2586,7 @@ mod tests {
 
     #[test]
     fn pre_records_plan_identity_and_directories_ignore_size_and_mtime() {
-        let (root, state) = temp_workspace("pre-identity");
+        let (root, state, _guard) = temp_workspace("pre-identity");
         let replica = replica(&root, &state);
         fs::write(root.join("f"), b"old").unwrap();
         fs::create_dir(root.join("d")).unwrap();
@@ -2653,7 +2653,7 @@ mod tests {
 
     #[test]
     fn plan_commit_and_idempotent_replan() {
-        let (root, state) = temp_workspace("commit");
+        let (root, state, _guard) = temp_workspace("commit");
         let mut replica = replica(&root, &state);
         let mut txn = begin_sweep(&replica, Policy::default(), 0, "txn1", "lease").unwrap();
         let (entry, digest) = file_entry("src/app.txt", "hello\n");
@@ -2680,7 +2680,7 @@ mod tests {
 
     #[test]
     fn type_transitions_use_the_delete_pass_without_unsupported_metadata() {
-        let (root, state) = temp_workspace("type-transitions");
+        let (root, state, _guard) = temp_workspace("type-transitions");
         let mut replica = replica(&root, &state);
         let mut first_entries = vec![
             file_entry("file-to-dir", "one").0,
@@ -2756,7 +2756,7 @@ mod tests {
 
     #[test]
     fn a_case_collision_is_refused_before_a_journal_exists() {
-        let (root, state) = temp_workspace("name-collision-case");
+        let (root, state, _guard) = temp_workspace("name-collision-case");
         let replica = replica(&root, &state);
         let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
             case_insensitive: true,
@@ -2782,7 +2782,7 @@ mod tests {
 
     #[test]
     fn a_normalization_collision_is_refused_before_a_journal_exists() {
-        let (root, state) = temp_workspace("name-collision-normalization");
+        let (root, state, _guard) = temp_workspace("name-collision-normalization");
         let replica = replica(&root, &state);
         let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
             case_insensitive: false,
@@ -2800,7 +2800,7 @@ mod tests {
 
     #[test]
     fn an_exact_filesystem_keeps_case_distinct_names_before_apply() {
-        let (root, state) = temp_workspace("name-distinct");
+        let (root, state, _guard) = temp_workspace("name-distinct");
         let mut replica = replica(&root, &state);
         let _guard = crate::probe::set_test_probe(crate::probe::FsProbe::exact());
         let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
@@ -2830,7 +2830,7 @@ mod tests {
 
     #[test]
     fn a_managed_directory_to_symlink_is_a_type_transition() {
-        let (root, state) = temp_workspace("dir-symlink");
+        let (root, state, _guard) = temp_workspace("dir-symlink");
         fs::create_dir(root.join("link")).unwrap();
         let mut replica = replica(&root, &state);
         replica.manifest = Manifest::from_entries(vec![Entry {
@@ -2868,7 +2868,7 @@ mod tests {
 
     #[test]
     fn an_unmanaged_real_directory_is_never_replaced_recursively() {
-        let (root, state) = temp_workspace("real-dir");
+        let (root, state, _guard) = temp_workspace("real-dir");
         fs::create_dir_all(root.join("real")).unwrap();
         fs::write(root.join("real/keep.txt"), "keep").unwrap();
         let mut replica = replica(&root, &state);
@@ -2900,7 +2900,7 @@ mod tests {
 
     #[test]
     fn generation_mismatch_is_refused() {
-        let (root, state) = temp_workspace("generation");
+        let (root, state, _guard) = temp_workspace("generation");
         let replica = replica(&root, &state);
         let error = begin_sweep(&replica, Policy::default(), 5, "txn", "lease").unwrap_err();
         assert!(error.contains("GENERATION_MISMATCH"));
@@ -2908,7 +2908,7 @@ mod tests {
 
     #[test]
     fn unsafe_entry_paths_are_rejected_before_apply() {
-        let (root, state) = temp_workspace("unsafe");
+        let (root, state, _guard) = temp_workspace("unsafe");
         let replica = replica(&root, &state);
         let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
         let mut entry = file_entry("ok.txt", "x").0;
@@ -2918,7 +2918,7 @@ mod tests {
 
     #[test]
     fn symlinks_are_created_not_followed() {
-        let (root, state) = temp_workspace("symlink");
+        let (root, state, _guard) = temp_workspace("symlink");
         let mut replica = replica(&root, &state);
         let mut txn = begin_sweep(&replica, Policy::default(), 0, "t1", "lease").unwrap();
         let entry = Entry {
@@ -2969,7 +2969,7 @@ mod tests {
 
     #[test]
     fn commit_repairs_drift_on_unchanged_paths() {
-        let (root, state) = temp_workspace("repair-unchanged");
+        let (root, state, _guard) = temp_workspace("repair-unchanged");
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "canonical");
         put_blob(&replica, &da, b"canonical").unwrap();
@@ -2992,7 +2992,7 @@ mod tests {
 
     #[test]
     fn noop_commit_repairs_drift_instead_of_blessing_it() {
-        let (root, state) = temp_workspace("repair-noop");
+        let (root, state, _guard) = temp_workspace("repair-noop");
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "canonical");
         put_blob(&replica, &da, b"canonical").unwrap();
@@ -3014,7 +3014,7 @@ mod tests {
 
     #[test]
     fn noop_commit_keeps_generation_and_records_stat_baseline() {
-        let (root, state) = temp_workspace("noop");
+        let (root, state, _guard) = temp_workspace("noop");
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "x");
         put_blob(&replica, &digest, b"x").unwrap();
@@ -3037,7 +3037,7 @@ mod tests {
 
     #[test]
     fn a_changed_commit_hashes_an_unchanged_file_without_a_baseline() {
-        let (root, state) = temp_workspace("commit-hash-no-baseline");
+        let (root, state, _guard) = temp_workspace("commit-hash-no-baseline");
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "good");
         let (b, db) = file_entry("b.txt", "one");
@@ -3067,7 +3067,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_stat_cache_is_rebuilt_by_noop_verification() {
-        let (root, state) = temp_workspace("corrupt-stat-noop");
+        let (root, state, _guard) = temp_workspace("corrupt-stat-noop");
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "good");
         put_blob(&replica, &da, b"good").unwrap();
@@ -3086,7 +3086,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_stat_cache_is_rebuilt_by_a_changed_commit() {
-        let (root, state) = temp_workspace("corrupt-stat-commit");
+        let (root, state, _guard) = temp_workspace("corrupt-stat-commit");
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "good");
         let (b, db) = file_entry("b.txt", "one");
@@ -3111,7 +3111,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_manifest_still_reports_store_corrupt() {
-        let (root, state) = temp_workspace("corrupt-manifest");
+        let (root, state, _guard) = temp_workspace("corrupt-manifest");
         let mut replica = replica(&root, &state);
         let (a, da) = file_entry("a.txt", "good");
         put_blob(&replica, &da, b"good").unwrap();
@@ -3134,7 +3134,7 @@ mod tests {
 
     #[test]
     fn equal_content_with_different_mtimes_adopts_the_desired_manifest() {
-        let (root, state) = temp_workspace("metadata-adopt");
+        let (root, state, _guard) = temp_workspace("metadata-adopt");
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "same");
         put_blob(&replica, &digest, b"same").unwrap();
@@ -3165,7 +3165,7 @@ mod tests {
 
     #[test]
     fn symlink_target_changes_are_updates_and_directory_mtimes_are_not() {
-        let (root, state) = temp_workspace("metadata-symlink-dir");
+        let (root, state, _guard) = temp_workspace("metadata-symlink-dir");
         let mut replica = replica(&root, &state);
         let dir = Entry {
             path: "d".into(),
@@ -3231,7 +3231,7 @@ mod tests {
 
     #[test]
     fn apply_writes_identity_modes_and_preserves_private_modes() {
-        let (root, state) = temp_workspace("mode-write");
+        let (root, state, _guard) = temp_workspace("mode-write");
         let mut replica = replica(&root, &state);
         let mut entries = vec![dir_entry("private-dir", "0700")];
         for (path, mode, content) in [
@@ -3313,7 +3313,7 @@ mod tests {
 
     #[test]
     fn a_changed_file_does_not_chmod_unchanged_directories() {
-        let (root, state) = temp_workspace("dir-ctime");
+        let (root, state, _guard) = temp_workspace("dir-ctime");
         let mut replica = replica(&root, &state);
         let mut directories = Vec::new();
         for index in 0..16 {
@@ -3367,7 +3367,7 @@ mod tests {
 
     #[test]
     fn a_directory_with_the_wrong_mode_is_corrected() {
-        let (root, state) = temp_workspace("dir-mode");
+        let (root, state, _guard) = temp_workspace("dir-mode");
         let mut replica = replica(&root, &state);
         let dir = dir_entry("d", "0750");
         let (first, first_digest) = file_entry("d/a.txt", "one");
@@ -3419,7 +3419,7 @@ mod tests {
 
     #[test]
     fn a_missing_blob_for_an_unchanged_entry_is_needed_and_commit_is_typed() {
-        let (root, state) = temp_workspace("store-repair-needed");
+        let (root, state, _guard) = temp_workspace("store-repair-needed");
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "store repair");
         put_blob(&replica, &digest, b"store repair").unwrap();
@@ -3444,7 +3444,7 @@ mod tests {
     fn apply_clones_or_copies_without_sharing_a_blob_inode() {
         use std::os::unix::fs::MetadataExt;
 
-        let (root, state) = temp_workspace("reflink");
+        let (root, state, _guard) = temp_workspace("reflink");
         let mut replica = replica(&root, &state);
         let content = b"reflink payload\n";
         let (entry, digest) = file_entry("a.txt", "reflink payload\n");
@@ -3634,7 +3634,7 @@ mod tests {
 
     #[test]
     fn consent_rewrites_a_renumbered_journal() {
-        let (root, state) = temp_workspace("consent-journal");
+        let (root, state, _guard) = temp_workspace("consent-journal");
         let policy = managed_policy();
         let mut replica = replica(&root, &state);
         let (old, old_digest) = file_entry("f", "old\n");
@@ -3697,7 +3697,7 @@ mod tests {
 
     #[test]
     fn resume_remaps_a_renumbered_device_without_consent() {
-        let (root, state) = temp_workspace("resume-renumbered");
+        let (root, state, _guard) = temp_workspace("resume-renumbered");
         let policy = managed_policy();
         let mut replica = replica(&root, &state);
         let (old, old_digest) = file_entry("f", "old\n");
@@ -3727,7 +3727,7 @@ mod tests {
 
     #[test]
     fn an_applying_journal_without_root_identity_is_corrupt() {
-        let (root, state) = temp_workspace("applying-no-root");
+        let (root, state, _guard) = temp_workspace("applying-no-root");
         let mut replica = replica(&root, &state);
         fs::write(root.join("keep"), b"keep\n").unwrap();
         let mut record = applying_record(Vec::new(), Vec::new());
@@ -3741,7 +3741,7 @@ mod tests {
 
     #[test]
     fn a_schema_two_journal_is_state_too_old() {
-        let (root, state) = temp_workspace("schema-two-old");
+        let (root, state, _guard) = temp_workspace("schema-two-old");
         let mut replica = replica(&root, &state);
         let mut record = applying_record(Vec::new(), Vec::new());
         record.schema = 2;
@@ -3758,7 +3758,7 @@ mod tests {
 
     #[test]
     fn adopt_consents_to_the_full_scan_but_later_foreign_paths_need_a_grant() {
-        let (root, state) = temp_workspace("adopt-consent");
+        let (root, state, _guard) = temp_workspace("adopt-consent");
         let mut replica = adopted_replica(
             &root,
             &state,
@@ -3833,7 +3833,7 @@ mod tests {
 
     #[test]
     fn a_legacy_state_without_ownership_fields_is_adopted() {
-        let (root, state) = temp_workspace("legacy-state");
+        let (root, state, _guard) = temp_workspace("legacy-state");
         let state_dir = state.join("test");
         fs::create_dir_all(&state_dir).unwrap();
         let manifest = Manifest::from_entries(vec![file_entry("a.txt", "a").0]).unwrap();
@@ -3858,7 +3858,7 @@ mod tests {
 
     #[test]
     fn a_root_identity_mismatch_is_fatal_and_keeps_the_state() {
-        let (root, state) = temp_workspace("root-mismatch");
+        let (root, state, _guard) = temp_workspace("root-mismatch");
         let mut replica = replica(&root, &state);
         let (entry, digest) = file_entry("a.txt", "one");
         put_blob(&replica, &digest, b"one").unwrap();
@@ -3889,7 +3889,7 @@ mod tests {
 
     #[test]
     fn removing_an_exclusion_that_overwrites_an_existing_path_needs_a_grant() {
-        let (root, state) = temp_workspace("policy-removal");
+        let (root, state, _guard) = temp_workspace("policy-removal");
         let mut replica = replica(&root, &state);
         replica.origin = workspace::Origin::Created;
         replica.root_identity = workspace::current_root_identity(&root);
@@ -3925,7 +3925,7 @@ mod tests {
 
     #[test]
     fn an_empty_ownership_set_needs_no_grant_on_adopted_or_created() {
-        let (root, state) = temp_workspace("empty-ownership");
+        let (root, state, _guard) = temp_workspace("empty-ownership");
         let mut replica = adopted_replica(&root, &state, &[]);
         let policy = managed_policy();
         let (entry, digest) = file_entry("a.txt", "a");
@@ -3940,7 +3940,7 @@ mod tests {
 
     #[test]
     fn a_changed_policy_digest_without_a_stored_policy_is_conservative() {
-        let (root, state) = temp_workspace("conservative-policy");
+        let (root, state, _guard) = temp_workspace("conservative-policy");
         let mut replica = replica(&root, &state);
         replica.origin = workspace::Origin::Created;
         replica.root_identity = workspace::current_root_identity(&root);
@@ -3970,7 +3970,7 @@ mod tests {
     #[test]
     fn a_foreign_hardlink_is_only_unlinked_and_a_renamed_managed_file_is_repaired() {
         use std::os::unix::fs::MetadataExt;
-        let (root, state) = temp_workspace("hardlink-rename");
+        let (root, state, _guard) = temp_workspace("hardlink-rename");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (keep, keep_digest) = file_entry("keep.txt", "keep");
@@ -4017,7 +4017,7 @@ mod tests {
     #[test]
     fn hardlinked_siblings_update_in_one_sync_without_a_plan_mismatch() {
         use std::os::unix::fs::MetadataExt;
-        let (root, state) = temp_workspace("hardlink-update");
+        let (root, state, _guard) = temp_workspace("hardlink-update");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (a, a_digest) = file_entry("a", "one\n");
@@ -4060,7 +4060,7 @@ mod tests {
 
     #[test]
     fn hardlinked_siblings_are_both_deleted_in_one_sync() {
-        let (root, state) = temp_workspace("hardlink-delete");
+        let (root, state, _guard) = temp_workspace("hardlink-delete");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (a, a_digest) = file_entry("a", "one\n");
@@ -4093,7 +4093,7 @@ mod tests {
 
     #[test]
     fn a_granted_overwrite_of_two_linked_foreign_files_writes_both() {
-        let (root, state) = temp_workspace("hardlink-overwrite");
+        let (root, state, _guard) = temp_workspace("hardlink-overwrite");
         let mut replica = adopted_replica(&root, &state, &[]);
         fs::write(root.join("a"), b"one\n").unwrap();
         fs::hard_link(root.join("a"), root.join("b")).unwrap();
@@ -4132,7 +4132,7 @@ mod tests {
 
     #[test]
     fn a_crash_mid_write_with_hardlinks_recovers() {
-        let (root, state) = temp_workspace("hardlink-crash");
+        let (root, state, _guard) = temp_workspace("hardlink-crash");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (a, a_digest) = file_entry("a", "one\n");
@@ -4173,7 +4173,7 @@ mod tests {
 
     #[test]
     fn a_reused_directory_inode_with_a_new_birth_time_blocks_or_skips() {
-        let (root, state) = temp_workspace("directory-reuse");
+        let (root, state, _guard) = temp_workspace("directory-reuse");
         let policy = managed_policy();
 
         // A granted overwrite: the foreign directory is replaced by an empty third-party
@@ -4274,7 +4274,7 @@ mod tests {
 
     #[test]
     fn a_recreated_mode_updated_directory_is_adopted() {
-        let (root, state) = temp_workspace("directory-recreate");
+        let (root, state, _guard) = temp_workspace("directory-recreate");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
 
@@ -4332,7 +4332,7 @@ mod tests {
 
     #[test]
     fn a_recreated_mode_updated_directory_with_a_foreign_child_blocks() {
-        let (root, state) = temp_workspace("directory-recreate-child");
+        let (root, state, _guard) = temp_workspace("directory-recreate-child");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
 
@@ -4373,7 +4373,7 @@ mod tests {
 
     #[test]
     fn a_transition_to_a_directory_adopts_only_a_directory_whose_check_holds() {
-        let (root, state) = temp_workspace("transition-adopt");
+        let (root, state, _guard) = temp_workspace("transition-adopt");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (empty, empty_digest) = file_entry("empty", "one\n");
@@ -4430,7 +4430,7 @@ mod tests {
 
     #[test]
     fn classification_does_not_depend_on_the_stat_cache() {
-        let (root, state) = temp_workspace("stat-independent");
+        let (root, state, _guard) = temp_workspace("stat-independent");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (keep, keep_digest) = file_entry("keep.txt", "keep");
@@ -4459,7 +4459,7 @@ mod tests {
 
     #[test]
     fn a_folded_disk_name_is_an_alias_and_is_never_deleted() {
-        let (root, state) = temp_workspace("alias");
+        let (root, state, _guard) = temp_workspace("alias");
         let mut replica = adopted_replica(&root, &state, &[]);
         replica.manifest = Manifest::from_entries(vec![file_entry("Foo", "foo").0]).unwrap();
         fs::write(root.join("foo"), b"foo").unwrap();
@@ -4485,7 +4485,7 @@ mod tests {
 
     #[test]
     fn a_pure_sweep_keeps_the_generation_and_resume_is_idempotent() {
-        let (root, state) = temp_workspace("pure-sweep");
+        let (root, state, _guard) = temp_workspace("pure-sweep");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (entry, digest) = file_entry("a.txt", "a");
@@ -4534,7 +4534,7 @@ mod tests {
 
     #[test]
     fn a_sweep_target_replaced_after_the_plan_is_skipped_and_reported() {
-        let (root, state) = temp_workspace("sweep-changed");
+        let (root, state, _guard) = temp_workspace("sweep-changed");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let (entry, digest) = file_entry("a.txt", "a");
@@ -4565,7 +4565,7 @@ mod tests {
 
     #[test]
     fn a_managed_directory_with_a_granted_foreign_child_removes_both() {
-        let (root, state) = temp_workspace("dir-foreign-child");
+        let (root, state, _guard) = temp_workspace("dir-foreign-child");
         let mut replica = adopted_replica(&root, &state, &[]);
         let dir = dir_entry("d", "0755");
         let (keep, _keep_digest) = file_entry("d/keep.txt", "keep");
@@ -4597,7 +4597,7 @@ mod tests {
 
     #[test]
     fn the_sweep_does_not_enter_an_excluded_directory() {
-        let (root, state) = temp_workspace("excluded-sweep");
+        let (root, state, _guard) = temp_workspace("excluded-sweep");
         fs::create_dir_all(root.join("excluded")).unwrap();
         fs::write(root.join("excluded/secret.txt"), b"secret").unwrap();
         let mut replica = replica(&root, &state);
@@ -4624,7 +4624,7 @@ mod tests {
 
     #[test]
     fn a_mount_point_is_retained_and_reported() {
-        let (root, state) = temp_workspace("mount-point");
+        let (root, state, _guard) = temp_workspace("mount-point");
         fs::create_dir_all(root.join("mnt")).unwrap();
         fs::write(root.join("mnt/inside.txt"), b"inside").unwrap();
         let mut replica = replica(&root, &state);
@@ -4647,7 +4647,7 @@ mod tests {
 
     #[test]
     fn an_ownership_error_truncates_the_path_list_at_one_hundred() {
-        let (root, state) = temp_workspace("truncated");
+        let (root, state, _guard) = temp_workspace("truncated");
         let mut replica = adopted_replica(&root, &state, &[]);
         for index in 0..150 {
             fs::write(root.join(format!("foreign-{index:03}.txt")), b"x").unwrap();
@@ -4666,7 +4666,7 @@ mod tests {
 
     #[test]
     fn a_preview_with_foreign_paths_writes_nothing() {
-        let (root, state) = temp_workspace("preview-readonly");
+        let (root, state, _guard) = temp_workspace("preview-readonly");
         let mut replica = replica(&root, &state);
         replica.origin = workspace::Origin::Adopted;
         replica.root_identity = workspace::current_root_identity(&root);
@@ -4708,7 +4708,7 @@ mod tests {
 
     #[test]
     fn replacement_mtime_never_moves_backwards() {
-        let (root, state) = temp_workspace("mtime-monotonic");
+        let (root, state, _guard) = temp_workspace("mtime-monotonic");
         let mut replica = replica(&root, &state);
         let (first, first_digest) = file_entry("a.txt", "one");
         put_blob(&replica, &first_digest, b"one").unwrap();
@@ -4739,7 +4739,7 @@ mod tests {
 
     #[test]
     fn a_foreign_directory_with_retained_content_is_not_planned_as_a_delete() {
-        let (root, state) = temp_workspace("retained-content");
+        let (root, state, _guard) = temp_workspace("retained-content");
         let mut replica = replica(&root, &state);
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("a/x.log"), b"x").unwrap();
@@ -4776,7 +4776,7 @@ mod tests {
 
     #[test]
     fn a_fully_foreign_directory_is_deleted_with_its_children() {
-        let (root, state) = temp_workspace("foreign-dir-delete");
+        let (root, state, _guard) = temp_workspace("foreign-dir-delete");
         let mut replica = replica(&root, &state);
         fs::create_dir_all(root.join("a/nested")).unwrap();
         fs::write(root.join("a/one"), b"1").unwrap();
@@ -4803,7 +4803,7 @@ mod tests {
 
     #[test]
     fn a_normalization_alias_is_kept() {
-        let (root, state) = temp_workspace("normalization-alias");
+        let (root, state, _guard) = temp_workspace("normalization-alias");
         let mut replica = adopted_replica(&root, &state, &[]);
         replica.manifest =
             Manifest::from_entries(vec![file_entry("caf\u{e9}.txt", "x").0]).unwrap();
@@ -4832,7 +4832,7 @@ mod tests {
 
     #[test]
     fn an_alias_directory_matches_its_children_against_the_managed_names() {
-        let (root, state) = temp_workspace("alias-children");
+        let (root, state, _guard) = temp_workspace("alias-children");
         let mut replica = adopted_replica(&root, &state, &[]);
         // The manifest names the file but omits the parent directory entry; the parent is still
         // managed by implication for alias detection.
@@ -4865,7 +4865,7 @@ mod tests {
 
     #[test]
     fn a_special_file_is_refused_loudly() {
-        let (root, state) = temp_workspace("special-file");
+        let (root, state, _guard) = temp_workspace("special-file");
         let fifo = root.join("pipe");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
@@ -4887,7 +4887,7 @@ mod tests {
 
     #[test]
     fn a_special_file_inside_an_excluded_directory_is_not_entered() {
-        let (root, state) = temp_workspace("special-file-excluded");
+        let (root, state, _guard) = temp_workspace("special-file-excluded");
         fs::create_dir_all(root.join("excluded")).unwrap();
         let fifo = root.join("excluded/pipe");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -4908,7 +4908,7 @@ mod tests {
     #[test]
     fn a_non_utf8_name_is_refused_loudly() {
         use std::os::unix::ffi::OsStringExt;
-        let (root, state) = temp_workspace("non-utf8");
+        let (root, state, _guard) = temp_workspace("non-utf8");
         let name = std::ffi::OsString::from_vec(vec![b'f', 0xFF]);
         fs::write(root.join(&name), b"x").unwrap();
         let replica = adopted_replica(&root, &state, &[]);
@@ -4924,7 +4924,7 @@ mod tests {
 
     #[test]
     fn a_non_preserving_exact_filesystem_is_refused_before_the_plan() {
-        let (root, state) = temp_workspace("non-preserving");
+        let (root, state, _guard) = temp_workspace("non-preserving");
         let replica = adopted_replica(&root, &state, &[]);
         let _guard = crate::probe::set_test_probe(crate::probe::FsProbe {
             case_insensitive: false,
@@ -4947,7 +4947,7 @@ mod tests {
 
     #[test]
     fn a_replaced_ownership_overwrite_is_a_plan_mismatch() {
-        let (root, state) = temp_workspace("overwrite-toctou");
+        let (root, state, _guard) = temp_workspace("overwrite-toctou");
         let mut replica = replica(&root, &state);
         let (first, first_digest) = file_entry("a.txt", "a");
         put_blob(&replica, &first_digest, b"a").unwrap();

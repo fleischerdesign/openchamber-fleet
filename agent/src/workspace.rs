@@ -817,13 +817,26 @@ pub fn set_test_state_root(path: PathBuf) -> TestStateRootGuard {
     TestStateRootGuard { previous }
 }
 
+/// The per-thread test override, so code that resolves the installation state root (the handshake)
+/// stays inside the test's temporary directory instead of reading a sibling test's or HOME's state.
+#[cfg(test)]
+pub fn test_state_root() -> Option<PathBuf> {
+    TEST_STATE_ROOT.with(|cell| cell.borrow().clone())
+}
+
+/// The state root override shared by the workspace and installation identity. Production reads
+/// `FLEET_AGENT_STATE_DIR`; a test without a per-thread root uses the same process default.
+pub fn state_env_root() -> Option<PathBuf> {
+    std::env::var_os("FLEET_AGENT_STATE_DIR").map(PathBuf::from)
+}
+
 pub fn state_root() -> PathBuf {
     #[cfg(test)]
     if let Some(root) = TEST_STATE_ROOT.with(|cell| cell.borrow().clone()) {
         return root;
     }
-    if let Some(value) = std::env::var_os("FLEET_AGENT_STATE_DIR") {
-        return PathBuf::from(value);
+    if let Some(value) = state_env_root() {
+        return value;
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)

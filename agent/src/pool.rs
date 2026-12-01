@@ -2384,14 +2384,14 @@ mod tests {
     use crate::model::{sha256_hex, Entry};
     use std::io::Write;
 
-    fn temp(name: &str) -> PathBuf {
+    fn temp(name: &str) -> (PathBuf, workspace::TestStateRootGuard) {
         let base =
             std::env::temp_dir().join(format!("fleet-agent-pool-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("ws")).unwrap();
         fs::create_dir_all(base.join("state").join("test")).unwrap();
-        std::env::set_var("FLEET_AGENT_STATE_DIR", base.join("state"));
-        base
+        let guard = workspace::set_test_state_root(base.join("state"));
+        (base, guard)
     }
 
     fn workspace(base: &Path) -> Workspace {
@@ -2553,7 +2553,7 @@ mod tests {
 
     #[test]
     fn contention_moves_to_another_replica_and_affinity_reuses_it() {
-        let base = temp("contention");
+        let (base, _guard) = temp("contention");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let first = claim(&ws, &request("owner-a"), load_policy(&ws)).unwrap();
@@ -2572,7 +2572,7 @@ mod tests {
 
     #[test]
     fn exhaustion_reports_holders() {
-        let base = temp("exhaustion");
+        let (base, _guard) = temp("exhaustion");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let mut policy = load_policy(&ws);
@@ -2587,7 +2587,7 @@ mod tests {
 
     #[test]
     fn stale_replica_zero_requires_recovery_but_derived_replica_heals() {
-        let base = temp("stale");
+        let (base, _guard) = temp("stale");
         let ws = workspace(&base);
         let manifest = Manifest::empty();
         seed_state(&ws, 0, &manifest);
@@ -2676,7 +2676,7 @@ mod tests {
 
     #[test]
     fn claim_start_sweep_evicts_an_idle_derived_replica() {
-        let base = temp("evict-claim");
+        let (base, _guard) = temp("evict-claim");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -2714,7 +2714,7 @@ mod tests {
 
     #[test]
     fn an_idle_replica_with_a_replaced_root_is_not_evicted() {
-        let base = temp("evict-replaced-root");
+        let (base, _guard) = temp("evict-replaced-root");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 3_600_000)).unwrap();
@@ -2744,7 +2744,7 @@ mod tests {
 
     #[test]
     fn an_idle_replica_with_a_journal_is_not_evicted() {
-        let base = temp("evict-journal");
+        let (base, _guard) = temp("evict-journal");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -2772,7 +2772,7 @@ mod tests {
 
     #[test]
     fn a_removed_state_directory_does_not_wipe_a_derived_root() {
-        let base = temp("root-only-claim");
+        let (base, _guard) = temp("root-only-claim");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
@@ -2815,7 +2815,7 @@ mod tests {
 
     #[test]
     fn a_full_pool_with_an_unrecorded_root_reports_recovery() {
-        let base = temp("root-only-full");
+        let (base, _guard) = temp("root-only-full");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -2849,7 +2849,7 @@ mod tests {
 
     #[test]
     fn a_state_directory_without_committed_state_retains_a_nonempty_root() {
-        let base = temp("unrecorded-heal");
+        let (base, _guard) = temp("unrecorded-heal");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -2889,7 +2889,7 @@ mod tests {
 
     #[test]
     fn removing_only_state_json_is_retained() {
-        let base = temp("root-only-manifest");
+        let (base, _guard) = temp("root-only-manifest");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -2914,7 +2914,7 @@ mod tests {
     #[test]
     fn an_empty_or_temp_only_root_without_state_is_wiped() {
         for (label, temporary) in [("empty", None), ("temp", Some(".fleet-tmp-old"))] {
-            let base = temp(&format!("root-only-reuse-{label}"));
+            let (base, _guard) = temp(&format!("root-only-reuse-{label}"));
             let ws = workspace(&base);
             seed_state(&ws, 0, &Manifest::empty());
             let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -2943,7 +2943,7 @@ mod tests {
 
     #[test]
     fn an_empty_root_only_slot_is_not_a_creation_target() {
-        let base = temp("root-only-empty");
+        let (base, _guard) = temp("root-only-empty");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -2969,7 +2969,7 @@ mod tests {
 
     #[test]
     fn a_symlinked_root_is_not_the_recorded_root() {
-        let base = temp("root-symlink");
+        let (base, _guard) = temp("root-symlink");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3003,7 +3003,7 @@ mod tests {
 
     #[test]
     fn a_renumbered_root_is_accepted_without_consent() {
-        let base = temp("root-renumbered");
+        let (base, _guard) = temp("root-renumbered");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3033,7 +3033,7 @@ mod tests {
 
     #[test]
     fn an_unverifiable_root_is_retained_with_a_consent_digest() {
-        let base = temp("root-unverifiable");
+        let (base, _guard) = temp("root-unverifiable");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3095,7 +3095,7 @@ mod tests {
 
     #[test]
     fn replica_list_prefers_root_consent_over_a_journal() {
-        let base = temp("root-consent-journal-list");
+        let (base, _guard) = temp("root-consent-journal-list");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3126,8 +3126,9 @@ mod tests {
     }
 
     fn write_grant_journal(state: &Path, replica_id: u64, root_identity: RootIdentity) {
+        let matcher = crate::model::matcher_digest_for(&[]).unwrap();
         let grant = json!({
-            "matcherDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "matcherDigest": matcher,
             "foreignDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
             "grantedAt": 1,
         });
@@ -3157,7 +3158,7 @@ mod tests {
 
     #[test]
     fn reaccept_root_clears_the_journal_grant() {
-        let base = temp("consent-clears-grant");
+        let (base, _guard) = temp("consent-clears-grant");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3204,7 +3205,7 @@ mod tests {
 
     #[test]
     fn claim_consent_clears_the_journal_grant_before_resume() {
-        let base = temp("consent-claim-grant");
+        let (base, _guard) = temp("consent-claim-grant");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3268,7 +3269,7 @@ mod tests {
 
     #[test]
     fn an_unresumable_journal_wins_over_root_consent_in_the_list() {
-        let base = temp("root-consent-schema2-list");
+        let (base, _guard) = temp("root-consent-schema2-list");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3303,7 +3304,7 @@ mod tests {
 
     #[test]
     fn a_first_materialization_with_a_replaced_journal_root_is_reported() {
-        let base = temp("first-materialization-root");
+        let (base, _guard) = temp("first-materialization-root");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3367,8 +3368,46 @@ mod tests {
     }
 
     #[test]
+    fn no_journal_consent_clears_a_state_grant() {
+        let (base, _guard) = temp("consent-state-grant");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let current = workspace::current_root_identity(&root1).unwrap();
+        let recorded = workspace::RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        set_root_identity(&state1, recorded);
+        let state_file = state1.join("state.json");
+        let mut state: Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        state["ownership"] = json!({
+            "matcherDigest": crate::model::matcher_digest_for(&[]).unwrap(),
+            "foreignDigest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "grantedAt": 1,
+        });
+        fs::write(&state_file, state.to_string()).unwrap();
+        let digest = workspace::root_consent_digest(&state1, &root1, Some(&recorded), &current);
+        let mut request = request("consent-state-grant");
+        request.prefer = Some(1);
+        request.create_derived = false;
+        request.accept_root = Some(AcceptRoot {
+            replica_id: 1,
+            consent_digest: digest,
+        });
+        let claimed = claim(&ws, &request, load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 1);
+        drop(claimed);
+        let after: workspace::WorkspaceState =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert!(after.ownership.is_none(), "state consent clears the grant");
+    }
+
+    #[test]
     fn a_replaced_root_is_never_reaccepted() {
-        let base = temp("root-replaced");
+        let (base, _guard) = temp("root-replaced");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3408,7 +3447,7 @@ mod tests {
 
     #[test]
     fn a_wrong_consent_digest_is_plan_stale() {
-        let base = temp("root-wrong-digest");
+        let (base, _guard) = temp("root-wrong-digest");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3436,7 +3475,7 @@ mod tests {
 
     #[test]
     fn consent_requires_prefer_to_name_the_replica() {
-        let base = temp("consent-prefer");
+        let (base, _guard) = temp("consent-prefer");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (_, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3472,7 +3511,7 @@ mod tests {
 
     #[test]
     fn an_idle_replica_without_a_birth_time_is_held() {
-        let base = temp("evict-no-birth");
+        let (base, _guard) = temp("evict-no-birth");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3494,7 +3533,7 @@ mod tests {
 
     #[test]
     fn an_idle_replica_without_a_recorded_identity_is_held() {
-        let base = temp("evict-no-identity");
+        let (base, _guard) = temp("evict-no-identity");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3519,7 +3558,7 @@ mod tests {
 
     #[test]
     fn eviction_accepts_a_renumbered_root() {
-        let base = temp("evict-renumbered");
+        let (base, _guard) = temp("evict-renumbered");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3544,7 +3583,7 @@ mod tests {
 
     #[test]
     fn eviction_holds_a_replaced_root() {
-        let base = temp("evict-replaced-birth");
+        let (base, _guard) = temp("evict-replaced-birth");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3580,7 +3619,7 @@ mod tests {
 
     #[test]
     fn an_idle_adopted_derived_replica_is_not_evicted() {
-        let base = temp("evict-adopted");
+        let (base, _guard) = temp("evict-adopted");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3599,7 +3638,7 @@ mod tests {
 
     #[test]
     fn adopting_over_a_journal_without_state_is_refused() {
-        let base = temp("adopt-journal");
+        let (base, _guard) = temp("adopt-journal");
         let ws = workspace(&base);
         fs::write(ws.root.join("keep"), b"keep\n").unwrap();
         fs::write(ws.state.join("journal.json"), br#"{"txnId":"t"}"#).unwrap();
@@ -3637,7 +3676,7 @@ mod tests {
 
     #[test]
     fn a_missing_state_without_a_journal_is_a_fresh_materialization() {
-        let base = temp("claim-missing-state");
+        let (base, _guard) = temp("claim-missing-state");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
@@ -3661,7 +3700,7 @@ mod tests {
 
     #[test]
     fn a_newer_journal_is_state_too_new_and_retained() {
-        let base = temp("claim-too-new");
+        let (base, _guard) = temp("claim-too-new");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3687,7 +3726,7 @@ mod tests {
 
     #[test]
     fn a_claim_skips_a_retained_candidate_and_uses_the_next_one() {
-        let base = temp("claim-skip-retained");
+        let (base, _guard) = temp("claim-skip-retained");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3709,7 +3748,7 @@ mod tests {
 
     #[test]
     fn a_full_pool_with_a_retained_replica_reports_recovery_not_exhaustion() {
-        let base = temp("claim-retained-full");
+        let (base, _guard) = temp("claim-retained-full");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, _root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -3731,7 +3770,7 @@ mod tests {
 
     #[test]
     fn candidate_acquire_does_not_recreate_a_swept_replica() {
-        let base = temp("candidate-acquire");
+        let (base, _guard) = temp("candidate-acquire");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -3784,7 +3823,7 @@ mod tests {
 
     #[test]
     fn a_swept_candidate_identity_is_skipped_and_never_recreated() {
-        let base = temp("candidate-sweep");
+        let (base, _guard) = temp("candidate-sweep");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -3848,7 +3887,7 @@ mod tests {
 
     #[test]
     fn a_changed_candidate_reports_changed_and_relocks() {
-        let base = temp("candidate-changed");
+        let (base, _guard) = temp("candidate-changed");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
@@ -3884,7 +3923,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_derived_state_is_retained_and_another_replica_is_claimed() {
-        let base = temp("claim-corrupt-derived");
+        let (base, _guard) = temp("claim-corrupt-derived");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, _root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
@@ -3912,7 +3951,7 @@ mod tests {
 
     #[test]
     fn a_derived_replica_with_a_missing_root_is_retained_and_another_is_claimed() {
-        let base = temp("claim-missing-root");
+        let (base, _guard) = temp("claim-missing-root");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
@@ -3952,7 +3991,7 @@ mod tests {
 
     #[test]
     fn a_derived_root_with_a_reused_inode_and_a_new_birth_time_is_retained() {
-        let base = temp("claim-root-reuse");
+        let (base, _guard) = temp("claim-root-reuse");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
@@ -3993,7 +4032,7 @@ mod tests {
 
     #[test]
     fn a_derived_root_replaced_by_a_file_is_retained_and_another_is_claimed() {
-        let base = temp("claim-root-file");
+        let (base, _guard) = temp("claim-root-file");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
@@ -4024,7 +4063,7 @@ mod tests {
 
     #[test]
     fn a_derived_root_replaced_by_a_symlink_is_retained_and_another_is_claimed() {
-        let base = temp("claim-root-symlink");
+        let (base, _guard) = temp("claim-root-symlink");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         // Allocate the target before the replica root so it cannot inherit the root's inode.
@@ -4063,7 +4102,7 @@ mod tests {
 
     #[test]
     fn a_derived_state_registered_at_another_root_is_retained_never_wiped() {
-        let base = temp("claim-root-registered");
+        let (base, _guard) = temp("claim-root-registered");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
@@ -4104,7 +4143,7 @@ mod tests {
 
     #[test]
     fn a_state_json_directory_is_retained_and_another_replica_is_claimed() {
-        let base = temp("claim-state-dir");
+        let (base, _guard) = temp("claim-state-dir");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, _root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
@@ -4131,7 +4170,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_manifest_with_an_applying_journal_is_retained_not_recovered() {
-        let base = temp("claim-applying-journal");
+        let (base, _guard) = temp("claim-applying-journal");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, _root1) = seed_derived(&ws, 1, 3, &Manifest::empty());
@@ -4175,7 +4214,7 @@ mod tests {
 
     #[test]
     fn replica_zero_with_a_missing_root_stays_claimable() {
-        let base = temp("claim-zero-missing-root");
+        let (base, _guard) = temp("claim-zero-missing-root");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("warm"), load_policy(&ws)).unwrap();
@@ -4217,7 +4256,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_replica_zero_manifest_is_store_corrupt() {
-        let base = temp("claim-corrupt-zero");
+        let (base, _guard) = temp("claim-corrupt-zero");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("warm"), load_policy(&ws)).unwrap();
@@ -4245,7 +4284,7 @@ mod tests {
             eprintln!("skipping: permissions do not fail for root");
             return;
         }
-        let base = temp("sweep-undo");
+        let (base, _guard) = temp("sweep-undo");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
@@ -4272,7 +4311,7 @@ mod tests {
 
     #[test]
     fn a_sweep_reclaims_leftover_trash() {
-        let base = temp("trash-leftover");
+        let (base, _guard) = temp("trash-leftover");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let trash = workspace::fleet_dir(&ws.root).join("trash");
@@ -4291,7 +4330,7 @@ mod tests {
 
     #[test]
     fn a_held_derived_replica_survives_the_claim_start_sweep() {
-        let base = temp("evict-held");
+        let (base, _guard) = temp("evict-held");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -4313,7 +4352,7 @@ mod tests {
 
     #[test]
     fn a_just_released_replica_is_not_evicted() {
-        let base = temp("evict-released");
+        let (base, _guard) = temp("evict-released");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -4338,7 +4377,7 @@ mod tests {
 
     #[test]
     fn heal_keeps_an_untracked_file_when_only_the_stat_cache_is_bad() {
-        let base = temp("heal-stat");
+        let (base, _guard) = temp("heal-stat");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -4367,7 +4406,7 @@ mod tests {
 
     #[test]
     fn heal_retains_corrupt_authoritative_derived_state() {
-        let base = temp("heal-corrupt");
+        let (base, _guard) = temp("heal-corrupt");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let zero = claim(&ws, &request("owner"), idle_policy(3, 60_000)).unwrap();
@@ -4406,7 +4445,7 @@ mod tests {
 
     #[test]
     fn admin_lock_maps_to_replica_zero() {
-        let base = temp("legacy");
+        let (base, _guard) = temp("legacy");
         let ws = workspace(&base);
         seed_state(&ws, 3, &Manifest::empty());
         let handle = claim_replica_zero(&ws, "op", "owner", "conn", 60_000, false).unwrap();
@@ -4420,7 +4459,7 @@ mod tests {
 
     #[test]
     fn verify_repairs_drifted_file_from_store() {
-        let base = temp("verify");
+        let (base, _guard) = temp("verify");
         let mut ws = workspace(&base);
         ws.generation = 1;
         let content = b"payload";
@@ -4452,7 +4491,7 @@ mod tests {
 
     #[test]
     fn claim_verify_uses_the_claim_filtered_manifest() {
-        let base = temp("verify-filtered");
+        let (base, _guard) = temp("verify-filtered");
         let mut ws = workspace(&base);
         ws.generation = 1;
         let local_content = b"SOURCE";
@@ -4520,7 +4559,7 @@ mod tests {
 
     #[test]
     fn repair_keeps_mtime_monotonic() {
-        let base = temp("mtime");
+        let (base, _guard) = temp("mtime");
         let mut ws = workspace(&base);
         ws.generation = 1;
         let content = b"payload";
@@ -4554,7 +4593,7 @@ mod tests {
 
     #[test]
     fn list_is_read_only_and_reports_syncing_stale() {
-        let base = temp("list");
+        let (base, _guard) = temp("list");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let before = fs::read_dir(&ws.state).unwrap().count();
@@ -4579,7 +4618,7 @@ mod tests {
 
     #[test]
     fn list_reports_a_readable_journal_by_state_not_recovery() {
-        let base = temp("list-recovery");
+        let (base, _guard) = temp("list-recovery");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 0, &Manifest::empty());
@@ -4662,7 +4701,7 @@ mod tests {
 
     #[test]
     fn materialized_pool_policy_round_trips() {
-        let base = temp("policy");
+        let (base, _guard) = temp("policy");
         let ws = workspace(&base);
         let mut policy = load_policy(&ws);
         policy.max_replicas = 9;
@@ -4680,7 +4719,7 @@ mod tests {
     }
     #[test]
     fn listing_keeps_replicas_above_a_lowered_cap_visible() {
-        let base = temp("list-cap");
+        let (base, _guard) = temp("list-cap");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let mut policy = load_policy(&ws);

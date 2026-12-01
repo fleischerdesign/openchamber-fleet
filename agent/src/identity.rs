@@ -7,8 +7,12 @@ use std::path::PathBuf;
 pub const DIR_MODE: u32 = 0o700;
 
 pub fn state_root() -> PathBuf {
-    if let Some(value) = std::env::var_os("FLEET_AGENT_STATE_DIR") {
-        return PathBuf::from(value);
+    #[cfg(test)]
+    if let Some(root) = crate::workspace::test_state_root() {
+        return root;
+    }
+    if let Some(value) = crate::workspace::state_env_root() {
+        return value;
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
