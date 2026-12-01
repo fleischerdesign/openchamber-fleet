@@ -45,7 +45,8 @@ Protocol 1.3 is a clean break.
   schema-3 journal's root identity, sets its `ownershipGrant` to null in the same write, and remaps
   `pre[].dev` first, then writes `rootIdentity`=current, `origin:"adopted"`, `ownership:null`. A
   resumed transaction cannot restore the previous root's grant, and the next commit starts from
-  `ownership:null` and needs a fresh grant. A wrong digest is `PLAN_STALE`.
+  `ownership:null`; it needs a fresh grant only when foreign paths are present. A wrong digest is
+  `PLAN_STALE`.
 - Journal compatibility is refused. A journal below `schema:3`, without `matcherDigest`, or above
   `schema:3` is `STATE_TOO_OLD`/`STATE_TOO_NEW` on open/recover. It is never resumed, wiped or
   deleted. Finish it with the agent that wrote it or move it aside deliberately per SPEC 7.7. A

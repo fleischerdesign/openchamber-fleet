@@ -64,8 +64,8 @@ desired path        page type differs from disk -> transition (delete pass), nev
   `ownership:null`; for a schema-3 journal it first rewrites the journal's root identity, sets its
   `ownershipGrant` to null in the same write, and remaps `pre[].dev` from the old root dev. A
   resumed transaction cannot restore a grant shown for the previous root, and the next commit
-  starts from `ownership:null` and needs a fresh grant. `birthNs` is a nanosecond epoch value above
-  JavaScript's safe
+  starts from `ownership:null`; it needs a fresh grant only when foreign paths are present.
+  `birthNs` is a nanosecond epoch value above JavaScript's safe
   integer range; a tool that reads `state.json` must not round-trip it through a JS number.
 - A grant is durable per compiled matcher digest and valid only while the root identity compares
   `Same` or `Renumbered`. It is written with the generation in one state write.

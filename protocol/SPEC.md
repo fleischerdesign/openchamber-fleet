@@ -522,7 +522,8 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
   `ownershipGrant` is set to null in the same journal write, and every `pre[].dev` equal to the
   journal's old root `dev` is remapped; the state is written after the journal so a crash between
   them retries with the same digest. A resumed transaction therefore cannot restore a grant shown
-  for the previous root, and the next commit starts from `ownership:null` and needs a fresh grant.
+  for the previous root, and the next commit starts from `ownership:null`; it needs a fresh grant
+  only when foreign paths are present.
   A replaced or missing root is never re-accepted. Fleet never treats a root mismatch as permission
   to wipe a root.
 
@@ -850,10 +851,10 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   unreadable, or `applying` without `rootIdentity`) is reported by `candidate_retention` ahead of
   any root cause, because consent cannot succeed. A first materialization with no `state.json` but
   a schema-3 `applying` journal whose `rootIdentity` is `Unverifiable` or `Replaced` against the
-  real root is also `ROOT_MISMATCH` with `reaccept:false`; no consent path exists without state,
-  and the root and state directory are moved aside deliberately per the procedure below. Healing
-  and the idle sweep never delete retained state; a current-schema journal that never reached
-  `applying` may still be discarded
+  real root, or whose real root is missing, is also `ROOT_MISMATCH` with `reaccept:false`; no
+  consent path exists without state, and the root and state directory are moved aside deliberately
+  per the procedure below. Healing and the idle sweep never delete retained state; a
+  current-schema journal that never reached `applying` may still be discarded
   because nothing was applied. Selection
   skips a retained replica without wiping it, keeps its slot against `maxReplicas`, and reports
   `RECOVERY_REQUIRED` with
