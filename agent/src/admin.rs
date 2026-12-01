@@ -28,6 +28,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_EVICT_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static MEASURE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -80,6 +82,19 @@ fn before_evict_lock() {
 #[cfg(test)]
 fn set_before_evict_lock_hook(hook: impl FnOnce() + 'static) {
     BEFORE_EVICT_LOCK_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn measure_hook() {
+    let hook = MEASURE_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_measure_hook(hook: impl FnOnce() + 'static) {
+    MEASURE_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
 }
 
 fn state_dir_of(id: &str) -> PathBuf {
@@ -495,7 +510,6 @@ struct RemovalPlan {
     root_kept: bool,
     root_identity: Option<&'static str>,
     retained: Vec<Value>,
-    bytes: u64,
 }
 
 fn replica0_plan(state: &WorkspaceState, root: &Path) -> (bool, Option<&'static str>) {
@@ -626,19 +640,26 @@ fn plan_removal(state_dir: &Path, root: &Path, entry: &EntryState, ids: &[u64]) 
         }
         replicas.push(planned);
     }
-    let bytes = dir_size(state_dir)
-        + replicas
-            .iter()
-            .filter(|replica| replica.delete_root && replica.root_exists)
-            .map(|replica| dir_size(&replica.root))
-            .sum::<u64>();
     RemovalPlan {
         replicas,
         root_kept,
         root_identity,
         retained,
-        bytes,
     }
+}
+
+/// Measure a removal plan without mutating or holding the registry lock. The dry run reports this
+/// number; the apply measures the staged trash instead.
+fn plan_size(state_dir: &Path, plan: &RemovalPlan) -> u64 {
+    #[cfg(test)]
+    measure_hook();
+    dir_size(state_dir)
+        + plan
+            .replicas
+            .iter()
+            .filter(|replica| replica.delete_root && replica.root_exists)
+            .map(|replica| dir_size(&replica.root))
+            .sum::<u64>()
 }
 
 fn replica_state_name(planned: &PlannedReplica, executed: bool) -> &'static str {
@@ -696,7 +717,6 @@ fn removal_response(
         "rootKept": plan.root_kept,
         "stateDir": state_dir,
         "replicas": replicas,
-        "deletedBytes": plan.bytes,
     });
     if let Some(reason) = plan.root_identity {
         value["rootIdentity"] = json!(reason);
@@ -1151,8 +1171,9 @@ pub fn remove(
         return Err(scratch_busy(&state_dir));
     }
     let plan = plan_removal(&state_dir, &stored_root, &entry, &ids);
-    let planned = removal_response(id, &state_dir, &plan, true, false);
     if dry_run {
+        let mut planned = removal_response(id, &state_dir, &plan, true, false);
+        planned["deletedBytes"] = json!(plan_size(&state_dir, &plan));
         return Ok(planned);
     }
 
@@ -1255,6 +1276,16 @@ pub fn remove(
     #[cfg(test)]
     after_stage();
 
+    // Measure the staged trees after the registry lock is released, exactly like the idle sweep.
+    // Sizes are advisory response data; no path is touched while the lock is held beyond the
+    // rename that staged it.
+    #[cfg(test)]
+    measure_hook();
+    let deleted_bytes: u64 = moves
+        .iter()
+        .map(|(_, destination)| dir_size(destination))
+        .sum();
+
     let mut remains = Vec::new();
     let mut removed = true;
     for destination in moves
@@ -1278,6 +1309,7 @@ pub fn remove(
         }
     }
     let mut result = removal_response(id, &state_dir, &plan, false, removed);
+    result["deletedBytes"] = json!(deleted_bytes);
     if !remains.is_empty() {
         result["remains"] = json!(remains);
     }
@@ -2162,6 +2194,35 @@ mod tests {
         let removed = remove("proj.managed-legacy", None, false, false).unwrap();
         assert_eq!(removed["removed"], false);
         assert_eq!(removed["reason"], "unknown");
+    }
+
+    #[test]
+    fn remove_measures_deleted_bytes_outside_the_registry_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static UNDER_LOCK: AtomicBool = AtomicBool::new(false);
+        let (base, state_root, _guard) = temp("remove-measure");
+        let root = base.join("root");
+        fs::create_dir_all(root.join("many")).unwrap();
+        for index in 0..50 {
+            fs::write(root.join(format!("many/{index}")), vec![b'x'; 32]).unwrap();
+        }
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Created);
+        let expected = dir_size(&state_dir) + dir_size(&root);
+
+        set_under_remove_lock_hook(|| UNDER_LOCK.store(true, Ordering::SeqCst));
+        set_after_stage_hook(|| UNDER_LOCK.store(false, Ordering::SeqCst));
+        set_measure_hook(|| {
+            assert!(
+                !UNDER_LOCK.load(Ordering::SeqCst),
+                "deleted bytes were measured while the registry lock was held"
+            );
+        });
+        let applied = remove("ws", Some(root.to_str().unwrap()), false, false).unwrap();
+        assert_eq!(applied["removed"], true, "{applied}");
+        assert_eq!(applied["deletedBytes"].as_u64().unwrap(), expected);
+        assert!(!root.exists());
+        assert!(!state_dir.exists());
     }
 
     #[test]
