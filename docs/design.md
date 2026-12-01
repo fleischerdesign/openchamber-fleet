@@ -235,7 +235,9 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    `SYNC_REQUIRED` because the controller has no source at that point. The agent establishes the invariant (verify, repair, sweep) before an exec only while no invariant
    was established under that claim yet (`ever_synced`); after a commit, no-op or first exec, a
    later exec verifies/repairs without sweeping and keeps the previous command's output. Verify,
-   repair and capture filter the committed manifest by the claim's excludes. The `sync.begin` is
+   repair and capture filter the committed manifest by the claim's excludes. `exec.start` returns
+   the number of restored paths as `repaired` and any retained sweep paths as `sweepSkipped`. The
+   `sync.begin` is
    `verifyOnly:true` for the no-source
    path: a clean adopted tree may noop without a complete store, drift with a missing blob is
    `STORE_CORRUPT`, and a filtered manifest that was never published needs one full sync.

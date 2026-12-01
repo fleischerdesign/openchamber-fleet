@@ -167,6 +167,7 @@ not compatibility.
 | Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
 | Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
+| `exec.start` reports `repaired` and passes `sweepSkipped` through; a later exec repairs only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips` |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
 | Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/v1/clean-break.test.js` |
@@ -196,7 +197,7 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 265 passed.
+- `cd agent && nix develop .. -c cargo test`: 269 passed.
 - `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
   v0.12 binary).
 - With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.

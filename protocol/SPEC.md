@@ -1167,7 +1167,8 @@ Before returning `noop` from `sync.begin`, and at `exec.start` under a claim (un
 committed under that claim), the agent lstats every managed path and compares it with `stat.json`.
 A mismatch is drift: the path is repaired from the store as the apply engine does. A missing blob
 for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A missing
-managed path is recorded as missing. A missing or stale baseline is compared against the committed
+managed path is recorded as missing. The `exec.start` response reports the number of restored paths
+as `repaired` and any retained or failed sweep paths as `sweepSkipped`. A missing or stale baseline is compared against the committed
 manifest (missing paths, types, sizes, modes and link targets) and every regular file is hashed
 against its entry digest; real drift is repaired from the store, and only then is a new baseline
 written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
@@ -1181,8 +1182,12 @@ pay twice.
 ## 8. Execution
 
 `exec.start {workspaceId, claimId, expectedManifestDigest?, expectedGeneration?, argv,
-cwd?, env?, timeoutMs?, output?}`
+cwd?, env?, timeoutMs?, output?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
+repaired, sweepSkipped?}`.
 
+- `repaired` is the number of drifted managed paths restored by the verify/establish pass at this
+  start; it is always present and `0` when the replica was clean. `sweepSkipped` is present only
+  when non-empty and reports the same retained or failed sweep entries as `sync.commit`.
 - `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
 - With `claimId`, the agent requires the claim, no journal, a manifest matching
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching

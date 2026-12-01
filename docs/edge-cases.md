@@ -65,6 +65,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | EXEC-07 | A connection loss cancels its jobs | `test/v1/protocol.test.js` |
 | EXEC-08 | A crash leaves `unknown`, never a guessed outcome | planned (failure suite) |
 | EXEC-11 | Policy materialization (`never`, background and foreground) applies the excludes; a plain `fleet_exec` takes no source or policy, verifies and may restore the last committed managed manifest, so a deleted managed file is restored; a changed exclude takes effect on the next sync or `never` run, not on a plain exec | `test/v1/legacy-state.test.js` (`a plain exec restores a deleted managed file without a sync policy`); `test/v1/pin-lifecycle.test.js` (`excluded local files stay local and are removed from the materialized manifest`, `a foreground never run applies the current policy before exec`) |
+| EXEC-12 | `exec.start` returns `repaired` as the number of drifted managed paths restored at that start (`0` when clean) and passes a non-empty `sweepSkipped` list through; a later exec under the same claim verifies/repairs only | `session::tests::exec_start_reports_repair_and_sweep_skips` |
 
 ## Artifacts
 

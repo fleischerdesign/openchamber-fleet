@@ -3085,6 +3085,8 @@ impl Session {
                 true,
             ));
         }
+        let mut repaired = 0usize;
+        let mut sweep_skipped: Vec<sync::SweepSkip> = Vec::new();
         if !claim_id.is_empty() {
             let held_journal = {
                 let _lock = match workspace::registry_lock() {
@@ -3135,8 +3137,14 @@ impl Session {
                 .unwrap_or((false, false, Policy::default()));
             if !synced {
                 if !ever_synced {
-                    if let Err(error) = sync::establish_for_exec(&mut replica, &claim_policy) {
-                        return Action::Reply(sync_error_response(&request.id, error));
+                    match sync::establish_for_exec(&mut replica, &claim_policy) {
+                        Ok(outcome) => {
+                            repaired = outcome.repaired;
+                            sweep_skipped = outcome.skipped;
+                        }
+                        Err(error) => {
+                            return Action::Reply(sync_error_response(&request.id, error))
+                        }
                     }
                     if let Some(binding) = self.claims.get_mut(&claim_id) {
                         // The invariant now holds; a later exec must verify only.
@@ -3150,9 +3158,12 @@ impl Session {
                         Ok(manifest) => manifest,
                         Err(error) => return Action::Reply(error_response(&request.id, &error)),
                     };
-                    if let Err(error) = sync::verify_and_repair_filtered(&mut replica, &filtered) {
-                        return Action::Reply(sync_error_response(&request.id, error));
-                    }
+                    repaired = match sync::verify_and_repair_filtered(&mut replica, &filtered) {
+                        Ok(repaired) => repaired,
+                        Err(error) => {
+                            return Action::Reply(sync_error_response(&request.id, error))
+                        }
+                    };
                 }
             }
         }
@@ -3207,16 +3218,18 @@ impl Session {
                         binding.synced = false;
                     }
                 }
-                Action::Reply(rpc::response(
-                    &request.id,
-                    json!({
-                        "jobId": job_id,
-                        "state": record.state,
-                        "stdoutStream": stdout_stream,
-                        "stderrStream": stderr_stream,
-                        "replicaId": replica.id,
-                    }),
-                ))
+                let mut response = json!({
+                    "jobId": job_id,
+                    "state": record.state,
+                    "stdoutStream": stdout_stream,
+                    "stderrStream": stderr_stream,
+                    "replicaId": replica.id,
+                    "repaired": repaired,
+                });
+                if !sweep_skipped.is_empty() {
+                    response["sweepSkipped"] = json!(sweep_skipped);
+                }
+                Action::Reply(rpc::response(&request.id, response))
             }
             Err(error) => Action::Reply(error_response(&request.id, &error)),
         }
@@ -5995,6 +6008,117 @@ mod tests {
             json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
         );
         assert_eq!(released["result"]["released"], true, "{released}");
+    }
+
+    #[test]
+    fn exec_start_reports_repair_and_sweep_skips() {
+        let (root, _state, _env) = pool_workspace("exec-report");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-report","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        let first_claim = claim_replica_zero(&mut session, "exec-report");
+        let (generation, manifest) = commit_file(
+            &mut session,
+            "exec-report",
+            &first_claim,
+            0,
+            "src/app.txt",
+            b"payload",
+        );
+        assert_eq!(generation, 1);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r1","method":"replica.release","params":{"claimId":first_claim}}),
+        );
+
+        // A fresh claim establishes the invariant at exec.start. Drift is repaired and counted.
+        fs::write(root.join("src/app.txt"), b"drifted").unwrap();
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                "workspaceId":"exec-report","operationId":"report","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+        let job = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x1","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,
+                "expectedManifestDigest":manifest,"argv":["true"]}}),
+        );
+        assert_eq!(job["result"]["repaired"], 1, "{job}");
+        let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &job_id);
+        assert_eq!(fs::read(root.join("src/app.txt")).unwrap(), b"payload");
+
+        // A later start under the same claim takes the verify-only branch and still reports
+        // repaired drift.
+        fs::write(root.join("src/app.txt"), b"drifted again").unwrap();
+        let repair = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x2","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,"argv":["true"]}}),
+        );
+        assert_eq!(repair["result"]["repaired"], 1, "{repair}");
+        let repair_id = repair["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &repair_id);
+
+        // A clean start under the same claim verifies without repairing.
+        let clean = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x3","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,"argv":["true"]}}),
+        );
+        assert_eq!(clean["result"]["repaired"], 0, "{clean}");
+        let clean_id = clean["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &clean_id);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+
+        // A retained path is passed through as sweepSkipped, and the establish branch still
+        // reports its repair count.
+        fs::write(root.join("src/app.txt"), b"drifted again").unwrap();
+        fs::create_dir_all(root.join("keep")).unwrap();
+        fs::write(root.join("keep/local.txt"), b"local").unwrap();
+        let matcher = crate::model::matcher_digest_for(&["keep/local.txt".to_string()]).unwrap();
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c3","method":"replica.claim","params":{
+                "workspaceId":"exec-report","operationId":"retained","excludes":["keep/local.txt"],
+                "matcherDigest":matcher,"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+        let job = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x3","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,
+                "expectedManifestDigest":manifest,"argv":["true"]}}),
+        );
+        assert_eq!(job["result"]["repaired"], 1, "{job}");
+        let skipped = job["result"]["sweepSkipped"].as_array().unwrap_or_else(|| {
+            panic!("sweepSkipped was not passed through: {job}");
+        });
+        assert!(
+            skipped
+                .iter()
+                .any(|entry| entry["path"] == "keep" && entry["reason"] == "content"),
+            "{job}"
+        );
+        let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &job_id);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r3","method":"replica.release","params":{"claimId":claim_id}}),
+        );
     }
 
     #[test]

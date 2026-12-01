@@ -1373,10 +1373,26 @@ export interface ExecResult {
   readonly manifestDigest?: string;
 }
 
+/** The `exec.start` response. */
+export interface StartExecResult {
+  readonly jobId: string;
+  readonly stdoutStream: number;
+  readonly stderrStream: number;
+  readonly replicaId?: number;
+  /** Drifted managed paths restored at this start; always present, 0 when clean. */
+  readonly repaired: number;
+  /** Retained or blocked sweep paths; absent when empty. */
+  readonly sweepSkipped?: readonly SweepSkip[];
+}
+
 export interface ExecHandle {
   readonly jobId: string;
   /** Replica the remote job actually started on; absent only for an unmanaged scratch job. */
   readonly replicaId?: number;
+  /** Drifted managed paths restored while starting this job. */
+  readonly repaired: number;
+  /** Retained or blocked sweep paths reported by the establish pass. */
+  readonly sweepSkipped?: readonly SweepSkip[];
   readonly result: Promise<ExecResult>;
   cancel(graceMs?: number): Promise<void>;
   close(): void;
@@ -1481,11 +1497,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       startParams.expectedGeneration = options.expectedGeneration;
     }
 
-    const start = (await client.request('exec.start', startParams)) as {
-      jobId: string;
-      stdoutStream: number;
-      stderrStream: number;
-    };
+    const start = (await client.request('exec.start', startParams)) as StartExecResult;
 
     if (options.signal?.aborted) {
       try { await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 }); } catch { /* connection gone */ }
@@ -1580,6 +1592,8 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
     return {
       jobId: start.jobId,
       ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),
+      repaired: start.repaired ?? 0,
+      ...(start.sweepSkipped === undefined ? {} : { sweepSkipped: start.sweepSkipped }),
       result,
       async cancel(graceMs = 2000) {
         await client.request('exec.cancel', { jobId: start.jobId, graceMs });
