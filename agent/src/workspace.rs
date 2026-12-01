@@ -342,14 +342,6 @@ impl Replica {
         self.state.join("claim.json")
     }
 
-    pub fn meta_file(&self) -> PathBuf {
-        if self.id == 0 {
-            self.state.join("pool-meta.json")
-        } else {
-            self.state.join("meta.json")
-        }
-    }
-
     /// Load a committed snapshot. A derived replica without `state.json` is a fresh, empty
     /// replica: generation 0 and the empty manifest.
     pub fn load(
