@@ -1,8 +1,9 @@
 //! Transactional one-way synchronization: begin → entries → plan → blobs → commit.
 //!
-//! The journal is the truth across crashes. A workspace with a journal is in `RECOVERY` and
-//! refuses claims until the transaction is completed or aborted. Protocol 1.3 has one managed
-//! sync contract: every transaction classifies ownership, enforces the grant and sweeps.
+//! The journal pins intent and identities; the disk supplies the evidence. A journal with a free
+//! claim is `STALE`, with a held claim `SYNCING`, and the next claim resumes it forward from the
+//! step the disk shows completed. Resume never wipes the tree. Protocol 1.3 has one managed sync
+//! contract: every transaction classifies ownership, enforces the grant and sweeps.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
