@@ -512,7 +512,7 @@ describe('supervisor replica-capacity admission', () => {
       start: async (_client, options) => {
         calls.start += 1;
         calls.started.push(options.workspaceId);
-        await startBehavior(calls.start);
+        await startBehavior(calls.start, options);
         const pending = deferred();
         pendings.push(pending);
         return {
@@ -573,6 +573,66 @@ describe('supervisor replica-capacity admission', () => {
     assert.equal(calls.connect, 2);
     assert.deepEqual([...calls.started].sort(), ['a', 'b']);
     for (const pending of pendings) pending.resolve(success('remote-x'));
+    await settle();
+  });
+
+  test('a reason change from pool exhaustion to capacity does not restart the window', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    let now = 1_000_000;
+    const exhaustion = new AgentError('REPLICA_POOL_EXHAUSTED', 'all replicas are claimed', true, {
+      holders: [{ replicaId: 0, owner: 'other' }],
+      maxReplicas: 1,
+    });
+    const { pendings, executor } = capacityExecutor(async (_call, options) => {
+      if (options.owner === 'fail') throw exhaustion;
+    });
+    const core = new SupervisorCore({
+      store,
+      instance: 'inst',
+      startedAt: 1,
+      version: 'test',
+      executor,
+      now: () => now,
+    });
+    const failingId = 'job-500000000000000000000000';
+    const runningId = 'job-600000000000000000000000';
+    store.createRequest(request(failingId, {
+      workspace: 'flip',
+      owner: 'fail',
+      maxReplicas: 1,
+      requestedAt: now,
+    }));
+    store.createRequest(request(runningId, {
+      workspace: 'flip',
+      owner: 'run',
+      maxReplicas: 1,
+      requestedAt: now,
+    }));
+    await core.tick();
+    await settle();
+    // The failing job carries a pool-exhausted wait; the other job is now active on the key.
+    const exhausted = store.readJob(failingId);
+    assert.equal(exhausted.state, 'queued');
+    assert.equal(exhausted.waiting.reason, 'pool-exhausted');
+    assert.equal(exhausted.waiting.since, now);
+    assert.equal(store.readJob(runningId).state, 'running');
+
+    now += 1_000;
+    await core.tick();
+    await settle();
+    const blocked = store.readJob(failingId);
+    assert.equal(blocked.state, 'queued');
+    assert.equal(blocked.waiting.reason, 'replica-capacity');
+    assert.equal(blocked.waiting.since, 1_000_000, 'the wait restarted at the reason change');
+
+    // Exactly the original ten-minute window: a reset to the capacity reason would still be 1 s
+    // short and leave the job queued.
+    now = 1_600_000;
+    await core.tick();
+    await settle();
+    assert.equal(store.readJob(failingId).state, 'failed');
+    for (const pending of pendings) pending.resolve(success('remote-flip'));
     await settle();
   });
 

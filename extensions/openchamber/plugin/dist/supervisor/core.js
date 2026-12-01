@@ -314,9 +314,11 @@ export class SupervisorCore {
             return false;
         }
         const now = this.now();
-        const since = record.waiting?.reason === 'replica-capacity'
-            ? record.waiting.since
-            : now;
+        // A reason change must not restart the wait: use the earliest recorded start, whether it came
+        // from an exhaustion retry or the first start attempt.
+        const since = record.waiting?.since
+            ?? this.firstAttemptAt.get(record.jobId)
+            ?? request.requestedAt;
         const expiresAt = request.pinExpiresAt;
         const expired = expiresAt !== undefined
             ? now >= expiresAt - 3_600_000
