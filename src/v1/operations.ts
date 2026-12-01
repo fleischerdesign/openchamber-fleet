@@ -423,6 +423,18 @@ export interface SyncProgress {
   readonly digest?: string;
 }
 
+export interface PlanMetrics {
+  readonly bytes: { desired: number; changed: number; needed: number };
+  readonly topPrefixes: readonly {
+    prefix: string;
+    entries: number;
+    bytes: number;
+    neededBytes: number;
+  }[];
+  /** Desired paths a lifted exclusion exposes; null without a committed policy. */
+  readonly exposed: number | null;
+}
+
 export interface SyncSummary {
   readonly planDigest: string;
   readonly planToken?: string;
@@ -437,6 +449,8 @@ export interface SyncSummary {
   readonly foreignDigest?: string;
   readonly ownershipRequired: boolean;
   readonly sweepSkipped?: SweepSkip[];
+  /** Response-only sizes and top prefixes; not part of the plan digest or plan token. */
+  readonly metrics?: PlanMetrics;
 }
 
 export interface ReplicaInfo {

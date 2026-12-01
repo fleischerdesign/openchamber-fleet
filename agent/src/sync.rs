@@ -212,6 +212,13 @@ pub struct TxnRecord {
     /// path bytes. Written once with the `applying` record; resume never rescans to build it.
     #[serde(default)]
     pub pre: Vec<PreState>,
+    /// Response-only plan metrics. Never journaled and never part of `planDigest`.
+    #[serde(skip)]
+    pub metrics: Option<PlanMetrics>,
+    /// Desired paths the previous policy excluded and the current policy exposes. Response-only:
+    /// paged through `kind:"exposed"` and never part of `planDigest` or the journal.
+    #[serde(skip)]
+    pub exposed: Vec<ExposedEntry>,
     #[serde(rename = "startedAt")]
     pub started_at: u64,
 }
@@ -317,6 +324,8 @@ pub fn begin_with_entries(
         retained: Vec::new(),
         transitions: Vec::new(),
         pre: Vec::new(),
+        metrics: None,
+        exposed: Vec::new(),
         started_at: now,
     };
     {
@@ -365,6 +374,40 @@ pub fn add_entries(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanByteMetrics {
+    pub desired: u64,
+    pub changed: u64,
+    pub needed: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanPrefixMetric {
+    pub prefix: String,
+    pub entries: u64,
+    pub bytes: u64,
+    #[serde(rename = "neededBytes")]
+    pub needed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanMetrics {
+    pub bytes: PlanByteMetrics,
+    #[serde(rename = "topPrefixes")]
+    pub top_prefixes: Vec<PlanPrefixMetric>,
+    /// `None` when the replica has no committed policy to compare against.
+    pub exposed: Option<usize>,
+}
+
+/// One desired path the previous policy excluded and the current policy exposes. It is reported
+/// whether or not the path exists on disk: the desired manifest is the authority.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExposedEntry {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 #[derive(Debug)]
 pub struct PlanResult {
     pub plan_digest: String,
@@ -376,6 +419,8 @@ pub struct PlanResult {
     /// Desired paths whose disk type differs. They are planned work applied by the delete pass, not
     /// a refusal; reporting them makes a managed path that became a user file visible.
     pub transitions: Vec<Transition>,
+    /// Response-only sizes and top-prefix metrics.
+    pub metrics: PlanMetrics,
 }
 
 pub fn plan(record: &mut TxnRecord, replica: &Replica) -> Result<PlanResult, SyncError> {
@@ -429,6 +474,107 @@ fn name_collision(desired: &Manifest, probe: &FsProbe) -> Option<(String, String
     }
     collisions.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     collisions.into_iter().next()
+}
+
+/// Response-only plan metrics: file-byte sums, the top ten first-segment prefixes and the desired
+/// paths a policy change exposes. None of it enters `planDigest` or the journal.
+fn plan_metrics(
+    replica: &Replica,
+    desired: &Manifest,
+    changes: &[Change],
+    needed: &[String],
+    policy: &crate::model::CompiledPolicy,
+) -> Result<(PlanMetrics, Vec<ExposedEntry>), SyncError> {
+    let changed: HashSet<&str> = changes
+        .iter()
+        .filter(|change| change.action == "add" || change.action == "update")
+        .map(|change| change.path.as_str())
+        .collect();
+    let needed_set: HashSet<&str> = needed.iter().map(String::as_str).collect();
+    let mut desired_bytes = 0u64;
+    let mut changed_bytes = 0u64;
+    let mut digest_sizes: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut prefixes: BTreeMap<&str, PlanPrefixMetric> = BTreeMap::new();
+    for entry in &desired.entries {
+        let prefix = entry.path.split('/').next().unwrap_or(entry.path.as_str());
+        let metric = prefixes.entry(prefix).or_insert_with(|| PlanPrefixMetric {
+            prefix: prefix.to_string(),
+            entries: 0,
+            bytes: 0,
+            needed_bytes: 0,
+        });
+        metric.entries += 1;
+        if entry.kind != "file" {
+            continue;
+        }
+        desired_bytes += entry.size;
+        metric.bytes += entry.size;
+        if changed.contains(entry.path.as_str()) {
+            changed_bytes += entry.size;
+        }
+        let Some(digest) = entry.digest.as_deref() else {
+            continue;
+        };
+        digest_sizes.insert(digest, entry.size);
+        if needed_set.contains(digest) {
+            metric.needed_bytes += entry.size;
+        }
+    }
+    let needed_bytes = needed_set
+        .iter()
+        .map(|digest| digest_sizes.get(digest).copied().unwrap_or(0))
+        .sum();
+    let mut top_prefixes: Vec<PlanPrefixMetric> = prefixes.into_values().collect();
+    top_prefixes.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.prefix.as_bytes().cmp(right.prefix.as_bytes()))
+    });
+    top_prefixes.truncate(10);
+
+    let exposed_list = match &replica.policy {
+        Some(applied) => {
+            let previous = Policy {
+                excludes: applied.excludes.clone(),
+            }
+            .compile()
+            .map_err(|error| {
+                SyncError::new(
+                    "STORE_CORRUPT",
+                    format!("the committed policy does not compile: {error}"),
+                )
+            })?;
+            let mut list: Vec<ExposedEntry> = desired
+                .entries
+                .iter()
+                .filter(|entry| {
+                    previous.is_excluded(&entry.path, entry.is_dir())
+                        && !policy.is_excluded(&entry.path, entry.is_dir())
+                })
+                .map(|entry| ExposedEntry {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                })
+                .collect();
+            list.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+            Some(list)
+        }
+        None => None,
+    };
+    let exposed_count = exposed_list.as_ref().map(Vec::len);
+    Ok((
+        PlanMetrics {
+            bytes: PlanByteMetrics {
+                desired: desired_bytes,
+                changed: changed_bytes,
+                needed: needed_bytes,
+            },
+            top_prefixes,
+            exposed: exposed_count,
+        },
+        exposed_list.unwrap_or_default(),
+    ))
 }
 
 /// Compute a plan without writing a journal. Used by the read-only preview.
@@ -532,6 +678,7 @@ pub fn compute(
     needed.sort();
     needed.dedup();
     let scan = classify_ownership(replica, &desired, &record.policy, &policy, probe)?;
+    let (metrics, exposed) = plan_metrics(replica, &desired, &changes, &needed, &policy)?;
     let plan_digest = digest_of_changes_and_ownership(&changes, &scan.entries);
 
     record.phase = "planned".into();
@@ -544,6 +691,8 @@ pub fn compute(
     record.retained = scan.retained.clone();
     record.transitions = scan.transitions.clone();
     record.entries = desired.entries;
+    record.metrics = Some(metrics.clone());
+    record.exposed = exposed.clone();
     Ok(PlanResult {
         plan_digest,
         changes,
@@ -552,6 +701,7 @@ pub fn compute(
         ownership_digest: scan.digest,
         ownership_required: scan.required,
         transitions: scan.transitions,
+        metrics,
     })
 }
 
@@ -2530,8 +2680,150 @@ mod tests {
             retained: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
+            metrics: None,
+            exposed: Vec::new(),
             started_at: 0,
         }
+    }
+
+    #[test]
+    fn plan_metrics_report_a_lifted_exclude_without_changing_the_digest() {
+        let (root, state, _guard) = temp_workspace("metrics-exposed");
+        let mut replica = replica(&root, &state);
+        let desired = vec![
+            dir_entry("target", "0755"),
+            file_entry("target/a.txt", "a").0,
+            dir_entry("target/sub", "0755"),
+            file_entry("target/sub/b.txt", "b").0,
+            file_entry("keep.txt", "kept").0,
+        ];
+        let manifest = Manifest::from_entries(desired.clone()).unwrap();
+        replica.manifest = manifest;
+        let policy = Policy { excludes: vec![] };
+
+        let mut record = begin_with_entries(
+            &replica,
+            policy.clone(),
+            replica.generation,
+            "txn-a",
+            "claim",
+            None,
+            crate::model::matcher_digest_for(&[]).unwrap(),
+            desired.clone(),
+        )
+        .unwrap();
+        let first = compute(&mut record, &replica, &crate::probe::FsProbe::exact()).unwrap();
+        assert_eq!(first.metrics.exposed, None, "no committed policy is null");
+        assert!(record.exposed.is_empty());
+        workspace::clear_journal(&replica.state).unwrap();
+
+        replica.policy = Some(AppliedPolicy {
+            excludes: vec!["target/".into()],
+            matcher_digest: crate::model::matcher_digest_for(&["target/".into()]).unwrap(),
+        });
+        let mut record = begin_with_entries(
+            &replica,
+            policy,
+            replica.generation,
+            "txn-b",
+            "claim",
+            None,
+            crate::model::matcher_digest_for(&[]).unwrap(),
+            desired.clone(),
+        )
+        .unwrap();
+        let second = compute(&mut record, &replica, &crate::probe::FsProbe::exact()).unwrap();
+        assert_eq!(
+            second.plan_digest, first.plan_digest,
+            "metrics are not in the digest"
+        );
+        assert_eq!(second.metrics.exposed, Some(4));
+        let exposed: Vec<&str> = record
+            .exposed
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(
+            exposed,
+            vec!["target", "target/a.txt", "target/sub", "target/sub/b.txt"],
+            "every desired path under the lifted exclusion, present or not"
+        );
+        assert_eq!(record.exposed[0].kind, "dir");
+        assert_eq!(record.exposed[1].kind, "file");
+
+        let journal: Value =
+            serde_json::from_str(&fs::read_to_string(replica.state.join("journal.json")).unwrap())
+                .unwrap();
+        assert!(journal.get("metrics").is_none(), "{journal}");
+        assert!(journal.get("exposed").is_none(), "{journal}");
+        let text = journal.to_string();
+        assert!(!text.contains("topPrefixes"), "{journal}");
+    }
+
+    #[test]
+    fn plan_metrics_report_top_prefixes_with_a_byte_order_tie_break() {
+        let (root, state, _guard) = temp_workspace("metrics-prefixes");
+        let mut replica = replica(&root, &state);
+        let mut desired = vec![
+            dir_entry("dir", "0755"),
+            file_entry("dir/large", &"x".repeat(100)).0,
+        ];
+        for index in 0..12 {
+            desired.push(file_entry(&format!("p{index}"), &format!("{index:02}")).0);
+        }
+        let policy = Policy { excludes: vec![] };
+        let mut record = begin_with_entries(
+            &replica,
+            policy.clone(),
+            replica.generation,
+            "txn-top",
+            "claim",
+            None,
+            crate::model::matcher_digest_for(&[]).unwrap(),
+            desired.clone(),
+        )
+        .unwrap();
+        let result = compute(&mut record, &replica, &crate::probe::FsProbe::exact()).unwrap();
+        let prefix_names: Vec<&str> = result
+            .metrics
+            .top_prefixes
+            .iter()
+            .map(|metric| metric.prefix.as_str())
+            .collect();
+        assert_eq!(
+            prefix_names,
+            vec!["dir", "p0", "p1", "p10", "p11", "p2", "p3", "p4", "p5", "p6"],
+            "bytes descending, then prefix bytes ascending"
+        );
+        assert_eq!(result.metrics.top_prefixes[0].entries, 2);
+        assert_eq!(result.metrics.top_prefixes[0].bytes, 100);
+        assert_eq!(result.metrics.top_prefixes[0].needed_bytes, 100);
+        assert_eq!(result.metrics.bytes.desired, 124);
+        assert_eq!(result.metrics.bytes.changed, 124, "all files are additions");
+        assert_eq!(
+            result.metrics.bytes.needed, 124,
+            "one size per distinct digest"
+        );
+
+        // A preview computes exactly the same response-only metrics as a claimed plan.
+        workspace::clear_journal(&replica.state).unwrap();
+        let mut preview = begin_with_entries(
+            &replica,
+            policy,
+            replica.generation,
+            "txn-preview",
+            "",
+            None,
+            crate::model::matcher_digest_for(&[]).unwrap(),
+            desired,
+        )
+        .unwrap();
+        let preview_result =
+            compute(&mut preview, &replica, &crate::probe::FsProbe::exact()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result.metrics).unwrap(),
+            serde_json::to_value(&preview_result.metrics).unwrap()
+        );
     }
 
     #[test]
@@ -4696,6 +4988,8 @@ mod tests {
             retained: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
+            metrics: None,
+            exposed: Vec::new(),
             started_at: 0,
         };
         record.entries = Vec::new();

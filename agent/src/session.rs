@@ -1684,6 +1684,8 @@ impl Session {
             retained: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
+            metrics: None,
+            exposed: Vec::new(),
             started_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_millis() as u64)
@@ -1750,6 +1752,7 @@ impl Session {
                     "ownershipRequired": result.ownership_required,
                     "foreignDigest": result.ownership_digest,
                     "transitions": result.transitions.len(),
+                    "metrics": result.metrics,
                 }),
             )),
             Err(error) => Action::Reply(sync_error_response(&request.id, error)),
@@ -1813,7 +1816,18 @@ impl Session {
                     .collect::<Vec<_>>(),
                 preview.record.ownership.len(),
             ),
-            _ => return usage_error(request, "kind must be changes, needed or foreign"),
+            "exposed" => (
+                preview
+                    .record
+                    .exposed
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|entry| json!({"path": entry.path, "type": entry.kind}))
+                    .collect::<Vec<_>>(),
+                preview.record.exposed.len(),
+            ),
+            _ => return usage_error(request, "kind must be changes, needed, foreign or exposed"),
         };
         Action::Reply(rpc::response(
             &request.id,
@@ -1867,6 +1881,7 @@ impl Session {
                     "ownershipRequired": result.ownership_required,
                     "foreignDigest": result.ownership_digest,
                     "transitions": result.transitions.len(),
+                    "metrics": result.metrics,
                 });
                 Action::Reply(rpc::response(&request.id, response))
             }
@@ -1928,8 +1943,18 @@ impl Session {
                     .collect::<Vec<_>>(),
                 record.ownership.len(),
             ),
+            "exposed" => (
+                record
+                    .exposed
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|entry| json!({"path": entry.path, "type": entry.kind}))
+                    .collect::<Vec<_>>(),
+                record.exposed.len(),
+            ),
             _ => {
-                return usage_error(request, "kind must be changes, needed or foreign")
+                return usage_error(request, "kind must be changes, needed, foreign or exposed")
             }
         };
         Action::Reply(rpc::response(
