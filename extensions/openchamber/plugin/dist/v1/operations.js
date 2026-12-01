@@ -128,6 +128,14 @@ export async function removeWorkspace(client, workspaceId, root, dryRun = true, 
         ...(expectUnknown ? { expectUnknown: true } : {}),
     }));
 }
+export async function evictReplica(client, workspaceId, root, replicaId, dryRun = true) {
+    return (await client.request('replica.evict', {
+        workspaceId,
+        root,
+        replicaId,
+        dryRun,
+    }));
+}
 export async function probeWorkspace(client, workspaceId, root, signal) {
     throwIfAborted(signal);
     requireCapability(client, 'workspace.probe');

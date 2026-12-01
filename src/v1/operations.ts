@@ -267,6 +267,33 @@ export async function removeWorkspace(
   })) as AdminWorkspaceRemove;
 }
 
+export interface AdminReplicaEvict {
+  readonly workspaceId: string;
+  readonly replicaId: number;
+  readonly dryRun: boolean;
+  readonly evicted: boolean;
+  readonly root: string;
+  /** `not-owned`, `weak-root-identity`, `root-only` or `unknown` when nothing was evicted. */
+  readonly reason?: string;
+  readonly deletedBytes?: number;
+  readonly remains?: readonly { path: string; error: string }[];
+}
+
+export async function evictReplica(
+  client: AgentClient,
+  workspaceId: string,
+  root: string,
+  replicaId: number,
+  dryRun = true,
+): Promise<AdminReplicaEvict> {
+  return (await client.request('replica.evict', {
+    workspaceId,
+    root,
+    replicaId,
+    dryRun,
+  })) as AdminReplicaEvict;
+}
+
 export async function probeWorkspace(
   client: AgentClient,
   workspaceId: string,

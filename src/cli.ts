@@ -26,6 +26,7 @@ import { AgentError, exitCodeFor } from './v1/errors.js';
 import {
   connectSsh,
   downloadFile,
+  evictReplica,
   execCommand,
   listWorkspaces,
   openWorkspaceReadOnly,
@@ -898,6 +899,74 @@ async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
 }
 
 /**
+ * `fleet workspaces evict` plans one derived replica's removal and only executes with --yes. The
+ * root comes from the live list, so the agent compares its stored root with the same value the
+ * operator saw. A plan that reports nothing to evict is still a plan; --yes turns that into a
+ * non-zero exit because the replica was not removed.
+ */
+async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
+  if (parsed.positional.length !== 2) {
+    throw new FleetError('usage', 'fleet workspaces evict needs exactly one workspace id: fleet workspaces evict <workspaceId> --replica <k> --host <alias>');
+  }
+  if (parsed.flags.has('dry-run')) {
+    throw new FleetError('usage', 'fleet workspaces evict plans by default; --yes is the only execution switch');
+  }
+  const id = parsed.positional[1];
+  if (id === undefined) {
+    throw new FleetError('usage', 'fleet workspaces evict needs exactly one workspace id: fleet workspaces evict <workspaceId> --replica <k> --host <alias>');
+  }
+  const replicaId = replicaIdOf(parsed.flags);
+  if (replicaId === undefined || replicaId === 0) {
+    throw new FleetError('usage', 'fleet workspaces evict needs --replica <k> with k >= 1; replica 0 is never evicted');
+  }
+  const config = configOf(parsed.flags, true);
+  const host = hostOf(config, parsed.flags, 'workspace');
+  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  try {
+    const listed = await listWorkspaces(client);
+    const target = listed.workspaces.find((entry) => entry.workspaceId === id);
+    if (!target?.root) {
+      throw new FleetError('replica-missing', `workspace ${id} is not registered on ${host.alias}`);
+    }
+    const root = target.root;
+    const plan = await evictReplica(client, id, root, replicaId, true);
+    if (flagSet(parsed.flags, 'json') && !flagSet(parsed.flags, 'yes')) {
+      process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+      return;
+    }
+    if (!flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`replica ${replicaId} of ${id} on ${host.alias}: ${plan.evicted ? 'plan to evict' : 'not evicted'}\n`);
+      process.stdout.write(`  root ${plan.root}\n`);
+      if (plan.reason) process.stdout.write(`  reason: ${plan.reason}\n`);
+      if (plan.deletedBytes !== undefined) process.stdout.write(`  planned bytes: ${plan.deletedBytes}\n`);
+    }
+    if (!flagSet(parsed.flags, 'yes')) {
+      if (!flagSet(parsed.flags, 'json')) {
+        process.stdout.write(plan.evicted
+          ? 'not evicted; run again with --yes to delete exactly this replica\n'
+          : 'nothing was evicted\n');
+      }
+      return;
+    }
+    const applied = await evictReplica(client, id, root, replicaId, false);
+    if (flagSet(parsed.flags, 'json')) {
+      process.stdout.write(`${JSON.stringify(applied, null, 2)}\n`);
+    } else {
+      process.stdout.write(`replica ${replicaId} of ${id} on ${host.alias}: ${applied.evicted ? 'evicted' : 'not evicted'}\n`);
+      process.stdout.write(`  root ${applied.root}\n`);
+      if (applied.reason) process.stdout.write(`  reason: ${applied.reason}\n`);
+      if (applied.deletedBytes !== undefined) process.stdout.write(`  deleted bytes: ${applied.deletedBytes}\n`);
+      for (const remain of applied.remains ?? []) process.stdout.write(`  remains: ${remain.path} (${remain.error})\n`);
+    }
+    if (!applied.evicted) {
+      throw new FleetError('replica-stale', `replica ${replicaId} of ${id} was not evicted${applied.reason ? `: ${applied.reason}` : ''}`);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/**
  * `fleet workspaces own` plans, shows the foreign paths, and only then — with `--yes` — commits
  * the grant. The list is never skipped: a grant is consent to the exact set the plan reported.
  */
@@ -911,8 +980,12 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
     await cmdWorkspacesRemove(parsed);
     return;
   }
+  if (subcommand === 'evict') {
+    await cmdWorkspacesEvict(parsed);
+    return;
+  }
   if (subcommand !== 'own') {
-    throw new FleetError('usage', 'workspaces supports the list, remove and own subcommands');
+    throw new FleetError('usage', 'workspaces supports the list, remove, evict and own subcommands');
   }
   if (parsed.positional.length > 1) {
     throw new FleetError('usage', `fleet workspaces own does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
@@ -1005,6 +1078,8 @@ function printHelp(): void {
     '               lists managed and scratch workspaces on the host',
     '  fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
     '               plans the removal; --yes re-plans on the agent, whose execution plan is authoritative',
+    '  fleet workspaces evict <workspaceId> --replica <k> --host <alias> [--yes] [--json]',
+    '               plans one derived replica eviction; --yes re-checks and evicts it',
     '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
     '               plans, lists the foreign paths, and grants them only with --yes',
     '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',

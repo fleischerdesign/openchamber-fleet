@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::admin;
 use crate::exec::{self, Buffer, Job};
 use crate::frame;
 use crate::identity;
@@ -280,6 +281,7 @@ impl Session {
             "replica.claim" => self.replica_claim(&request),
             "replica.release" => self.replica_release(&request),
             "replica.list" => self.replica_list(&request),
+            "replica.evict" => self.replica_evict(&request),
             "policy.compile" => self.policy_compile(&request),
             "policy.classify" => self.policy_classify(&request),
             "store.pin" => self.store_pin(&request),
@@ -977,6 +979,30 @@ impl Session {
         }
         self.claims.remove(claim);
         Action::Reply(rpc::response(&request.id, json!({"released": true})))
+    }
+
+    /// Evict one derived replica by id and root, without opening the workspace. This is the
+    /// deliberate removal path for a replica; the opportunistic idle sweep uses the same staging
+    /// machinery. Replica 0 is refused.
+    fn replica_evict(&mut self, request: &Request) -> Action {
+        let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
+            return usage_error(request, "workspaceId is required");
+        };
+        let Some(root) = request.params.get("root").and_then(Value::as_str) else {
+            return usage_error(request, "root is required");
+        };
+        let Some(replica_id) = request.params.get("replicaId").and_then(Value::as_u64) else {
+            return usage_error(request, "replicaId is required");
+        };
+        let dry_run = request
+            .params
+            .get("dryRun")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        match admin::evict(id, root, replica_id, dry_run) {
+            Ok(result) => Action::Reply(rpc::response(&request.id, result)),
+            Err(error) => Action::Reply(pool_error_response(&request.id, error)),
+        }
     }
 
     fn replica_list(&mut self, request: &Request) -> Action {

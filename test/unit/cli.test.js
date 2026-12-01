@@ -545,6 +545,105 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.equal(fs.existsSync(remoteRoot), false);
   });
 
+  test('evicts one derived replica only with --yes and refuses a held-backed replica', { timeout: 60_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'evict-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'evict through the CLI\n');
+    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+      name: 'evict-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'evict-cli',
+        source: project,
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: 'evict-cli', root: remoteRoot, excludes: [], matcherDigest };
+      const zero = await acquireClaim(client, { ...options, prefer: 0 });
+      const derived = await acquireClaim(client, options);
+      try {
+        assert.equal(derived.replicaId, 1);
+        await syncWorkspace(client, {
+          workspaceId: 'evict-cli',
+          source: project,
+          root: remoteRoot,
+          excludes: [],
+          mode: 'apply',
+          claim: derived,
+        });
+      } finally {
+        await derived.release();
+        await zero.release();
+      }
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+    const derivedState = path.join(stateDir, 'evict-cli', 'replicas', '1');
+    const derivedRoot = path.join(remoteRoot + '.fleet', 'replicas', '1');
+    assert.equal(fs.existsSync(derivedState), true);
+    assert.equal(fs.existsSync(derivedRoot), true);
+
+    const plan = spawnSync(process.execPath, [
+      cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /plan to evict/);
+    assert.equal(fs.existsSync(derivedRoot), true, 'a plan must not evict');
+
+    // An adopted derived replica is not Fleet-owned: --yes reports evicted:false and exits non-zero.
+    // Edit the origin as text: birthNs exceeds JS's safe integer range and must not be round-tripped
+    // through JSON.parse/stringify.
+    const stateFile = path.join(derivedState, 'state.json');
+    const original = fs.readFileSync(stateFile, 'utf8');
+    const adopted = original.replace(/"origin":\s*"created"/, '"origin": "adopted"');
+    assert.notEqual(adopted, original, 'the derived state must record its origin');
+    fs.writeFileSync(stateFile, adopted);
+    const refused = spawnSync(process.execPath, [
+      cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--yes', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.notEqual(refused.status, 0);
+    assert.equal(JSON.parse(refused.stdout).evicted, false, `${refused.stdout}\n${refused.stderr}`);
+    assert.match(refused.stderr, /not-owned/);
+    assert.equal(fs.existsSync(derivedRoot), true);
+
+    fs.writeFileSync(stateFile, original);
+    const evicted = spawnSync(process.execPath, [
+      cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--yes', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(evicted.status, 0, evicted.stderr);
+    const applied = JSON.parse(evicted.stdout);
+    assert.equal(applied.evicted, true);
+    assert.equal(applied.replicaId, 1);
+    assert.equal(fs.existsSync(derivedRoot), false);
+    assert.equal(fs.existsSync(derivedState), false);
+  });
+
   test('lists and removes with only a host registry', { timeout: 60_000 }, async () => {
     const root = fs.mkdtempSync(path.join(tmp, 'admin-hosts-only-'));
     const home = path.join(root, 'home');

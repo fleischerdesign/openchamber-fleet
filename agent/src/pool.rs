@@ -447,7 +447,7 @@ pub fn load_policy(workspace: &Workspace) -> PoolPolicy {
     load_policy_at(&workspace.state)
 }
 
-fn load_policy_at(state: &Path) -> PoolPolicy {
+pub(crate) fn load_policy_at(state: &Path) -> PoolPolicy {
     let Ok(text) = fs::read_to_string(state.join("pool.json")) else {
         return PoolPolicy::default();
     };
@@ -2200,6 +2200,7 @@ fn evict_one_locked(
     mode: EvictMode,
     now: u64,
     trash: &mut Vec<PathBuf>,
+    stage: bool,
 ) -> Result<EvictOutcome, String> {
     let id = target.id;
     if id == 0 {
@@ -2218,13 +2219,19 @@ fn evict_one_locked(
     // and only acquires the non-blocking lock after the cheap age/hold filters.
     let mut claim = None;
     if mode == EvictMode::Explicit {
-        match workspace::acquire_claim_lock(&state.join("claim.lock")) {
-            Ok(lock) => claim = Some(lock),
-            Err(_) => {
-                return Ok(EvictOutcome::Busy {
-                    holders: vec![holder_json(&state, id)],
-                })
+        if stage {
+            match workspace::acquire_claim_lock(&state.join("claim.lock")) {
+                Ok(lock) => claim = Some(lock),
+                Err(_) => {
+                    return Ok(EvictOutcome::Busy {
+                        holders: vec![holder_json(&state, id)],
+                    })
+                }
             }
+        } else if !workspace::claim_is_free(&state.join("claim.lock")) {
+            return Ok(EvictOutcome::Busy {
+                holders: vec![holder_json(&state, id)],
+            });
         }
     }
     if let Some(cause) = retained(&state, &root) {
@@ -2247,7 +2254,7 @@ fn evict_one_locked(
         drop(claim);
         return Ok(EvictOutcome::Hold(hold));
     }
-    if claim.is_none() {
+    if claim.is_none() && stage {
         match workspace::acquire_claim_lock(&state.join("claim.lock")) {
             Ok(lock) => claim = Some(lock),
             Err(_) => {
@@ -2280,6 +2287,13 @@ fn evict_one_locked(
         }
     }
     let trash_dir = workspace::fleet_dir(&target.workspace_root).join("trash");
+    if !stage {
+        drop(claim);
+        return Ok(EvictOutcome::Evicted {
+            deleted_bytes: 0,
+            remains: Vec::new(),
+        });
+    }
     mkdir_private(&trash_dir)?;
     let stamp = unique("trash");
     let root_trash = entry_exists(&root).then(|| trash_dir.join(format!("{id}-{stamp}")));
@@ -2317,7 +2331,7 @@ pub fn evict_one(
         let _lock = workspace::registry_lock()?;
         workspace::assert_fleet_dir_safe(&target.workspace_root)?;
         workspace::assert_replica_state_dir_safe(&target.state_root)?;
-        evict_one_locked(target, policy, mode, now_ms(), &mut trash)?
+        evict_one_locked(target, policy, mode, now_ms(), &mut trash, true)?
     };
     if matches!(outcome, EvictOutcome::Evicted { .. }) {
         let deleted_bytes = trash.iter().map(|path| tree_size(path)).sum();
@@ -2340,6 +2354,23 @@ fn delete_staged(paths: Vec<PathBuf>) -> Vec<Value> {
         }
     }
     remains
+}
+
+/// Plan one explicit eviction without moving anything. The checks and the claim probe are the
+/// apply path's; a free, owned, unretained replica reports `Evicted` with no bytes. The shared
+/// claim probe creates no lock file, so a dry run mutates nothing.
+pub fn inspect_evict(target: &EvictTarget, policy: &PoolPolicy) -> Result<EvictOutcome, String> {
+    let _lock = workspace::registry_lock()?;
+    workspace::assert_fleet_dir_safe(&target.workspace_root)?;
+    workspace::assert_replica_state_dir_safe(&target.state_root)?;
+    evict_one_locked(
+        target,
+        policy,
+        EvictMode::Explicit,
+        now_ms(),
+        &mut Vec::new(),
+        false,
+    )
 }
 
 /// Opportunistically evict free derived replicas idle longer than the policy. The caller invokes
@@ -2387,7 +2418,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                 workspace_root: workspace.root.clone(),
                 state_root: workspace.state.clone(),
             };
-            match evict_one_locked(&target, policy, EvictMode::Idle, now, &mut trash) {
+            match evict_one_locked(&target, policy, EvictMode::Idle, now, &mut trash, true) {
                 Ok(EvictOutcome::Evicted { .. }) => evicted += 1,
                 Ok(_) => {}
                 Err(error) => eprintln!("fleet-agent: could not evict replica {id}: {error}"),

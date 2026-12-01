@@ -26,6 +26,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static UNDER_REMOVE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_EVICT_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -65,6 +67,19 @@ fn under_remove_lock() {
 #[cfg(test)]
 fn set_under_remove_lock_hook(hook: impl FnOnce() + 'static) {
     UNDER_REMOVE_LOCK_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn before_evict_lock() {
+    let hook = BEFORE_EVICT_LOCK_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_before_evict_lock_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_EVICT_LOCK_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
 }
 
 fn state_dir_of(id: &str) -> PathBuf {
@@ -727,6 +742,201 @@ fn collect_orphan_tombstones(id: &str) -> Result<(), PoolError> {
         }
     }
     Ok(())
+}
+
+fn evict_hold_reason(hold: pool::EvictionHold) -> &'static str {
+    match hold {
+        pool::EvictionHold::NotOwned => "not-owned",
+        pool::EvictionHold::WeakRootIdentity => "weak-root-identity",
+    }
+}
+
+fn evicted_response(
+    id: &str,
+    replica_id: u64,
+    dry_run: bool,
+    root: &Path,
+    deleted_bytes: Option<u64>,
+    remains: &[Value],
+) -> Value {
+    let mut value = json!({
+        "workspaceId": id,
+        "replicaId": replica_id,
+        "dryRun": dry_run,
+        "evicted": true,
+        "root": root,
+    });
+    if let Some(bytes) = deleted_bytes {
+        value["deletedBytes"] = json!(bytes);
+    }
+    if !remains.is_empty() {
+        value["remains"] = json!(remains);
+    }
+    value
+}
+
+fn not_evicted_response(
+    id: &str,
+    replica_id: u64,
+    dry_run: bool,
+    root: &Path,
+    reason: &str,
+) -> Value {
+    json!({
+        "workspaceId": id,
+        "replicaId": replica_id,
+        "dryRun": dry_run,
+        "evicted": false,
+        "root": root,
+        "reason": reason,
+    })
+}
+
+/// Evict one derived replica without opening the workspace. The stored root and the replica's
+/// state are read the same way removal reads them; replica 0 is never a target. `dryRun` reports
+/// what an apply would do and stages nothing.
+pub fn evict(
+    id: &str,
+    root_input: &str,
+    replica_id: u64,
+    dry_run: bool,
+) -> Result<Value, PoolError> {
+    workspace::validate_workspace_id(id).map_err(PoolError::from_message)?;
+    if replica_id == 0 {
+        return Err(PoolError::new(
+            "INVALID_REQUEST",
+            "replica 0 is never evicted",
+            false,
+        ));
+    }
+    let root = PathBuf::from(root_input);
+    if !root.is_absolute() {
+        return Err(PoolError::new(
+            "INVALID_REQUEST",
+            "root must be absolute",
+            false,
+        ));
+    }
+    let state_dir = state_dir_of(id);
+    if !state_dir.is_dir() {
+        // No registration. A derived root can still be present; it is reported as a root-only
+        // slot and never renamed or deleted. Anywhere else the replica is unknown.
+        workspace::assert_fleet_dir_safe(&root).map_err(PoolError::from_message)?;
+        let remnant = workspace::replica_root(&root, replica_id);
+        if fs::symlink_metadata(&remnant).is_ok() {
+            return Ok(not_evicted_response(
+                id,
+                replica_id,
+                dry_run,
+                &remnant,
+                "root-only",
+            ));
+        }
+        return Err(PoolError::new(
+            "REPLICA_UNKNOWN",
+            format!("replica {replica_id} does not exist for workspace {id}"),
+            false,
+        )
+        .with_data(json!({"replicaId": replica_id})));
+    }
+    let state = read_entry(&state_dir)?;
+    let Some(state) = state else {
+        return Err(PoolError::new(
+            "REPLICA_UNKNOWN",
+            format!("replica {replica_id} does not exist for a scratch workspace"),
+            false,
+        )
+        .with_data(json!({"replicaId": replica_id})));
+    };
+    let stored_root = PathBuf::from(&state.root);
+    if !workspace::root_path_matches(&state.root, &root) {
+        return Err(PoolError::new(
+            "ROOT_MISMATCH",
+            format!(
+                "workspace {id} is registered at {} not {}",
+                stored_root.display(),
+                root.display()
+            ),
+            false,
+        )
+        .with_data(json!({"workspaceId": id, "root": root, "registered": stored_root})));
+    }
+    workspace::assert_fleet_dir_safe(&stored_root).map_err(PoolError::from_message)?;
+    workspace::assert_replica_state_dir_safe(&state_dir).map_err(PoolError::from_message)?;
+    let target_state = workspace::replica_state(&state_dir, replica_id);
+    let target_root = workspace::replica_root(&stored_root, replica_id);
+    if fs::symlink_metadata(&target_state).is_err() && fs::symlink_metadata(&target_root).is_err() {
+        return Err(PoolError::new(
+            "REPLICA_UNKNOWN",
+            format!("replica {replica_id} does not exist for workspace {id}"),
+            false,
+        )
+        .with_data(json!({"replicaId": replica_id})));
+    }
+    let target = pool::EvictTarget {
+        id: replica_id,
+        workspace_root: stored_root.clone(),
+        state_root: state_dir.clone(),
+    };
+    let policy = pool::load_policy_at(&state_dir);
+    #[cfg(test)]
+    before_evict_lock();
+    let outcome = if dry_run {
+        pool::inspect_evict(&target, &policy)
+    } else {
+        pool::evict_one(&target, &policy, pool::EvictMode::Explicit)
+    }
+    .map_err(internal)?;
+    let replica_root = workspace::replica_root(&stored_root, replica_id);
+    match outcome {
+        pool::EvictOutcome::Evicted {
+            deleted_bytes,
+            remains,
+        } => Ok(evicted_response(
+            id,
+            replica_id,
+            dry_run,
+            &replica_root,
+            (!dry_run).then_some(deleted_bytes),
+            &remains,
+        )),
+        pool::EvictOutcome::Busy { holders } => {
+            Err(
+                PoolError::new("WORKSPACE_BUSY", "the replica claim is held", true)
+                    .with_data(json!({"holders": holders})),
+            )
+        }
+        pool::EvictOutcome::Retained(cause) => {
+            let cause = serde_json::to_value(&cause).unwrap_or(Value::Null);
+            Err(PoolError::new(
+                "RECOVERY_REQUIRED",
+                "the replica has state a human must resolve; nothing was evicted",
+                true,
+            )
+            .with_data(json!({"replicaId": replica_id, "cause": cause})))
+        }
+        pool::EvictOutcome::Hold(hold) => Ok(not_evicted_response(
+            id,
+            replica_id,
+            dry_run,
+            &replica_root,
+            evict_hold_reason(hold),
+        )),
+        pool::EvictOutcome::RootOnly => Ok(not_evicted_response(
+            id,
+            replica_id,
+            dry_run,
+            &replica_root,
+            "root-only",
+        )),
+        pool::EvictOutcome::Unknown | pool::EvictOutcome::NotIdle => Ok(not_evicted_response(
+            id,
+            replica_id,
+            dry_run,
+            &replica_root,
+            "unknown",
+        )),
+    }
 }
 
 /// Remove one workspace. `root` is optional: a registered workspace supplies its stored root, and
@@ -1783,6 +1993,181 @@ mod tests {
         let removed = remove("proj.managed-legacy", None, false, false).unwrap();
         assert_eq!(removed["removed"], false);
         assert_eq!(removed["reason"], "unknown");
+    }
+
+    #[test]
+    fn evict_refuses_replica_zero_and_unknown_ids() {
+        let (base, state_root, _guard) = temp("evict-refusals");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+        seed_derived(&state_dir, &root, 1);
+        let root_text = root.to_string_lossy().to_string();
+
+        let error = evict("ws", &root_text, 0, true).unwrap_err();
+        assert_eq!(error.code, "INVALID_REQUEST", "{error:?}");
+        let error = evict("ws", &root_text, 7, true).unwrap_err();
+        assert_eq!(error.code, "REPLICA_UNKNOWN", "{error:?}");
+
+        // A root-only slot (state directory gone, root still present) is reported, never removed.
+        fs::remove_dir_all(state_dir.join("replicas/1")).unwrap();
+        let value = evict("ws", &root_text, 1, false).unwrap();
+        assert_eq!(value["evicted"], false);
+        assert_eq!(value["reason"], "root-only");
+        assert!(workspace::replica_root(&root, 1).exists());
+
+        // A workspace that never existed is unknown; nothing is created.
+        let other = base.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let error = evict("absent", other.to_str().unwrap(), 1, true).unwrap_err();
+        assert_eq!(error.code, "REPLICA_UNKNOWN", "{error:?}");
+        assert!(!state_root.join("absent").exists());
+    }
+
+    #[test]
+    fn evict_reports_a_held_claim_and_a_retained_journal() {
+        let (base, state_root, _guard) = temp("evict-guards");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+        seed_derived(&state_dir, &root, 1);
+        let replica_state = workspace::replica_state(&state_dir, 1);
+        let held = workspace::acquire_claim_lock(&replica_state.join("claim.lock")).unwrap();
+        let value = evict("ws", root.to_str().unwrap(), 1, false);
+        let error = value.unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_BUSY", "{error:?}");
+        assert!(!error.data.as_ref().unwrap()["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        unsafe {
+            libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&held), libc::LOCK_UN);
+        }
+        drop(held);
+
+        fs::write(replica_state.join("journal.json"), "{}").unwrap();
+        let error = evict("ws", root.to_str().unwrap(), 1, false).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED", "{error:?}");
+        assert_eq!(
+            error.data.as_ref().unwrap()["cause"]["code"],
+            "STATE_TOO_OLD"
+        );
+        assert!(workspace::replica_root(&root, 1).exists());
+    }
+
+    #[test]
+    fn evict_plans_without_mutating_and_evicts_a_healthy_replica() {
+        let (base, state_root, _guard) = temp("evict-healthy");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+        seed_derived(&state_dir, &root, 1);
+        let replica_root = workspace::replica_root(&root, 1);
+        fs::write(replica_root.join("marker"), vec![b'x'; 4096]).unwrap();
+        let replica_state = workspace::replica_state(&state_dir, 1);
+
+        let plan = evict("ws", root.to_str().unwrap(), 1, true).unwrap();
+        assert_eq!(plan["evicted"], true);
+        assert_eq!(plan["dryRun"], true);
+        assert!(plan.get("deletedBytes").is_none());
+        assert!(replica_root.join("marker").exists());
+        assert!(replica_state.join("state.json").exists());
+        assert!(
+            !workspace::fleet_dir(&root).join("trash").exists(),
+            "a dry run must not create the trash directory"
+        );
+
+        let value = evict("ws", root.to_str().unwrap(), 1, false).unwrap();
+        assert_eq!(value["evicted"], true);
+        assert_eq!(value["dryRun"], false);
+        assert!(value["deletedBytes"].as_u64().unwrap() >= 4096);
+        assert!(!replica_root.exists());
+        assert!(!replica_state.exists());
+        assert!(
+            fs::read_dir(workspace::fleet_dir(&root).join("trash"))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+                == 0,
+            "eviction trash must be empty after a successful delete"
+        );
+    }
+
+    #[test]
+    fn evict_reports_an_adopted_replica_as_not_owned() {
+        let (base, state_root, _guard) = temp("evict-not-owned");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+        seed_derived(&state_dir, &root, 1);
+        rewrite_derived(&state_dir, 1, |state| state.origin = Origin::Adopted);
+
+        for dry_run in [true, false] {
+            let value = evict("ws", root.to_str().unwrap(), 1, dry_run).unwrap();
+            assert_eq!(value["evicted"], false);
+            assert_eq!(value["reason"], "not-owned");
+        }
+        assert!(workspace::replica_root(&root, 1).exists());
+        assert!(workspace::replica_state(&state_dir, 1).exists());
+    }
+
+    #[test]
+    fn evict_after_a_concurrent_sweep_reports_unknown() {
+        let (base, state_root, _guard) = temp("evict-race");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+        seed_derived(&state_dir, &root, 1);
+        let replica_root = workspace::replica_root(&root, 1);
+        let replica_state = workspace::replica_state(&state_dir, 1);
+        let root_clone = root.clone();
+        let state_dir_clone = state_dir.clone();
+        set_before_evict_lock_hook(move || {
+            let trash = workspace::fleet_dir(&root_clone).join("trash");
+            fs::create_dir_all(&trash).unwrap();
+            fs::rename(
+                workspace::replica_root(&root_clone, 1),
+                trash.join("1-race"),
+            )
+            .unwrap();
+            fs::rename(
+                state_dir_clone.join("replicas/1"),
+                state_dir_clone.join("replicas/.trash-1-race"),
+            )
+            .unwrap();
+        });
+        let value = evict("ws", root.to_str().unwrap(), 1, false).unwrap();
+        assert_eq!(value["evicted"], false);
+        assert_eq!(value["reason"], "unknown");
+    }
+
+    #[test]
+    fn evict_refuses_a_symlinked_fleet_or_replica_state_namespace() {
+        let (base, state_root, _guard) = temp("evict-symlink");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = state_root.join("ws");
+        write_state(&state_dir, &root, Origin::Adopted);
+        seed_derived(&state_dir, &root, 1);
+        let fleet = workspace::fleet_dir(&root);
+        let aside = base.join("fleet-aside");
+        fs::rename(&fleet, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &fleet).unwrap();
+        let error = evict("ws", root.to_str().unwrap(), 1, true).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_ROOT_CONFLICT", "{error:?}");
+        fs::remove_file(&fleet).unwrap();
+        fs::rename(&aside, &fleet).unwrap();
+
+        let replicas = state_dir.join("replicas");
+        let replicas_aside = state_dir.join("replicas-aside");
+        fs::rename(&replicas, &replicas_aside).unwrap();
+        std::os::unix::fs::symlink(&replicas_aside, &replicas).unwrap();
+        let error = evict("ws", root.to_str().unwrap(), 1, true).unwrap_err();
+        assert_eq!(error.code, "WORKSPACE_ROOT_CONFLICT", "{error:?}");
     }
 
     #[test]
