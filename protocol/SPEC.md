@@ -295,8 +295,10 @@ maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = clai
 no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present only
 when a human must resolve the cause: a journal from another schema or one this agent cannot read,
 `state.json`/`manifest.json` that does not load, a stored root that differs from the replica root,
-a root that is missing, unreadable or no longer carries the recorded identity, or a root with no
-journal and no committed state that is not Fleet temporary-only. A readable current-schema journal
+a root identity that is `Unverifiable` (with `reaccept:true`/`consentDigest`), `Replaced` or
+`Missing`, or a root with no journal and no committed state that is not Fleet temporary-only. The
+root cause is reported ahead of a journal's generic unfinished-transaction cause. A readable
+current-schema journal
 is described by `state`: a held journal is a live `SYNCING` transaction and a free one is `STALE`
 and heals under its next claim; neither is `recovery`. `evictionHold` is present only on an
 otherwise healthy derived replica that the idle sweep would refuse: `not-owned` when the committed
@@ -490,20 +492,34 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
   `adopt=true` took over an existing root. A state file without the field is `adopted`; that is the
   safe fallback because an unknown root is never treated as wholly owned.
 - `ownership` is a durable consent, valid only while its `matcherDigest` matches the current
-  compiled matcher and `rootIdentity` matches the current root. It is written in the same
+  compiled matcher and `rootIdentity` compares `Same` or `Renumbered`. It is written in the same
   `state.json` write as the generation. Missing or stale state is `null`.
 - `policy` is the excludes policy that produced the current manifest; it detects an exclusion that
   was removed and now exposes an existing path to an overwrite.
 - State compatibility is data-only: a state file without `origin`, `ownership`, `policy` or
   `rootIdentity` loads as `adopted` with no grant and no policy. The next commit records the root
   identity. No journal migration is performed.
-- `rootIdentity` is recorded at adoption and at every commit. It compares `dev`, `ino` and the
-  birth time under the same rule as every other identity: a recorded birth time must be present and
-  equal, an unrecorded one is not checked. A mismatch is fatal before applying or repairing, and is
-  never wiped; the state, the journal and the object at the root are retained. `st_dev` is not
-  stable across a reboot on every setup (btrfs, LVM, device-mapper may renumber devices), so a
-  device-number change after a reboot is reported as `ROOT_MISMATCH` and a human resolves it; Fleet
-  never treats it as permission to wipe a root.
+- `rootIdentity` is recorded at adoption and at every commit. `RootIdentity::compare` classifies
+  the recorded identity against the object at the root:
+  - `Same`: `dev` and `ino` are equal and the birth times are equal or at least one is absent. A
+    missing current birth time is not evidence of a replacement.
+  - `Renumbered`: `ino` and a recorded, equal birth time are equal but `dev` differs. A reboot or
+    remount renumbered the device; the object provably survived. This is accepted automatically and
+    the next commit records the new `dev`.
+  - `Unverifiable`: not enough evidence to prove either identity. It is retained with
+    `ROOT_MISMATCH`, `data.reaccept:true` and an opaque `consentDigest` computed by the agent. A
+    human accepts it with `replica.claim` `acceptRoot:{replicaId,consentDigest}`, where `prefer`
+    must equal `replicaId`, or with `workspace.lease` `acceptRoot:{consentDigest}` for replica 0
+    after the existing `recovery:true`+`txnId` validation. A wrong digest is `PLAN_STALE`.
+  - `Replaced`: both birth times are present and different. It carries `reaccept:false`, has no
+    digest, and is never accepted. A root that is missing, unreadable or a symlink is `Missing`
+    (a caller case, not a `compare` result) and is also never accepted.
+- Consent writes `rootIdentity` = the current identity, `origin:"adopted"` and `ownership:null`,
+  keeping `root`, `generation`, `manifestDigest`, `policyDigest` and `policy`. If a schema-3
+  journal exists, its `rootIdentity` is rewritten to the current identity first and every
+  `pre[].dev` equal to the journal's old root `dev` is remapped; the state is written after the
+  journal so a crash between them retries with the same digest. A replaced or missing root is never
+  re-accepted. Fleet never treats a root mismatch as permission to wipe a root.
 
 Ownership semantics:
 
@@ -619,7 +635,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    agent recompiles `policy.excludes`, requires `matcherDigest` to equal both the compiled digest
    and the claim's matcher, and refuses a mismatch as `POLICY_MISMATCH` before writing a journal.
    `baseGeneration` must equal the replica's current generation, else `GENERATION_MISMATCH`. The
-   journal records schema 2, the owning claim and replica, the matcher and the policy; every
+   journal records schema 3, the root identity, the owning claim and replica, the matcher and the policy; every
    transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
    identifies the workspace.
 
@@ -814,18 +830,20 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
 - `sync.recover {txnId, claimId|leaseId}` completes an apply that was interrupted; the apply is
   idempotent and uses the journal's grant. A recovery lock is allowed only while replica 0 has a
   journal and is bound to its `txnId`.
-- A pre-0.13 journal (no `schema:2` or no `matcherDigest`) is `STATE_TOO_OLD` on open/recover. A
-  journal with a schema newer than 2 is `STATE_TOO_NEW`. Neither is resumed, wiped or evicted;
-  finish or abort a pre-0.13 journal with 0.12, upgrade the agent for a newer one, or use the
-  move-aside procedure below.
+- A journal below schema 3, or a schema-3 journal without `matcherDigest`, is `STATE_TOO_OLD` on
+  open/recover; a journal above schema 3 is `STATE_TOO_NEW`. Neither is resumed, wiped or evicted;
+  finish it with the agent that wrote it or move it aside deliberately per the procedure below.
+  A schema-3 `applying` journal without `rootIdentity` is `STORE_CORRUPT` and is never wiped.
 - A derived replica is retained when its journal comes from another schema or cannot be read, when
   `state.json`/`manifest.json` exists but does not load, when the stored root differs from the
-  replica root, when the root is missing, unreadable or no longer carries the recorded
-  `(dev, ino, birthNs)`, or when the root has no journal and no committed state and is not an
-  absent or Fleet temporary-only real directory (`ROOT_MISMATCH`,
-  `data:{root,reason:"unrecorded"}`). Healing and the idle sweep never delete retained state; a
-  current-schema journal that never reached `applying` may still be discarded because nothing was
-  applied. Selection
+  replica root, when the root is missing, unreadable or a symlink, when the root identity is
+  `Unverifiable` (consent offered) or `Replaced` (never re-accepted), or when the root has no
+  journal and no committed state and is not an absent or Fleet temporary-only real directory
+  (`ROOT_MISMATCH`, `data:{root,reason:"unrecorded"}`). The list reports the root cause ahead of a
+  journal's generic `RECOVERY_REQUIRED`: a journaled derived replica with an unverifiable root is
+  `ROOT_MISMATCH` with `reaccept:true` and the digest. Healing and the idle sweep never delete
+  retained state; a current-schema journal that never reached `applying` may still be discarded
+  because nothing was applied. Selection
   skips a retained replica without wiping it, keeps its slot against `maxReplicas`, and reports
   `RECOVERY_REQUIRED` with
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}` when nothing usable or creatable
@@ -851,6 +869,11 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   pre-0.13 or newer journal and a blocked mandatory removal are not damage and never wipe the state
   or the journal.
 
+For an `Unverifiable` root, resolve consent first: use the digest reported by `replica.list` or
+`fleet recover` with `fleet sync --accept-root <k>:<digest>` for a derived replica, or
+`fleet recover --accept-root <digest>` for replica 0. A wrong digest is `PLAN_STALE` and writes
+nothing. `Replaced` and `Missing` roots are never re-accepted.
+
 To resolve a retained replica deliberately, move the authoritative files aside instead of deleting
 them in place. For a derived replica, move `<root>.fleet/replicas/<k>` aside, then remove
 `<stateRoot>/<ws>/replicas/<k>/`. For replica 0, move `journal.json`, `state.json` and
@@ -867,6 +890,12 @@ well. A directory's size and mtime are never compared. "Disk == desired" for a f
 file, same digest and same `mode & 0o777`; for a symlink the same target; for a directory the
 directory check below. `pre` is tested before desired everywhere a step is decided, so old content
 is hashed only for a path that does not match `pre`.
+
+The `applying` record carries the root identity. Resume checks the state identity first, then the
+journal's: `Same` proceeds; `Renumbered` remaps every `pre[].dev` equal to the journal root's `dev`
+to the current `dev` and proceeds automatically; `Unverifiable`, `Replaced`, a missing journal
+identity or a missing current root is `ROOT_MISMATCH`/`STORE_CORRUPT` and is not resumed. Consent is
+only offered from claim/lease, never from resume.
 
 | Path class | absent | disk == `pre` | disk == desired | else |
 |---|---|---|---|---|
@@ -905,7 +934,7 @@ the directory or a child, and a delete path can remove only an empty directory (
 `enotempty` otherwise), so no third-party content is lost. A file handle from `name_to_handle_at`
 would be a stronger identity on such a filesystem; it is not used in this round.
 
-A schema-2 journal from an earlier build has no `pre`: it writes absent paths, finishes paths that
+A schema-3 journal from an earlier unreleased build has no `pre`: it writes absent paths, finishes paths that
 already equal the desired entry, blocks planned paths that must hold an entry, and skips deletes; it
 never deletes. Leftover apply-time `PATH_UNSAFE`/`UNSUPPORTED_METADATA` from a directory or writer
 becomes the same recoverable `PLAN_MISMATCH` with the offending ancestor path. Unchanged managed
@@ -1008,10 +1037,13 @@ Structured details are additive and ignored by old clients:
 paths:[{path,type,action}] (at most 100, sorted by path bytes), truncated}`; the full list is
 available through `sync.planPage kind:"foreign"` while the transaction is `planned`.
 `NAME_COLLISION` carries `{paths:[a,b], fold:"case"|"normalization"}` and `ROOT_MISMATCH` carries
-`{root, registeredRoot?, expected?, actual?, reason?}`; `registeredRoot` names a stored root that
-differs from the replica root, `expected`/`actual` are the recorded and current root identities,
-and `reason:"unrecorded"` names a root with no journal or committed state that holds content Fleet
-cannot claim. `UNSUPPORTED_METADATA` carries `{path, reason}` with `reason` one of
+`{root, replicaId?, expected?, actual?, reaccept, consentDigest?}` for an identity mismatch.
+`expected`/`actual` are the recorded and current root identities; `reaccept:true` is only
+`Unverifiable` and carries the opaque `consentDigest`; `Replaced` and `Missing` are `reaccept:false`
+and carry no digest. A root with no journal or committed state that holds content Fleet cannot
+claim carries `{root, reason:"unrecorded"}` and is never re-accepted. A schema-3 `applying` journal
+without `rootIdentity` is `STORE_CORRUPT`. `UNSUPPORTED_METADATA` carries `{path, reason}` with
+`reason` one of
 `non-utf8` or `special-file`, and `{reason:"non-preserving"}` when the destination rewrites names
 without folding. All of these are non-retryable.
 

@@ -93,7 +93,9 @@ agent". A contended replica is skipped, not queued.
   alternative after selection/creation/eviction returns `RECOVERY_REQUIRED` with
   `data:{replicaId:0}`. The legacy `workspace.lease` is unchanged and still claims replica 0,
   returning the same error while stale. Derived replicas heal under the new claim: discard a journal
-  before `applying`, resume an `applying` journal forward, wipe a never-committed materialization.
+  before `applying`, resume an `applying` journal forward, and wipe a never-committed
+  materialization only when its root is absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`;
+  any other root is retained `ROOT_MISMATCH` `reason:"unrecorded"`.
   The stat cache is derived data: a corrupt or stale cache is kept (with untracked files) and
   rebuilt by verification, never a reason to wipe a committed replica. Unloadable authoritative
   `state.json`/`manifest.json`, a stored root that differs from the replica root, an unresumable
@@ -215,8 +217,10 @@ A state file without those fields is adopted: an unknown root is never treated a
   spelling so its children are compared with the managed names and is never deleted; a
   desired-only sibling with no exact disk entry becomes an `overwrite` needing a grant. Folding uses full NFD, full default case folding and NFD again, using
   only the insensitivities the probe reported.
-- A recorded root identity that no longer matches the current root is `ROOT_MISMATCH` before
-  `applying`; the state and journal are kept, never wiped.
+- A recorded root identity compares as `Same`, `Renumbered`, `Unverifiable` or `Replaced` before
+  `applying`. `Same` and `Renumbered` proceed; `Unverifiable` is `ROOT_MISMATCH` with an explicit
+  consent digest; `Replaced`/`Missing` are `ROOT_MISMATCH` and are never re-accepted. The state and
+  journal are kept, never wiped.
 
 ### Protocol (clean break, minor 1.3)
 

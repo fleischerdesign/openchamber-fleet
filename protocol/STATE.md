@@ -55,14 +55,17 @@ desired path        page type differs from disk -> transition (delete pass), nev
 
 
 - `state.json` carries `origin`, `ownership`, `policy` and `rootIdentity`; a legacy state without
-  them is `adopted` with no grant and no policy. `rootIdentity` is `{dev, ino, birthNs?}` and is
-  compared by `dev`, `ino` and the birth time: a recorded birth time must be present and equal, an
-  unrecorded one is not checked. `st_dev` may change across a reboot on btrfs, LVM or device-mapper;
-  that is reported as `ROOT_MISMATCH` and never wipes the state, the journal or the root. `birthNs`
-  is a nanosecond epoch value above JavaScript's safe integer range; a tool that reads `state.json`
-  must not round-trip it through a JS number.
-- A grant is durable per compiled matcher digest and valid only while the root identity matches.
-  It is written with the generation in one state write.
+  them is `adopted` with no grant and no policy. `rootIdentity` is `{dev, ino, birthNs?}`. Its
+  comparison classes are `Same` (dev+ino equal; birth equal or at least one absent), `Renumbered`
+  (same ino and equal recorded births, different dev; accepted automatically and the next commit
+  records the new dev), `Unverifiable` (retained with `reaccept:true` and a `consentDigest`) and
+  `Replaced` (different recorded births; `reaccept:false`). A missing, unreadable or symlinked root
+  is `Missing`, also `reaccept:false`. Consent writes `rootIdentity`=current, `origin:"adopted"` and
+  `ownership:null`; for a schema-3 journal it first rewrites the journal's root identity and remaps
+  `pre[].dev` from the old root dev. `birthNs` is a nanosecond epoch value above JavaScript's safe
+  integer range; a tool that reads `state.json` must not round-trip it through a JS number.
+- A grant is durable per compiled matcher digest and valid only while the root identity compares
+  `Same` or `Renumbered`. It is written with the generation in one state write.
 - `adopt=true` consents to M0. The first sync removes M0 minus M_new as owned paths. Anything that
   appears after M0 is foreign.
 - Removing an exclusion that would write over an existing path needs a grant on every origin. A
@@ -144,9 +147,9 @@ desired path        page type differs from disk -> transition (delete pass), nev
     like the recorded directory, but adoption never deletes and no child is touched, and `rmdir`
     removes only an empty directory. A file handle from `name_to_handle_at` would be stronger and
     is not used in this round.
-  - A schema-2 journal from an earlier build has no `pre`: it writes absent paths, finishes paths
-    that already equal the desired entry, blocks planned paths that must hold an entry, and skips
-    deletes. It never deletes.
+  - A schema-3 journal that carries no `pre` (an earlier unreleased build) writes absent paths,
+    finishes paths that already equal the desired entry, blocks planned paths that must hold an
+    entry, and skips deletes. It never deletes.
 - Resume never resolves a grant, recomputes the foreign digest or raises `OWNERSHIP_REQUIRED`. The
   generation is `base + 1` when `changes` is non-empty and unchanged otherwise; transitions and
   drift never bump it.
@@ -162,7 +165,7 @@ Crash windows:
 | directories created, before writes | a planned directory whose check holds is adopted with the manifest mode; a replacement directory, a new birth time or an unexpected child blocks |
 | state written, before journal clear | resume repeats the idempotent finish |
 | root replaced | `ROOT_MISMATCH`; state and journal are not wiped |
-| pre-0.13 or newer journal | `STATE_TOO_OLD`/`STATE_TOO_NEW`; nothing is resumed, wiped or deleted |
+| journal below schema 3 or above | `STATE_TOO_OLD`/`STATE_TOO_NEW`; nothing is resumed, wiped or deleted |
 
 ## Preview
 
@@ -228,7 +231,9 @@ Derived healing under a fresh claim:
 | committed state, no journal | use the replica as-is |
 | `state.json`/`manifest.json` exists but does not load | retained: `STORE_CORRUPT`; never wiped |
 | `state.json` loads but records another root path | retained: `ROOT_MISMATCH`; never wiped |
-| root missing, unreadable or at a different `(dev, ino, birthNs)` than the recorded `rootIdentity` | retained: `ROOT_MISMATCH`; state, journal and the object at the path are untouched |
+| root identity `Unverifiable` | retained: `ROOT_MISMATCH` with `reaccept:true` and `consentDigest`; consent rewrites the schema-3 journal root and `pre[].dev`, then the state |
+| root identity `Renumbered` | accepted; a journal's `pre[].dev` is remapped and the next commit records the new dev |
+| root identity `Replaced`, or root missing/unreadable/symlinked | retained: `ROOT_MISMATCH` with `reaccept:false`; never resumed, accepted or wiped |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
@@ -309,9 +314,9 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   `lastUsedAt` at release. The sweep also skips a replica retained by the healing table: a journal,
   unloadable authoritative state or a root that no longer matches the recorded `rootIdentity` is
   never renamed to trash or deleted. Eviction additionally requires loadable state and manifest,
-  `origin:created`, a recorded birth time and a real root matching that identity; otherwise the
-  replica is held (`evictionHold:"not-owned"|"weak-root-identity"`) and a root is never deleted on a
-  weak identity.
+  `origin:created`, a recorded birth time and a real root matching that identity (`Same` or
+  `Renumbered`); otherwise the replica is held
+  (`evictionHold:"not-owned"|"weak-root-identity"`) and a root is never deleted on a weak identity.
   `createDerived:false` never creates an empty derived fallback.
 - Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
   to replica 0, or no usable alternative after selection/creation/eviction returns
@@ -360,9 +365,10 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
                                           crash / error ──▶ journal remains
 ```
 
-- `BEGIN` records schema 2, `baseGeneration`, the owning claim, replica, compiled matcher and
-  policy **before** any file is touched. A journal without schema 2 or without `matcherDigest` is
-  `STATE_TOO_OLD` on open/recover and is never resumed, wiped or deleted. A transaction on one
+- `BEGIN` records schema 3, the root identity, `baseGeneration`, the owning claim, replica, compiled
+  matcher and policy **before** any file is touched. A journal below schema 3 or without
+  `matcherDigest` is `STATE_TOO_OLD`; a newer schema is `STATE_TOO_NEW`. Neither is resumed, wiped
+  or deleted. An `applying` journal without `rootIdentity` is `STORE_CORRUPT`. A transaction on one
   replica never blocks a transaction on another.
 - Modes: `noop` returns without a journal when the store has every referenced blob, verification
   is clean and the ownership set is empty; otherwise the transaction path plans the sweep.

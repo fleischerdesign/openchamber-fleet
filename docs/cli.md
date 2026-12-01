@@ -7,8 +7,8 @@ fleet default [<project-dir>] [--clear] [--json]
 fleet doctor [--host <alias>] [--agent-path PATH]
 fleet hosts [--tag a,b] [--json]
 fleet status --host <alias> [--json]
-fleet recover --host <alias> [--abort] [--json]
-fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--plan-token TOKEN]
+fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
+fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
 fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
@@ -218,3 +218,10 @@ next claim are not blocked and do not prevent `READY`. A workspace with a human-
 replica is not `READY`; when replica 0 has no journal there is nothing for `fleet recover` to
 resume, but the blocked lines and the non-READY status remain. `--json` carries the same list as
 `blocked:[{replicaId,root,code,message}]`.
+
+An `Unverifiable` root reports a `consentDigest` in `fleet recover` and `fleet status --json`. Accept it explicitly with
+`fleet sync --host <alias> --apply --accept-root <replicaId>:<digest>` for a derived replica, or
+`fleet recover --host <alias> --accept-root <digest>` for replica 0. `--accept-root` sets the
+preferred replica; a conflicting `--replica` is a usage error. A wrong digest is `PLAN_STALE` and
+writes nothing. `Replaced` and `Missing` roots carry no digest and are never accepted; move the
+authoritative files aside deliberately per `SPEC` §7.7 instead.
