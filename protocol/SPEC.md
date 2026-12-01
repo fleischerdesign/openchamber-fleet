@@ -886,8 +886,9 @@ lease application; use `fleet sync --apply --accept-root 0:<digest>`, and `fleet
 
 To resolve a retained replica deliberately, move the authoritative files aside instead of deleting
 them in place. For a derived replica, move `<root>.fleet/replicas/<k>` aside and move
-`<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0, move `journal.json`, `state.json` and
-`manifest.json` aside and keep the shared store; plan the root, then apply only if the adoption
+`<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0, move `journal.json`,
+`state.json` and `manifest.json` aside and keep the shared store; plan the root, then apply only if
+the adoption
 preview is acceptable. Adopting over a state directory that has `journal.json` but no `state.json`
 is `STORE_CORRUPT` with `data:{statePath,journalPath}`: the journal is the only record of that
 transaction and must be moved aside explicitly, not overwritten by re-adoption.

@@ -64,7 +64,8 @@ Protocol 1.3 is a clean break.
   directory Fleet itself recreated after a crash is not blocked.
 - Derived replicas follow the same rule: a journal from another schema, a blocked mandatory removal,
   unloadable authoritative state, and a root identity that is `Replaced` or `Missing` are errors,
-  not damage, and are never wiped; `Unverifiable` is retained and offers consent. A replica with such state keeps its pool slot. Protocol 1.3 has no `replica.evict` RPC
+  not damage, and are never wiped; `Unverifiable` is retained and offers consent. A replica with
+  such state keeps its pool slot. Protocol 1.3 has no `replica.evict` RPC
   (that belongs to a later slice), so the actual removal path is the opportunistic idle sweep at
   claim time: a free derived replica older than `replicaIdleHours`/`idleMs` is renamed to
   `<root>.fleet/trash/<id>-<timestamp>` and deleted. The sweep first checks the recorded
@@ -73,8 +74,9 @@ Protocol 1.3 is a clean break.
   state may hold a third party's data, and a root without a recorded birth time is never deleted
   automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
   files aside deliberately: for a derived replica move `<root>.fleet/replicas/<k>` aside and move
-  `<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0 move `journal.json`, `state.json` and
-  `manifest.json` aside, keep the store, plan, and adopt only if the preview is acceptable.
+  `<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0 move `journal.json`,
+  `state.json` and `manifest.json` aside, keep the store, plan, and adopt only if the preview is
+  acceptable.
 
 ## One-way upgrade
 
