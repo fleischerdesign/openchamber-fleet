@@ -247,15 +247,20 @@ export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
     if (legacy && !fs.existsSync(paths.projectFile)) {
         return documentsFromConfig(loadLegacyConfig(legacy), paths, legacy);
     }
-    // An editor view: each file is validated on its own so a new project keeps the
-    // existing host registry and a project can be repaired while a host is missing.
+    if (!fs.existsSync(paths.projectFile)) {
+        // There is nothing to edit yet. The panel shows the `fleet init` hint from this code instead
+        // of rendering a default project that was never written.
+        throw new FleetError('config-missing', `no Fleet project configuration at ${paths.projectFile}`, {
+            file: paths.projectFile,
+            hint: 'run `fleet init` in the project to create it',
+        });
+    }
+    // An editor view: each file is validated on its own so a project can be repaired while the
+    // host registry is missing.
     const hosts = fs.existsSync(paths.hostsFile)
         ? readHostRegistry(paths.hostsFile, false)
         : emptyHostRegistry();
-    const hasProject = fs.existsSync(paths.projectFile);
-    const project = hasProject
-        ? readProjectConfig(paths.projectFile, false, name)
-        : defaultProjectConfig(name);
+    const project = readProjectConfig(paths.projectFile, false, name);
     return {
         ...paths,
         hosts,
@@ -308,6 +313,18 @@ export function initProjectConfig(cwd, options) {
     let project;
     if (fs.existsSync(paths.projectFile)) {
         project = readProjectConfig(paths.projectFile, false, name);
+        // Adding or selecting hosts is always allowed. Changing the identity the project file records
+        // is not: a second `fleet init` must not silently retarget an existing workspace.
+        const identityChanges = [
+            options.name !== undefined && options.name !== project.name ? 'name' : null,
+            options.scope !== undefined && options.scope !== (project.scope ?? 'name') ? 'scope' : null,
+        ].filter((field) => field !== null);
+        if (identityChanges.length > 0 && !options.force) {
+            throw new FleetError('config-invalid', `project ${JSON.stringify(project.name)} already records ${identityChanges.join(' and ')}; refusing to change it`, {
+                file: paths.projectFile,
+                hint: `pass --force to change the project ${identityChanges.join(' and ')}`,
+            });
+        }
     }
     else {
         const legacy = legacyPath(cwd);

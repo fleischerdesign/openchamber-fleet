@@ -47,19 +47,28 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   keeps the root.
 - `workspace.list` is read-only. A managed entry with a free journal is `RECOVERY`, a held journal
   is `SYNCING`, a human-retained cause is `RETAINED`, and a registered-looking directory that
-  cannot be read is `UNREADABLE` with an error rather than a failed list.
+  cannot be read is `UNREADABLE` with an error rather than a failed list. It takes no claim and
+  holds no lock beyond a momentary shared probe of each claim lock file. A name starting with `.`
+  or ending in `.managed-legacy` is Fleet-internal and is never a listed workspace.
+- An unreadable `scratch.json` is listed as `UNREADABLE` but skipped by the root-conflict checks:
+  scratch is unmanaged bookkeeping and cannot prove ownership, so it must not block an unrelated
+  open. An unreadable `state.json` still blocks, because ownership cannot be proven without it.
 - `workspace.remove` defaults to a dry run. It refuses `ROOT_MISMATCH`, `WORKSPACE_BUSY` with
   holders, and `RECOVERY_REQUIRED` with journal causes. Replica 0's tree survives for `adopted` and
   scratch, and is deleted for `created` only when its recorded identity still compares
   `Same`/`Renumbered`; otherwise it stays and the result names `unverifiable`, `replaced` or
-  `missing`. A derived root is deleted only with loadable state at the expected
-  `<root>.fleet/replicas/<k>`, origin `created`, and a `Same`/`Renumbered` identity (or no recorded
-  identity for a created root); otherwise it is retained, listed with its cause, and left as an
-  orphan while the state entry is removed. All doomed paths are renamed to
-  `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-` tombstones under the registry lock and deleted
-  outside it; earlier trash leftovers are collected with the plan, and a failed rename rolls back the
-  earlier moves. An unknown id is a successful
-  `removed:false`.
+  `missing`. A derived root is deleted only with loadable state and manifest at the expected
+  `<root>.fleet/replicas/<k>`, origin `created`, a recorded birth time and a `Same`/`Renumbered`
+  identity — the same proof idle eviction uses; otherwise it is retained with
+  `not-owned`/`weak-root-identity` (or `state-missing`/`state-unreadable`/`root-mismatch`), listed
+  with its cause, and left as an orphan while the state entry is removed. All doomed paths are
+  renamed to `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-` tombstones under the registry lock
+  and deleted outside it. Old `.remove-<workspaceId>-*` tombstones and every `.fleet/trash` and
+  `replicas/.trash-*` leftover are collected under the lock whether or not a root is deleted, and a
+  failed rename rolls back the earlier moves. The state directory is rechecked under the lock
+  immediately before staging; if it is gone, the call reports `removed:false, reason:"unknown"`
+  and deletes nothing. An unknown id is a successful `removed:false` and also collects any crashed
+  tombstone for that id.
 
 ## Ownership
 
@@ -268,10 +277,16 @@ Workspace administration:
 | held claim (with or without a journal) | `SYNCING` | refused `WORKSPACE_BUSY` with holders |
 | root/state/channel cause from the table above | `RETAINED` with `retained` | removable; an unproven root survives and is reported |
 | `scratch.json` | `UNMANAGED`, kind `scratch` | deletes the state entry only; root kept |
+| unreadable `scratch.json` | `UNREADABLE` + `error` | refused `STORE_CORRUPT` for that id; skipped by root-conflict checks |
 | state directory without readable state | `UNREADABLE` + `error` | refused `STORE_CORRUPT` until a human inspects it |
+| `*.managed-legacy` conversion backup | absent (Fleet-internal) | `removed:false, reason:"unknown"`; backup untouched |
 | created replica 0 with weak/missing identity | `RETAINED`/`READY` | root kept with `rootIdentity:"unverifiable"|"replaced"|"missing"` |
-| derived root with missing/unreadable state or weak identity | replica retained | root kept as an orphan, listed in `retained`; state entry removed |
-| no state directory | absent | `removed:false`, `reason:"unknown"` |
+| derived root with missing/unreadable state or weak identity | replica retained | root kept as an orphan, listed in `retained` with `state-missing`/`state-unreadable`/`root-mismatch`/`not-owned`/`weak-root-identity`; state entry removed |
+| no state directory | absent | `removed:false`, `reason:"unknown"`; crashed `.remove-*` tombstone collected |
+
+A derived root and an idle eviction use one deletion proof: loadable `state.json` and
+`manifest.json`, `origin:created`, a recorded birth time, and a real root matching that identity
+(`Same`/`Renumbered`). Removal never deletes on a weaker identity.
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
 root-identity mismatch, and never discards a pre-`applying` journal. Only a fresh claim's healing
@@ -320,6 +335,10 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 - `workspace.lease` is not a sync credential. It is the admin/recovery lock used by `sync.recover`
   and `sync.abort` on an orphan journal, requires `recovery:true` and its `txnId`, and claims
   replica 0 on `lease.lock`.
+- A workspace object is valid only while its registration exists. `replica.claim`, the policy
+  write, `workspace.lease`, derived creation and claim metadata recheck under the registry lock
+  that `state.json` exists and records this root; otherwise they refuse `WORKSPACE_UNMANAGED` and
+  never recreate the state directory. Advisory `lastUsedAt` writes skip silently.
 - Candidate enumeration captures state `(dev, ino)` (required), optional root `(dev, ino)`
   (absent when the root is missing), and optional content `(generation, state.json manifestDigest)`
   (absent when an existing `state.json` cannot be read or parsed; a derived replica without one

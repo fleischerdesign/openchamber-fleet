@@ -828,7 +828,14 @@ function printRemovePlan(plan, host) {
     if (plan.stateDir)
         process.stdout.write(`  state dir ${plan.stateDir}\n`);
     for (const replica of plan.replicas ?? []) {
-        process.stdout.write(`  replica ${replica.replicaId}: ${replica.state} ${replica.root}\n`);
+        process.stdout.write(`  replica ${replica.replicaId}: ${replica.state} ${replica.root}${replica.reason ? ` (${replica.reason})` : ''}\n`);
+    }
+    if (plan.rootKept !== undefined)
+        process.stdout.write(`  root ${plan.rootKept ? 'kept' : 'deleted'}\n`);
+    if (plan.rootIdentity)
+        process.stdout.write(`  root identity: ${plan.rootIdentity}\n`);
+    for (const retained of plan.retained ?? []) {
+        process.stdout.write(`  retained replica ${retained.replicaId}: ${retained.reason} ${retained.root}\n`);
     }
     if (plan.deletedBytes !== undefined)
         process.stdout.write(`  ${plan.dryRun ? 'planned' : 'deleted'} bytes: ${plan.deletedBytes}\n`);
@@ -853,7 +860,19 @@ async function cmdWorkspacesRemove(parsed) {
         const listed = await listWorkspaces(client);
         const target = listed.workspaces.find((entry) => entry.workspaceId === id);
         if (!target) {
-            process.stdout.write(`workspace ${id}: unknown\n`);
+            if (flagSet(parsed.flags, 'json')) {
+                process.stdout.write(`${JSON.stringify({
+                    workspaceId: id,
+                    dryRun: !flagSet(parsed.flags, 'yes'),
+                    removed: false,
+                    reason: 'unknown',
+                    rootKept: true,
+                    replicas: [],
+                }, null, 2)}\n`);
+            }
+            else {
+                process.stdout.write(`workspace ${id}: unknown\n`);
+            }
             return;
         }
         if (!target.root) {
@@ -992,7 +1011,7 @@ function printHelp() {
         '  fleet workspaces list --host <alias> [--json]',
         '               lists managed and scratch workspaces on the host',
         '  fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
-        '               plans the removal, and deletes exactly that plan only with --yes',
+        '               plans the removal; --yes re-plans on the agent, whose execution plan is authoritative',
         '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
         '               plans, lists the foreign paths, and grants them only with --yes',
         '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',

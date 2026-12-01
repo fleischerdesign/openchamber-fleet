@@ -407,6 +407,7 @@ fn save_policy_unlocked(workspace: &Workspace, policy: &PoolPolicy) -> Result<()
 
 pub fn save_policy(workspace: &Workspace, policy: &PoolPolicy) -> Result<(), String> {
     let _lock = workspace::registry_lock()?;
+    workspace::assert_registered(workspace)?;
     save_policy_unlocked(workspace, policy)
 }
 
@@ -538,6 +539,7 @@ impl PoolError {
                 | "UNSUPPORTED_METADATA"
                 | "DISK_FULL"
                 | "WORKSPACE_ROOT_CONFLICT"
+                | "WORKSPACE_UNMANAGED"
                 | "RECOVERY_REQUIRED"
                 | "INVALID_REQUEST"
                 | "PERMISSION_DENIED"
@@ -559,6 +561,7 @@ impl PoolError {
                     "UNSUPPORTED_METADATA" => "UNSUPPORTED_METADATA",
                     "DISK_FULL" => "DISK_FULL",
                     "WORKSPACE_ROOT_CONFLICT" => "WORKSPACE_ROOT_CONFLICT",
+                    "WORKSPACE_UNMANAGED" => "WORKSPACE_UNMANAGED",
                     "RECOVERY_REQUIRED" => "RECOVERY_REQUIRED",
                     "INVALID_REQUEST" => "INVALID_REQUEST",
                     "PERMISSION_DENIED" => "PERMISSION_DENIED",
@@ -732,6 +735,14 @@ fn write_meta_unlocked(workspace: &Workspace, id: u64, meta: &ReplicaMeta) -> Re
 /// explicit release and connection loss, so a long job does not look idle immediately after it ends.
 fn mark_released(state: &Path, id: u64, root: &Path) -> Result<(), String> {
     let _lock = workspace::registry_lock()?;
+    // Advisory idleness only: if the workspace was removed while the claim was open, never write
+    // its state directory back into existence.
+    if !workspace::workspace_state_dir(state)
+        .join("state.json")
+        .exists()
+    {
+        return Ok(());
+    }
     let now = now_ms();
     if id == 0 {
         let path = state.join("pool.json");
@@ -796,6 +807,7 @@ fn write_claim_meta(
         expires_at: now.saturating_add(ttl_ms),
     };
     let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+    workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
     let state = replica.state.clone();
     workspace::write_json_atomic(&state.join("claim.json"), &meta).map_err(PoolError::other)?;
     let mut replica_meta = read_meta(workspace, replica.id);
@@ -1330,6 +1342,7 @@ fn acquire(_workspace: &Workspace, replica: &Replica) -> Result<Option<File>, St
 }
 
 fn create_replica_locked(workspace: &Workspace, id: u64) -> Result<(Replica, File), PoolError> {
+    workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
     let root = workspace::replica_root(&workspace.root, id);
     workspace::assert_fleet_dir_safe(&workspace.root).map_err(PoolError::from_message)?;
     workspace::assert_replica_root_available(&workspace.id, &workspace.root, &root)
@@ -1454,7 +1467,7 @@ fn reaccept_mismatch(
 /// Accept an unverifiable root identity under a held claim/lease lock. The state is written only
 /// after the journal, so a crash between them retries with the same digest and finishes both.
 pub fn reaccept_root(
-    _workspace: &Workspace,
+    workspace: &Workspace,
     replica: &mut Replica,
     consent_digest: &str,
 ) -> PoolResult<()> {
@@ -1583,6 +1596,7 @@ pub fn reaccept_root(
 
     {
         let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+        workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
         if let Some(value) = rewritten_journal {
             workspace::write_journal(&replica.state, &value).map_err(PoolError::other)?;
         }
@@ -1647,6 +1661,12 @@ pub fn claim(
     request: &ClaimRequest,
     policy: PoolPolicy,
 ) -> PoolResult<ClaimHandle> {
+    {
+        // A cached workspace object may outlive its registration. Refuse under the registry lock
+        // before any selection, sweep or creation can touch a state directory.
+        let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+        workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
+    }
     let max = clamp_max(request.max_replicas.unwrap_or(policy.max_replicas));
     let ttl_ms = workspace::DEFAULT_LEASE_MS;
     let now = now_ms();
@@ -1951,9 +1971,15 @@ pub fn claim_replica_zero(
     allow_journal: bool,
 ) -> PoolResult<ClaimHandle> {
     let state = &workspace.state;
-    mkdir_private(state).map_err(PoolError::other)?;
     let lock_path = state.join("lease.lock");
-    let file = workspace::acquire_claim_lock(&lock_path).map_err(|_| busy_error(workspace))?;
+    // Check the registration and take the claim lock under the registry lock: a concurrent
+    // `workspace.remove` must not stage the state directory between the check and the flock.
+    let file = {
+        let _lock = workspace::registry_lock().map_err(PoolError::other)?;
+        workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
+        mkdir_private(state).map_err(PoolError::other)?;
+        workspace::acquire_claim_lock(&lock_path).map_err(|_| busy_error(workspace))?
+    };
     let journal = workspace::journal_exists(state);
     if journal && !allow_journal {
         release_claim_lock(file);
@@ -2157,7 +2183,7 @@ pub enum EvictionHold {
 /// The additional eviction gate for a free derived replica: committed state and manifest load,
 /// the root is Fleet-created, and its recorded birth time matches the real directory. Returns
 /// `None` only when eviction may proceed.
-fn eviction_hold(state: &Path, root: &Path) -> Option<EvictionHold> {
+pub(crate) fn eviction_hold(state: &Path, root: &Path) -> Option<EvictionHold> {
     let Ok(text) = fs::read_to_string(state.join("state.json")) else {
         return Some(EvictionHold::WeakRootIdentity);
     };
@@ -4702,6 +4728,7 @@ mod tests {
     fn materialized_pool_policy_round_trips() {
         let (base, _guard) = temp("policy");
         let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
         let mut policy = load_policy(&ws);
         policy.max_replicas = 9;
         policy.idle_ms = Some(1234);

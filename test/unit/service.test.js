@@ -187,28 +187,33 @@ describe('Fleet service configuration route', () => {
     const workspace = fs.mkdtempSync(path.join(tmp, 'workspace-'));
     try {
       const initial = await request(service, 'GET', `/config?directory=${encodeURIComponent(workspace)}`);
-      assert.equal(initial.status, 200);
-      assert.equal(initial.body.ok, true);
-      const documents = initial.body.result;
-      assert.equal(documents.project.hosts, undefined);
+      assert.equal(initial.status, 400);
+      assert.equal(initial.body.error.code, 'config-missing');
+      assert.match(initial.body.error.message, /fleet init/);
 
       const project = {
-        ...documents.project,
+        version: 1,
         name: 'service-test',
         hosts: ['mob'],
+        roots: {},
         excludes: ['target/'],
+        env: {},
+        shell: 'bash',
       };
       const saved = await request(service, 'POST', '/config', {
         directory: workspace,
         hosts: { version: 1, hosts: { mob: { ssh: 'u@h' } } },
         project,
-        revision: documents.revision,
       });
       assert.equal(saved.status, 200);
       assert.equal(saved.body.ok, true);
       assert.equal(saved.body.result.project.name, 'service-test');
       assert.equal(fs.existsSync(path.join(service.configDir, 'hosts.json')), true);
       assert.equal(fs.existsSync(path.join(workspace, 'fleet.json')), false);
+
+      const edited = await request(service, 'GET', `/config?directory=${encodeURIComponent(workspace)}`);
+      assert.equal(edited.status, 200);
+      assert.equal(edited.body.result.project.name, 'service-test');
 
       const invalid = await request(service, 'POST', '/config', {
         directory: workspace,

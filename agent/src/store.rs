@@ -175,7 +175,11 @@ impl Drop for StoreLock {
 /// Shared store lock held for the whole lifetime of a sync transaction: GC cannot delete blobs
 /// that a live transaction references while it is still publishing.
 pub fn lock_shared(state: &Path) -> Result<StoreLock, String> {
-    fs::create_dir_all(state).map_err(io_message)?;
+    if !state.is_dir() {
+        // Never recreate a state directory that a workspace.remove has staged. Opening the lock
+        // file below would otherwise create the parent path.
+        return Err("WORKSPACE_UNMANAGED workspace state is gone".into());
+    }
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -217,6 +221,11 @@ pub fn pin(state: &Path, manifest_digest: &str, ttl_ms: u64) -> Result<Pin, Stri
         ));
     }
     let _registry = crate::workspace::registry_lock()?;
+    if !state.join("state.json").exists() {
+        // The workspace was removed after the store lock was taken. Do not write its state
+        // directory back into existence.
+        return Err("WORKSPACE_UNMANAGED workspace state is gone".into());
+    }
     let directory = pin_dir(state);
     fs::create_dir_all(&directory).map_err(io_message)?;
     let now = now_ms();
@@ -457,13 +466,29 @@ fn is_old_enough(metadata: &fs::Metadata, now: u64, min_age_ms: u64) -> bool {
 }
 
 pub fn gc(state: &Path, dry_run: bool, min_age_ms: Option<u64>) -> Result<GcReport, String> {
-    fs::create_dir_all(state).map_err(io_message)?;
-    let lock = OpenOptions::new()
+    let skipped = |reason: &str| GcReport {
+        deleted_blobs: 0,
+        deleted_bytes: 0,
+        deleted_manifests: 0,
+        skipped: true,
+        reason: Some(reason.into()),
+    };
+    if !state.is_dir() {
+        // Never recreate a removed workspace's state directory just to run GC.
+        return Ok(skipped("workspace state is gone"));
+    }
+    let lock = match OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(state.join("store.lock"))
-        .map_err(io_message)?;
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(skipped("workspace state is gone"))
+        }
+        Err(error) => return Err(io_message(error)),
+    };
     let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result != 0 {
         return Ok(GcReport {
@@ -479,6 +504,9 @@ pub fn gc(state: &Path, dry_run: bool, min_age_ms: Option<u64>) -> Result<GcRepo
     let now = now_ms();
     let references = {
         let _registry = crate::workspace::registry_lock()?;
+        if !state.join("state.json").exists() {
+            return Ok(skipped("workspace state is gone"));
+        }
         collect_pins(state, dry_run);
         collect(state)
     };
@@ -586,7 +614,23 @@ mod tests {
             std::env::temp_dir().join(format!("fleet-agent-store-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        // `pin` and `gc` take the workspace registry lock; keep it out of the real state root.
+        // `pin` and `gc` take the workspace registry lock and require a registered workspace;
+        // keep both the lock and the registration out of the real state root.
+        fs::write(
+            base.join("state.json"),
+            serde_json::to_string(&crate::workspace::WorkspaceState {
+                root: "/tmp/store-test-replica".into(),
+                generation: 0,
+                manifest_digest: crate::model::Manifest::empty().digest,
+                policy_digest: None,
+                origin: crate::workspace::Origin::Adopted,
+                ownership: None,
+                policy: None,
+                root_identity: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let guard = crate::workspace::set_test_state_root(base.clone());
         (base, guard)
     }
@@ -750,6 +794,18 @@ mod tests {
         assert!(report.reason.is_some());
         drop(shared);
         assert!(!gc(&state, false, Some(0)).unwrap().skipped);
+    }
+
+    #[test]
+    fn store_writes_do_not_recreate_a_removed_state_directory() {
+        let (state, _guard) = temp("store-removed");
+        fs::remove_dir_all(&state).unwrap();
+        let error = pin(&state, &format!("sha256:{}", "0".repeat(64)), 60_000).unwrap_err();
+        assert!(error.starts_with("WORKSPACE_UNMANAGED"), "{error}");
+        assert!(!state.exists());
+        let report = gc(&state, false, Some(0)).unwrap();
+        assert!(report.skipped);
+        assert!(!state.exists());
     }
 
     #[test]

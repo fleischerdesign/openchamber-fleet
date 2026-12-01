@@ -16,6 +16,7 @@ import {
   loadConfigDocuments,
   loadDefaults,
   loadHostsOnlyConfig,
+  loadHostRegistry,
   loadSessionConfig,
   saveConfigDocuments,
   saveDefaults,
@@ -163,9 +164,11 @@ describe('split host registry and project configuration', () => {
       () => loadConfig(workspace, { configDir }),
       (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
     );
-    const documents = loadConfigDocuments(workspace, { configDir });
-    assert.equal(documents.project.name, path.basename(workspace).toLowerCase());
-    assert.deepEqual(documents.project.excludes, []);
+    assert.throws(
+      () => loadConfigDocuments(workspace, { configDir }),
+      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+      'the editor view must not invent a project that was never written',
+    );
 
     initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
     const config = loadConfig(workspace, { configDir });
@@ -206,8 +209,11 @@ describe('split host registry and project configuration', () => {
       hosts: { node: { ssh: 'u@h' } },
     }));
 
-    const documents = loadConfigDocuments(first, { configDir });
-    const saved = saveConfigDocuments(first, documents.hosts, documents.project, { configDir });
+    assert.throws(() => loadConfigDocuments(first, { configDir }), /no Fleet project configuration/);
+    const saved = saveConfigDocuments(first, {
+      version: 1,
+      hosts: { node: { ssh: 'u@h' } },
+    }, projectDraft(), { configDir });
     assert.equal(saved.project.scope, 'checkout');
 
     const left = loadConfig(first, { configDir });
@@ -534,6 +540,51 @@ describe('split host registry and project configuration', () => {
     assert.equal(forced.hosts.hosts.mob.ssh, 'u@other');
   });
 
+  test('init refuses to change an existing project identity without --force', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'identity-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'identity-config-'));
+    initProjectConfig(workspace, {
+      alias: 'mob',
+      ssh: 'u@h',
+      name: 'first',
+      scope: 'checkout',
+      configDir,
+    });
+
+    // Adding and selecting hosts keeps working without --force.
+    initProjectConfig(workspace, { alias: 'gpu', ssh: 'u@gpu', configDir });
+    assert.equal(loadConfigDocuments(workspace, { configDir }).project.name, 'first');
+    assert.deepEqual(loadHostRegistry(path.join(configDir, 'hosts.json')).hosts.gpu.ssh, 'u@gpu');
+
+    assert.throws(
+      () => initProjectConfig(workspace, { alias: 'mob', ssh: 'u@h', name: 'second', configDir }),
+      (error) => error.code === 'config-invalid' && /--force/.test(error.details?.hint ?? ''),
+    );
+    assert.throws(
+      () => initProjectConfig(workspace, { alias: 'mob', ssh: 'u@h', scope: 'name', configDir }),
+      (error) => error.code === 'config-invalid' && /--force/.test(error.details?.hint ?? ''),
+    );
+
+    const forced = initProjectConfig(workspace, {
+      alias: 'mob',
+      ssh: 'u@h',
+      name: 'second',
+      scope: 'name',
+      configDir,
+      force: true,
+    });
+    assert.equal(forced.project.name, 'second');
+    assert.equal(forced.project.scope, 'name');
+    // Repeating the now-recorded identity needs no force.
+    initProjectConfig(workspace, {
+      alias: 'mob',
+      ssh: 'u@h',
+      name: 'second',
+      scope: 'name',
+      configDir,
+    });
+  });
+
   test('save rejects an invalid exclude instead of writing a broken project', () => {
     const workspace = fs.mkdtempSync(path.join(tmp, 'invalid-exclude-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'invalid-exclude-config-'));
@@ -668,16 +719,17 @@ describe('split host registry and project configuration', () => {
     assert.deepEqual(Object.keys(loadConfig(first, { configDir }).hosts), ['work']);
   });
 
-  test('an editor view keeps the host registry for a new project', () => {
+  test('an editor view reports a missing project instead of inventing one', () => {
     const first = fs.mkdtempSync(path.join(tmp, 'editor-first-'));
     const second = fs.mkdtempSync(path.join(tmp, 'editor-second-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'editor-config-'));
     initProjectConfig(first, { alias: 'mob', ssh: 'u@h', name: 'first', configDir });
 
-    const documents = loadConfigDocuments(second, { configDir });
-    assert.deepEqual(Object.keys(documents.hosts.hosts), ['mob']);
-    assert.equal(documents.project.hosts, undefined);
-    assert.equal(documents.legacy, false);
+    assert.throws(
+      () => loadConfigDocuments(second, { configDir }),
+      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+    );
+    assert.deepEqual(Object.keys(loadHostsOnlyConfig(second, { configDir }).hosts), ['mob']);
   });
 
   test('an editor view still shows a project whose registry is missing', () => {
@@ -710,15 +762,16 @@ describe('split host registry and project configuration', () => {
   test('documents default cleanly and round-trip through save', () => {
     const workspace = fs.mkdtempSync(path.join(tmp, 'docs-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'docs-config-'));
-    const empty = loadConfigDocuments(workspace, { configDir });
-    assert.equal(empty.project.hosts, undefined);
-    assert.equal(empty.hosts.hosts && Object.keys(empty.hosts.hosts).length, 0);
+    assert.throws(
+      () => loadConfigDocuments(workspace, { configDir }),
+      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+    );
 
     const saved = saveConfigDocuments(workspace, {
       version: 1,
       hosts: { build: { ssh: 'u@h' } },
     }, {
-      ...empty.project,
+      ...projectDraft(),
       hosts: ['build'],
       excludes: ['.direnv/'],
     }, { configDir });

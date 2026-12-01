@@ -113,12 +113,22 @@ same fields plus per-replica state and any retained cause. The call is read-only
 state, lock file or replica.
 
 `fleet workspaces remove <workspaceId> --host <alias>` first requests a dry run and prints the plan:
-the state directory, replica 0's root and every derived replica root. The root is looked up from
-the list result; the command takes only the id. Nothing is deleted until the same command is run
+the state directory, replica 0's root and every derived replica root, whether the root is kept and
+why (`rootIdentity`), and every retained replica with its reason. The root is looked up from the
+list result; the command takes only the id. Nothing is deleted until the same command is run
 with `--yes`. `--yes` is the only execution switch; there is no `--dry-run` flag. The plan refuses
 a root mismatch, a held claim or an unfinished journal. Derived replicas and the state directory
 are deleted; replica 0's tree is deleted only when Fleet created it, and kept for an adopted root
-or scratch. A second remove reports `removed:false` and succeeds.
+or scratch. A derived root is deleted only with the same proof idle eviction requires: loadable
+state and manifest, `origin:created`, a recorded birth time and a matching real directory. A second
+remove reports `removed:false` and succeeds. `fleet init` after a legacy `fleet.json` migration no
+longer excludes `.git` or `.direnv/` by default; list those excludes explicitly in the project
+configuration if the remote tree needs them.
+
+The dry run is advisory. `--yes` asks the agent to plan and execute again, and the agent's execution
+plan is authoritative: a change since the dry run is refused or reported by the agent, not silently
+applied to the stale plan. `--json` prints the same plan fields; an unknown id prints
+`removed:false, reason:"unknown"` as JSON.
 
 ## Garbage collection
 

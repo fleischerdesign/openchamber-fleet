@@ -1,5 +1,6 @@
-import { connectHost, HostRequestError } from '@openchamber/sdk';
+import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import { PanelRequestError, panelLoadNotice } from '../../../src/panel-notice.js';
 
 interface HostEntry {
   ssh: string;
@@ -101,9 +102,12 @@ async function loadDocuments(directory: string): Promise<ConfigDocuments> {
     path: `/config?directory=${encodeURIComponent(directory)}`,
     body: '',
   });
-  const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { message?: string }; result?: ConfigDocuments };
+  const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { code?: string; message?: string }; result?: ConfigDocuments };
   if (response.status < 200 || response.status >= 300 || parsed.ok === false || !parsed.result) {
-    throw new Error(parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`);
+    throw new PanelRequestError(
+      parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`,
+      parsed.error?.code,
+    );
   }
   return parsed.result;
 }
@@ -282,8 +286,9 @@ async function load(): Promise<void> {
     hostsConfig.value = draft?.hosts ?? '';
     projectConfig.value = draft?.project ?? '';
     hostsView.replaceChildren();
-    if (error instanceof HostRequestError && /not found/i.test(error.message)) {
-      showNotice('No Fleet project yet. Run `fleet init` in the project, then reload.', 'warning');
+    const notice = panelLoadNotice(error);
+    if (notice) {
+      showNotice(notice.message, notice.tone);
     } else {
       showNotice(error instanceof Error ? error.message : String(error), 'error');
     }

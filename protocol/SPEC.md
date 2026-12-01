@@ -402,8 +402,9 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 
 ### 6.4 Workspace administration
 
-`workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim or
-lock, creates no directory or lock file and never materializes a replica. Each entry is
+`workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim
+and holds no lock beyond a momentary shared probe of each replica's claim lock file; it creates no
+directory or lock file and never materializes a replica. Each entry is
 `{workspaceId, root, kind:"managed"|"scratch", origin, generation, manifestDigest, state,
 replicas:[{replicaId, root, state, origin, generation, manifestDigest}], retained?, error?}`.
 Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch entry has
@@ -411,7 +412,12 @@ Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch
 `RETAINED` (a human cause is also in `retained`), `UNMANAGED` (scratch), or `UNREADABLE` with an
 `error` for a state directory that looks registered but cannot be read. A corrupt entry is one
 `UNREADABLE` row, not a failed list. `includeRetained` defaults to true; false omits entries whose
-state is `RETAINED`.
+state is `RETAINED`. A name that starts with `.` or ends with `.managed-legacy` is Fleet-internal
+(a crash tombstone, the registry lock, or the managed-scratch conversion backup); it is never
+listed as a workspace and never blocks a root reservation. An unreadable `scratch.json` is
+reported as one `UNREADABLE` row but is skipped by the root-conflict checks: scratch does not
+prove ownership, so it must not block an unrelated open. An unreadable `state.json` still blocks,
+because ownership cannot be proven without it.
 
 `workspace.remove {workspaceId, root, dryRun?}` → `{workspaceId, dryRun, removed, rootKept,
 stateDir, replicas:[{replicaId, root, state, reason?}], retained?, rootIdentity?, deletedBytes?,
@@ -429,10 +435,12 @@ Replica 0's tree is deleted only when the committed `origin` is `created` **and*
 replaced or absent identity keeps the root and sets `rootKept:true` plus
 `rootIdentity:"unverifiable"|"replaced"|"missing"`; a symlink or non-directory is never followed or
 deleted. A derived replica root is deleted only when its state loads, its recorded root is the
-expected `<root>.fleet/replicas/<k>`, its origin is `created`, and its recorded identity compares
-`Same`/`Renumbered` (an absent identity is accepted only for a created derived root). A root that
-fails these checks, or whose state is missing/unreadable, is retained and listed with its cause; its
-state entry is still removed with the workspace, leaving the root as an explicit orphan. Derived
+expected `<root>.fleet/replicas/<k>`, and it passes exactly the idle-eviction proof: loadable
+`state.json` and `manifest.json`, `origin:"created"`, a recorded birth time and a real directory
+whose identity compares `Same`/`Renumbered`. A root that fails these checks is retained with
+`reason:"not-owned"` or `reason:"weak-root-identity"` (plus `state-missing`, `state-unreadable` or
+`root-mismatch` when the state itself is missing, unreadable or names another path); its state
+entry is still removed with the workspace, leaving the root as an explicit orphan. Derived
 replicas and state entries are staged, not deleted by their original paths.
 
 Under the registry lock, after the claim/journal recheck, every doomed path is renamed on the same
@@ -441,9 +449,21 @@ state to `<stateRoot>/<workspaceId>/replicas/.trash-<k>-<stamp>`, a created repl
 `<root>.fleet/trash/0-<stamp>` (the `<root>.fleet` directory is a sibling, created before the move),
 and the workspace state directory to `<stateRoot>/.remove-<workspaceId>-<stamp>`. If any rename
 fails, completed renames are rolled back in reverse order and the call fails without deleting
-anything. Existing `.fleet/trash` and `replicas/.trash-*` leftovers are collected and deleted with the plan. Deletion of the tombstones happens outside the lock. An unknown id succeeds with
-`removed:false` and `reason:"unknown"`; a second remove is therefore a no-op. A partial deletion
-reports `remains` rather than claiming success for paths that are still present.
+anything. Fleet leftovers are collected under the lock whether or not a root is being deleted:
+old `.remove-<workspaceId>-*` tombstones for this id, every entry under a real
+`<root>.fleet/trash`, and every `<state>/replicas/.trash-*`. They are deleted with the staged
+paths outside the lock. The state directory and its registration are rechecked while the lock is
+held immediately before staging; if either disappeared (a concurrent remove won) the call returns
+`removed:false` with `reason:"unknown"` and deletes nothing. Deletion of the tombstones happens
+outside the lock. An unknown id succeeds with `removed:false` and `reason:"unknown"`; a remove of
+such an id also collects any crashed `.remove-<id>-*` tombstone, so a failed delete heals on the
+next call. A second remove is therefore a no-op. A partial deletion reports `remains` rather than
+claiming success for paths that are still present.
+
+A workspace object is bound to its registration. A cached object whose `state.json` is gone or
+names another root is `WORKSPACE_UNMANAGED`; policy, claim, lease and metadata writes recheck that
+under the registry lock before writing and never recreate a removed state directory. Advisory
+idleness metadata is skipped silently when the registration is gone.
 
 ## 7. Synchronization
 

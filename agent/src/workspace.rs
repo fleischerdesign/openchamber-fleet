@@ -669,6 +669,13 @@ pub fn registry_lock() -> Result<File, String> {
     Ok(file)
 }
 
+/// A name Fleet itself uses in the state root: crash tombstones (`.remove-*`), the registry lock
+/// file and the `.managed-legacy` conversion backup. Such an entry is never a registered
+/// workspace, even when it still holds a `state.json` or `manifest.json`.
+pub fn is_internal_state_name(name: &str) -> bool {
+    name.starts_with('.') || name.ends_with(".managed-legacy")
+}
+
 fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
     let base = state_root();
     let entries = match fs::read_dir(&base) {
@@ -685,7 +692,7 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             format!("WORKSPACE_ROOT_CONFLICT cannot read the workspace registry: {error}")
         })?;
         let other = entry.file_name().to_string_lossy().to_string();
-        if other == id || !entry.path().is_dir() {
+        if other == id || is_internal_state_name(&other) || !entry.path().is_dir() {
             continue;
         }
         let state_file = entry.path().join("state.json");
@@ -705,18 +712,14 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             })?;
             value.root
         } else if scratch_file.exists() {
-            let text = fs::read_to_string(&scratch_file).map_err(|error| {
-                format!(
-                    "WORKSPACE_ROOT_CONFLICT cannot verify scratch workspace {other} at {}: {error}",
-                    scratch_file.display()
-                )
-            })?;
-            let value = serde_json::from_str::<ScratchState>(&text).map_err(|error| {
-                format!(
-                    "WORKSPACE_ROOT_CONFLICT scratch workspace {other} has a corrupt scratch file {}: {error}",
-                    scratch_file.display()
-                )
-            })?;
+            // Scratch is unmanaged bookkeeping: an unreadable file cannot prove ownership of a
+            // root, and it must not block opening an unrelated root. A state.json still blocks.
+            let Ok(text) = fs::read_to_string(&scratch_file) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<ScratchState>(&text) else {
+                continue;
+            };
             value.root
         } else {
             continue;
@@ -811,26 +814,38 @@ pub fn assert_replica_root_available(
             format!("WORKSPACE_ROOT_CONFLICT cannot read the workspace registry: {error}")
         })?;
         let other = entry.file_name().to_string_lossy().to_string();
-        if other == id || !entry.path().is_dir() {
+        if other == id || is_internal_state_name(&other) || !entry.path().is_dir() {
             continue;
         }
         let state_file = entry.path().join("state.json");
-        if !state_file.exists() {
+        let scratch_file = entry.path().join("scratch.json");
+        let other_root = if state_file.exists() {
+            let text = fs::read_to_string(&state_file).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT cannot verify workspace {other} at {}: {error}",
+                    state_file.display()
+                )
+            })?;
+            let value = serde_json::from_str::<WorkspaceState>(&text).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT workspace {other} has a corrupt state file {}: {error}",
+                    state_file.display()
+                )
+            })?;
+            canonicalize_lenient(Path::new(&value.root))?
+        } else if scratch_file.exists() {
+            // An unreadable scratch entry cannot prove ownership; it must not block a replica for
+            // another workspace. A readable entry still claims its root and `.fleet`.
+            let Ok(text) = fs::read_to_string(&scratch_file) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<ScratchState>(&text) else {
+                continue;
+            };
+            canonicalize_lenient(Path::new(&value.root))?
+        } else {
             continue;
-        }
-        let text = fs::read_to_string(&state_file).map_err(|error| {
-            format!(
-                "WORKSPACE_ROOT_CONFLICT cannot verify workspace {other} at {}: {error}",
-                state_file.display()
-            )
-        })?;
-        let value = serde_json::from_str::<WorkspaceState>(&text).map_err(|error| {
-            format!(
-                "WORKSPACE_ROOT_CONFLICT workspace {other} has a corrupt state file {}: {error}",
-                state_file.display()
-            )
-        })?;
-        let other_root = canonicalize_lenient(Path::new(&value.root))?;
+        };
         let other_fleet = fleet_dir(&other_root);
         if replica_root == other_root
             || replica_root.starts_with(&other_root)
@@ -939,6 +954,52 @@ pub(crate) fn reload_workspace_unlocked(workspace: &mut Workspace) -> Result<(),
     let stale = recovery_for(&workspace.state, &workspace.state.join("lease.lock"));
     workspace.recovery = if stale { Some("applying".into()) } else { None };
     workspace.state_label = if stale { "RECOVERY" } else { "READY" };
+    Ok(())
+}
+
+/// The workspace state directory that owns a replica state directory. Replica 0's state *is* the
+/// workspace state directory; a derived replica lives under `<workspaceState>/replicas/<id>`.
+pub fn workspace_state_dir(state: &Path) -> PathBuf {
+    let Some(parent) = state.parent() else {
+        return state.to_path_buf();
+    };
+    if parent
+        .file_name()
+        .map(|name| name == REPLICA_STATE_DIR)
+        .unwrap_or(false)
+    {
+        return parent
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| state.to_path_buf());
+    }
+    state.to_path_buf()
+}
+
+/// A workspace object may be used only while its registration still exists. A removed workspace
+/// that is still cached by a session must never write its state directory back into existence.
+pub fn assert_registered(workspace: &Workspace) -> Result<(), String> {
+    let state_file = workspace.state.join("state.json");
+    let text = match fs::read_to_string(&state_file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "WORKSPACE_UNMANAGED workspace {} is no longer registered",
+                workspace.id
+            ))
+        }
+        Err(error) => return Err(io_message(error)),
+    };
+    let value: WorkspaceState = serde_json::from_str(&text)
+        .map_err(|error| format!("STORE_CORRUPT workspace state is corrupt: {error}"))?;
+    if !same_root(&value.root, &workspace.root) {
+        return Err(format!(
+            "WORKSPACE_UNMANAGED workspace {} is registered at {} not {}",
+            workspace.id,
+            value.root,
+            workspace.root.display()
+        ));
+    }
     Ok(())
 }
 

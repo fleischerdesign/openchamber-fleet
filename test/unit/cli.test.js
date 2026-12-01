@@ -544,4 +544,42 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.equal(fs.existsSync(stateDirEntry), false);
     assert.equal(fs.existsSync(remoteRoot), false);
   });
+
+  test('lists and removes with only a host registry', { timeout: 60_000 }, () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'admin-hosts-only-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { local: { ssh: 'u@local', port: 22 } },
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      FLEET_AGENT_BIN: agentBinary,
+      FLEET_AGENT_STATE_DIR: stateDir,
+      FLEET_SSH_PATH: wrapper,
+    };
+
+    const listed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'list', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(JSON.parse(listed.stdout), { workspaces: [] });
+
+    const unknown = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'ghost', '--host', 'local', '--json', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(unknown.status, 0, unknown.stderr);
+    const parsed = JSON.parse(unknown.stdout);
+    assert.equal(parsed.workspaceId, 'ghost');
+    assert.equal(parsed.removed, false);
+    assert.equal(parsed.reason, 'unknown');
+  });
 });

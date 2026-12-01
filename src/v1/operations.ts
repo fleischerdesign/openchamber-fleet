@@ -232,8 +232,12 @@ export interface AdminWorkspaceRemove {
   readonly dryRun: boolean;
   readonly removed: boolean;
   readonly rootKept?: boolean;
+  /** Why a created replica-0 root was kept: `unverifiable`, `replaced` or `missing`. */
+  readonly rootIdentity?: string;
   readonly stateDir?: string;
-  readonly replicas?: readonly { replicaId: number; root: string; state: string }[];
+  readonly replicas?: readonly { replicaId: number; root: string; state: string; reason?: string }[];
+  /** Derived roots kept as explicit orphans, with the reason removal refused to delete them. */
+  readonly retained?: readonly { replicaId: number; root: string; reason: string }[];
   readonly deletedBytes?: number;
   readonly reason?: string;
   readonly remains?: readonly { path: string; error: string }[];
