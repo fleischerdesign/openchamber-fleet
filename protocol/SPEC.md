@@ -290,7 +290,9 @@ never created as an empty fallback. When every existing replica is held the erro
   operation's lifetime (an upload holds it until `stream.end` or failure; a read until its producer
   has spooled the file). While an exclusive claim is held the operation is `WORKSPACE_BUSY` with
   `data:{replicaId}`; while a transfer or artifact read holds the shared lock, a claim cannot take
-  that replica and selection moves on. A scratch transfer keeps the shared `scratch.lock` instead.
+  that replica and selection moves on. The `workspace.remove` guard probes the same file
+  exclusively, so a shared transfer or artifact holder also makes removal `WORKSPACE_BUSY`. A
+  scratch transfer keeps the shared `scratch.lock` instead.
 - A claim covers sync and execution together. `replica.release {claimId}` is idempotent
   (`{released:false}` when unknown). Connection close and `session.shutdown` release every claim.
   Release is refused as `WORKSPACE_BUSY` while that claim owns a transaction or a running job.
@@ -494,7 +496,8 @@ refuses with:
 - `PLAN_STALE` when `expectUnknown` is true but a registration for the id exists;
 - `ROOT_MISMATCH` when an explicit root does not name the stored root;
 - `WORKSPACE_BUSY` with `data:{holders:[{replicaId,lock,claim?}]}` when replica 0's `lease.lock`
-  or any derived `claim.lock` is held;
+  or any derived `claim.lock` is held, including shared by a running managed transfer or artifact
+  read; the guard probes the lock exclusively, never with the read-only shared probe;
 - `RECOVERY_REQUIRED` with `data:{cause:[{replicaId,state,root}]}` when replica 0 or a derived
   replica has a journal; move the journal and state directory aside deliberately per §7.7.
 
@@ -627,10 +630,7 @@ Policy per transaction (protocol 1.3, excludes only):
 - `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
   repair and publication. An excluded desired entry is never written; a local file at that path is
   left untouched and is never repaired or captured at a point of use. The sweep never enters an
-  excluded directory. In a root recorded as `origin:"created"`, Fleet's own `.fleet-tmp-*` write
-  leftovers are swept from non-excluded directories (§7.3); in an `adopted` root such a path is an
-  ordinary foreign path and a delete needs the grant. `.fleet-probe-*` is left alone because a live
-  probe may own it.
+  excluded directory.
 - `preserve` and `deleteManaged` were removed with the clean break. A request that carries them, or
   the removed `leaseId`/`contract` on a method that used to take it, is `INVALID_REQUEST`; a
   pre-0.13 state file that still contains them is ignored when it loads.
@@ -708,15 +708,6 @@ over (`overwrite`), sorted by the byte order of path. Its canonical digest is SH
 it is recorded in the journal's `pre` and is not part of the digest or sent to the controller;
 `foreign` list items are `{path,type,action}`. The replica root identity is separate: it is
 recorded in `state.json` as `rootIdentity` and appears in `ROOT_MISMATCH` diagnostics.
-
-In a root recorded as `origin:"created"`, a direct child of a non-excluded directory whose name
-starts with `.fleet-tmp-` is not foreign. It is Fleet's own write leftover: the apply unlinks a file
-or symlink and removes an empty directory, deepest-first, never following a symlink and never
-entering an excluded subtree. These cleanup paths need no grant, are journaled with the plan, and
-never change the generation or the manifest; a failed removal is reported in `sweepSkipped`
-(`changed`, `enotempty`, `eacces`) and never aborts the apply. In an `adopted` root the name gives
-no ownership: such a path is an ordinary foreign path, appears in the ownership set and its digest,
-and deleting it needs the grant. `.fleet-probe-*` is never collected.
 
 Only a path the apply can actually remove is scheduled. A non-excluded foreign directory is
 deletable exactly when it is not in M_new and no excluded, aliased, mounted or still managed path
@@ -844,8 +835,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    last committed manifest. `needed` includes every file entry in the desired manifest whose blob
    is absent from the store, including unchanged entries: this is how an adopted or legacy tree
    completes its store. A controller MUST upload `needed` even when `changes` is zero. The
-   `planDigest` covers `changes` and the ownership set; a created root's `.fleet-tmp-*` cleanup is
-   neither and is re-read at commit. In an adopted root the same name is part of the ownership set. The scan also derives `transitions`: a
+   `planDigest` covers `changes` and the ownership set. The scan also derives `transitions`: a
    desired path whose disk type differs. They are reported as `transitions` (count); they are
    planned work applied by the same delete pass, not a refusal, and are not part of `changes` or
    the foreign digest. A managed path that became a user file or directory is such a transition
@@ -887,7 +877,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    writing the `applying` record; any difference is `PLAN_MISMATCH` while the journal is still
    `planned` and abortable. The `applying` record also
    carries `pre`: the object identity of every path a change, transition or ownership entry names,
-   sorted by path bytes, and the cleanup list recorded at commit. Ownership paths copy the plan entry; other paths take one commit-time
+   sorted by path bytes. Ownership paths copy the plan entry; other paths take one commit-time
    `lstat`; a path with no entry was absent at commit. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`; the
    transaction stays `planned` and the full list is available through
    `sync.planPage kind:"foreign"`. A replaced overwrite target is refused, never overwritten.
@@ -1172,15 +1162,13 @@ committed under that claim), the agent lstats every managed path and compares it
 A mismatch is drift: the path is repaired from the store as the apply engine does. A missing blob
 for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A missing
 managed path is recorded as missing. The `exec.start` response reports the number of restored paths
-as `repaired` and any retained or failed sweep paths as `sweepSkipped`. A missing or stale baseline is compared against the committed
+as `repaired` and any retained or failed sweep paths as `sweepSkipped`. A missing or stale baseline
+is compared against the committed
 manifest (missing paths, types, sizes, modes and link targets) and every regular file is hashed
 against its entry digest; real drift is repaired from the store, and only then is a new baseline
 written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
 A corrupt stat cache is derived-data corruption and rebuilds exactly like a missing one; corrupt
-`state.json`, `manifest.json` or `journal.json` remains `STORE_CORRUPT`. In a created root the same
-point-of-use establish pass removes Fleet's `.fleet-tmp-*` leftovers from non-excluded directories
-without changing the generation or the manifest; in an adopted root such a path is foreign and the
-grant requirement applies. `claim`
+`state.json`, `manifest.json` or `journal.json` remains `STORE_CORRUPT`. `claim`
 verifies only when `verify:true`; the point of use always verifies so a sync that follows does not
 pay twice.
 
@@ -1191,8 +1179,9 @@ cwd?, env?, timeoutMs?, output?}` → `{jobId, state, stdoutStream, stderrStream
 repaired, sweepSkipped?}`.
 
 - `repaired` is the number of drifted managed paths restored by the verify/establish pass at this
-  start; it is always present and `0` when the replica was clean. `sweepSkipped` is present only
-  when non-empty and reports the same retained or failed sweep entries as `sync.commit`.
+  start, including a desired directory the apply engine recreated; it is always present and `0`
+  when the replica was clean. `sweepSkipped` is present only when non-empty and reports the same
+  retained or failed sweep entries as `sync.commit`.
 - `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
 - With `claimId`, the agent requires the claim, no journal, a manifest matching
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching

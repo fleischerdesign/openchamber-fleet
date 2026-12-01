@@ -570,6 +570,29 @@ pub fn claim_is_free(lock: &Path) -> bool {
     }
 }
 
+/// Whether an existing claim file is held by any holder, exclusive or shared. A missing file is
+/// free; the probe never creates it. Used by the admin removal guard, where a running managed
+/// transfer or artifact read holds the file shared and must block removal. Pool selection keeps
+/// the non-blocking shared probe in `claim_is_free`.
+pub fn claim_is_held(lock: &Path) -> bool {
+    if !lock.exists() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock) else {
+        // A file we cannot open is not safe to delete under; report it as held.
+        return true;
+    };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        true
+    }
+}
+
 /// S7: a journal alone never means RECOVERY. A journal with a free claim is stale (STALE); a
 /// journal with a held claim is a live sync (SYNCING).
 pub fn recovery_for(state: &Path, claim_lock: &Path) -> bool {

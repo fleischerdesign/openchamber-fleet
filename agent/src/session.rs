@@ -1459,23 +1459,18 @@ impl Session {
             {
                 // A no-op is only allowed when no foreign path is waiting for a sweep. Otherwise
                 // the transaction path plans and commits the sweep (and can ask for a grant).
-                let scan = match sync::ownership_scan(&replica, &policy) {
-                    Ok(scan) => scan,
+                let ownership_clean = match sync::ownership_scan(&replica, &policy) {
+                    Ok(scan) => scan.entries.is_empty(),
                     Err(error) => return Action::Reply(sync_error_response(&request.id, error)),
                 };
-                if scan.entries.is_empty() {
+                if ownership_clean {
                     let filtered = match sync::filtered_manifest(&replica, &policy) {
                         Ok(manifest) => manifest,
                         Err(error) => return Action::Reply(error_response(&request.id, &error)),
                     };
-                    if let Err(error) = sync::establish_verify_only(
-                        &mut replica,
-                        &policy,
-                        &[],
-                        &[],
-                        &filtered,
-                        &scan.cleanup,
-                    ) {
+                    if let Err(error) =
+                        sync::establish_verify_only(&mut replica, &policy, &[], &[], &filtered)
+                    {
                         if verify_only && error.code == "BLOB_MISSING" {
                             return Action::Reply(rpc::error(
                                 &request.id,
@@ -1712,7 +1707,6 @@ impl Session {
             ownership_required: false,
             ownership_grant: None,
             retained: Vec::new(),
-            cleanup: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
             metrics: None,
@@ -3886,6 +3880,66 @@ mod tests {
         )
     }
 
+    fn commit_entries(
+        session: &mut Session,
+        workspace_id: &str,
+        claim_id: &str,
+        base_generation: u64,
+        entries: Value,
+        blobs: &[(String, Vec<u8>)],
+    ) -> (u64, String) {
+        let begin = call(
+            session,
+            json!({"jsonrpc":"2.0","id":"be","method":"sync.begin","params":{
+                "workspaceId":workspace_id,"claimId":claim_id,
+                "baseGeneration":base_generation,"policy":{"excludes":[]},
+                "matcherDigest":empty_matcher()}}),
+        );
+        let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+        assert_eq!(begin["result"]["mode"], "entries", "{begin}");
+        call(
+            session,
+            json!({"jsonrpc":"2.0","id":"ee","method":"sync.entries","params":{
+                "txnId":txn,"entries":entries}}),
+        );
+        let plan = call(
+            session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"sync.plan","params":{"txnId":txn}}),
+        );
+        let plan_digest = plan["result"]["planDigest"].as_str().unwrap().to_string();
+        for (digest, content) in blobs {
+            let put = call(
+                session,
+                json!({"jsonrpc":"2.0","id":"bu","method":"blob.put","params":{
+                    "txnId":txn,"digest":digest,"size":content.len()}}),
+            );
+            let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+            let mut frame_bytes = Vec::new();
+            frame_bytes.extend_from_slice(&stream.to_be_bytes());
+            frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+            frame_bytes.extend_from_slice(content);
+            assert!(session.handle_data(&frame_bytes).is_none());
+            call(
+                session,
+                json!({"jsonrpc":"2.0","id":"bs","method":"stream.end","params":{
+                    "streamId":stream}}),
+            );
+        }
+        let commit = call(
+            session,
+            json!({"jsonrpc":"2.0","id":"ce","method":"sync.commit","params":{
+                "txnId":txn,"claimId":claim_id,"planDigest":plan_digest}}),
+        );
+        assert!(commit.get("result").is_some(), "{commit}");
+        (
+            commit["result"]["generation"].as_u64().unwrap(),
+            commit["result"]["manifestDigest"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    }
+
     #[test]
     fn a_commit_records_advisory_growth_and_capacity() {
         let (root, state, _guard) = pool_workspace("growth");
@@ -5275,8 +5329,8 @@ mod tests {
                 "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
                 "maxReplicas":1}}),
         );
-        assert!(
-            claim.get("error").is_some(),
+        assert_eq!(
+            claim["error"]["code"], "REPLICA_POOL_EXHAUSTED",
             "a transfer's shared claim must make replica.claim fail: {claim}"
         );
 
@@ -5316,6 +5370,120 @@ mod tests {
             &mut session,
             json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
         );
+    }
+
+    #[test]
+    fn a_managed_upload_holds_the_shared_claim_until_stream_end() {
+        let (root, _state, _env) = pool_workspace("upload-claim-hold");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"upload-claim-hold","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let content = b"payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"upload-claim-hold","path":"upload.txt","size":content.len(),
+                "digest":digest,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+        let mut frame_bytes = Vec::new();
+        frame_bytes.extend_from_slice(&stream.to_be_bytes());
+        frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+        frame_bytes.extend_from_slice(content);
+        assert!(session.handle_data(&frame_bytes).is_none());
+
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"upload-claim-hold","operationId":"racer","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                "maxReplicas":1}}),
+        );
+        assert_eq!(
+            claim["error"]["code"], "REPLICA_POOL_EXHAUSTED",
+            "an open upload's shared claim must make replica.claim fail: {claim}"
+        );
+
+        let end = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"stream.end","params":{"streamId":stream}}),
+        );
+        assert!(end.get("result").is_some(), "{end}");
+        let claimed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                "workspaceId":"upload-claim-hold","operationId":"after","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                "maxReplicas":1}}),
+        );
+        assert!(
+            claimed.get("result").is_some(),
+            "the shared claim was not released at stream.end: {claimed}"
+        );
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap().to_string();
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+    }
+
+    #[test]
+    fn workspace_remove_refuses_an_open_managed_upload() {
+        let (root, _state, _env) = pool_workspace("remove-upload");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"remove-upload","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let content = b"payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"remove-upload","path":"upload.txt","size":content.len(),
+                "digest":digest,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+
+        let busy = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"remove-upload","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(busy["error"]["code"], "WORKSPACE_BUSY", "{busy}");
+        assert!(
+            busy["error"]["data"]["holders"]
+                .as_array()
+                .is_some_and(|holders| !holders.is_empty()),
+            "{busy}"
+        );
+
+        let mut frame_bytes = Vec::new();
+        frame_bytes.extend_from_slice(&stream.to_be_bytes());
+        frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+        frame_bytes.extend_from_slice(content);
+        assert!(session.handle_data(&frame_bytes).is_none());
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"stream.end","params":{"streamId":stream}}),
+        );
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"workspace.remove","params":{
+                "workspaceId":"remove-upload","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(!root.exists());
     }
 
     #[test]
@@ -5964,22 +6132,13 @@ mod tests {
             json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
                 "workspaceId":"exec-sweep","root":root.to_string_lossy()}}),
         );
-        let matcher = crate::model::matcher_digest_for(&["keep/".to_string()]).unwrap();
         let claim = call(
             &mut session,
-            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{"excludes":["keep/"],"matcherDigest":matcher,
+            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{"excludes":[],"matcherDigest":empty_matcher(),
                 "workspaceId":"exec-sweep","operationId":"one","prefer":0,"createDerived":false}}),
         );
         let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
         fs::write(root.join("foreign.txt"), b"foreign").unwrap();
-        fs::create_dir_all(root.join("keep")).unwrap();
-        fs::write(root.join("keep/target.txt"), b"target").unwrap();
-        fs::write(root.join("keep/.fleet-tmp-excluded"), b"keep").unwrap();
-        fs::write(root.join(".fleet-tmp-root"), b"temporary").unwrap();
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("sub/.fleet-tmp-nested"), b"temporary").unwrap();
-        std::os::unix::fs::symlink(root.join("keep/target.txt"), root.join(".fleet-tmp-link"))
-            .unwrap();
         let job = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
@@ -5991,17 +6150,6 @@ mod tests {
         assert!(
             !root.join("foreign.txt").exists(),
             "every claim establishes the invariant before exec"
-        );
-        assert!(!root.join(".fleet-tmp-root").exists());
-        assert!(!root.join("sub/.fleet-tmp-nested").exists());
-        assert!(
-            !root.join(".fleet-tmp-link").exists(),
-            "a temporary symlink was followed instead of unlinked"
-        );
-        assert_eq!(fs::read(root.join("keep/target.txt")).unwrap(), b"target");
-        assert!(
-            root.join("keep/.fleet-tmp-excluded").exists(),
-            "the sweep entered an excluded directory"
         );
         let released = call(
             &mut session,
@@ -6118,6 +6266,83 @@ mod tests {
         call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"r3","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+    }
+
+    #[test]
+    fn exec_start_counts_a_restored_empty_directory() {
+        let (root, _state, _env) = pool_workspace("exec-dir-report");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-dir-report","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        let first_claim = claim_replica_zero(&mut session, "exec-dir-report");
+        let content = b"keep";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let entries = json!([
+            {"path":"empty","type":"dir","mode":"0755","size":0,"mtimeMs":0},
+            {"path":"keep.txt","type":"file","mode":"0644",
+             "size":content.len(),"mtimeMs":0,"digest":digest}
+        ]);
+        let (generation, manifest) = commit_entries(
+            &mut session,
+            "exec-dir-report",
+            &first_claim,
+            0,
+            entries,
+            &[(digest, content.to_vec())],
+        );
+        assert_eq!(generation, 1);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r1","method":"replica.release","params":{"claimId":first_claim}}),
+        );
+
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"exec-dir-report","operationId":"dir","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+
+        // First start: the establish engine recreates the missing committed directory and counts
+        // it. A later start under the same claim takes the verify-only fast path and counts it
+        // there too.
+        for expected in [1, 1] {
+            fs::remove_dir(root.join("empty")).unwrap();
+            let job = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                    "workspaceId":"exec-dir-report","claimId":claim_id,
+                    "expectedManifestDigest":manifest,"argv":["true"]}}),
+            );
+            assert_eq!(job["result"]["repaired"], expected, "{job}");
+            let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+            wait_terminal(&mut session, &job_id);
+            assert!(
+                root.join("empty").is_dir(),
+                "the directory was not restored"
+            );
+        }
+
+        let clean = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x2","method":"exec.start","params":{
+                "workspaceId":"exec-dir-report","claimId":claim_id,"argv":["true"]}}),
+        );
+        assert_eq!(clean["result"]["repaired"], 0, "{clean}");
+        let clean_id = clean["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &clean_id);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"replica.release","params":{"claimId":claim_id}}),
         );
     }
 

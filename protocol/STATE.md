@@ -78,7 +78,9 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - `workspace.remove` defaults to a dry run and accepts an omitted root: a registered workspace
   supplies its stored root. It refuses `WORKSPACE_ROOT_CONFLICT` when `<root>.fleet`, its
   `replicas`/`trash` children, or `<state>/replicas` is a symlink or not a real directory;
-  `ROOT_MISMATCH`, `WORKSPACE_BUSY` with holders, and `RECOVERY_REQUIRED` with journal causes. Replica 0's tree survives for `adopted` and
+  `ROOT_MISMATCH`, `WORKSPACE_BUSY` with holders, and `RECOVERY_REQUIRED` with journal causes. The
+  busy guard probes each claim file exclusively, so a running managed transfer or artifact read
+  (shared holder) blocks removal too. Replica 0's tree survives for `adopted` and
   scratch, and is deleted for `created` only when its recorded identity still compares
   `Same`/`Renumbered`; otherwise it stays and the result names `unverifiable`, `replaced` or
   `missing`. A derived root is deleted only with loadable state and manifest at the expected
@@ -128,14 +130,6 @@ desired path        page type differs from disk -> transition (delete pass), nev
   missing `state.policy` with a changed or absent policy digest is conservative until one commit
   stores the policy.
 - The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
-- A direct `.fleet-tmp-*` child of a non-excluded directory is Fleet-owned cleanup only when the
-  root is recorded as `origin:"created"`: it is never in the ownership digest, needs no grant, and
-  the apply removes a file or symlink (a symlink is unlinked as a link, never followed) and an empty
-  directory deepest-first. Cleanup never enters an excluded subtree and never changes the generation
-  or the manifest; `.fleet-probe-*` is left alone because a live probe may own it. In an `adopted`
-  root the name gives no ownership: the path is an ordinary foreign delete, enters the ownership set
-  and digest, and needs the grant. The cleanup list is recorded at commit and journaled; a failed
-  removal is `sweepSkipped`.
 - Every protocol 1.3 transaction classifies and sweeps; there is no plain or lease contract. A sync
   sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was
   first established under that claim; after that the claim is marked `ever_synced` and later execs
@@ -172,7 +166,7 @@ desired path        page type differs from disk -> transition (delete pass), nev
   path that must end absent (a managed delete or a foreign sweep delete) whose object no longer
   matches `pre` is skipped as `changed`. Unchanged managed paths stay under drift repair.
 - The `applying` record carries `pre`: the object identity of every path named by a change,
-  transition or ownership entry, sorted by path bytes, and the cleanup list recorded at commit. A file or symlink is
+  transition or ownership entry, sorted by path bytes. A file or symlink is
   `(type, dev, ino, birthNs?, size, mtimeNs)`; a directory is `(type, dev, ino, birthNs?)`;
   `other` never matches. ctime, the link count, the mode and atime are never part of it. Ownership
   paths copy the plan entry; every other path takes one commit-time `lstat`. A path with no `pre`

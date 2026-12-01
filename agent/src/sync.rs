@@ -1,9 +1,10 @@
 //! Transactional one-way synchronization: begin → entries → plan → blobs → commit.
 //!
-//! The journal pins intent and identities; the disk supplies the evidence. A journal with a free
-//! claim is `STALE`, with a held claim `SYNCING`, and the next claim resumes it forward from the
-//! step the disk shows completed. Resume never wipes the tree. Protocol 1.3 has one managed sync
-//! contract: every transaction classifies ownership, enforces the grant and sweeps.
+//! The journal pins intent and identities; the disk supplies the evidence. A free journal is
+//! `STALE` (`RECOVERY` for replica 0), a held one is `SYNCING`; a claim discards a journal that
+//! never reached `applying` and resumes an `applying` one forward from the steps the disk shows
+//! completed. Resume never wipes the tree. Protocol 1.3 has one managed sync contract: every
+//! transaction classifies ownership, enforces the grant and sweeps.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -206,10 +207,6 @@ pub struct TxnRecord {
     /// Mount points and similar paths the scan kept and the commit must report.
     #[serde(default)]
     pub retained: Vec<RetainedEntry>,
-    /// Fleet-owned `.fleet-tmp-*` leftovers the apply removes from non-excluded directories.
-    /// Cleanup never changes the generation or the manifest and needs no grant.
-    #[serde(default)]
-    pub cleanup: Vec<String>,
     /// Desired paths whose disk type differs. Part of the delete set, never a content change.
     #[serde(default)]
     pub transitions: Vec<Transition>,
@@ -333,7 +330,6 @@ pub fn begin_with_entries(
         ownership_required: false,
         ownership_grant: None,
         retained: Vec::new(),
-        cleanup: Vec::new(),
         transitions: Vec::new(),
         pre: Vec::new(),
         metrics: None,
@@ -703,7 +699,6 @@ pub fn compute(
     record.ownership_digest = Some(scan.digest.clone());
     record.ownership_required = scan.required;
     record.retained = scan.retained.clone();
-    record.cleanup = scan.cleanup.clone();
     record.transitions = scan.transitions.clone();
     record.entries = desired.entries;
     record.metrics = Some(metrics.clone());
@@ -727,7 +722,6 @@ fn empty_scan() -> OwnershipScan {
         required: false,
         retained: Vec::new(),
         transitions: Vec::new(),
-        cleanup: Vec::new(),
     }
 }
 
@@ -1104,9 +1098,6 @@ pub fn commit(
     // Keep the plan's entries: their recorded identity is the TOCTOU guard for the sweep. The
     // digest covers path/type/action only, so a replaced inode still matches the plan.
     record.retained = scan.retained.clone();
-    // Cleanup is Fleet-owned by name and not part of the plan digest. Re-read it here so a
-    // leftover created after the plan is swept by this apply as well.
-    record.cleanup = scan.cleanup.clone();
     record.ownership_digest = Some(scan.digest.clone());
     record.ownership_required = scan.required;
     record.ownership_grant = accepted;
@@ -1302,71 +1293,15 @@ pub struct InvariantInput<'a> {
     pub pre: &'a [PreState],
     pub mtime_watermark: &'a mut i64,
     pub mode: InvariantMode,
-    /// Fleet-owned `.fleet-tmp-*` paths the scan collected. Removed before the apply engine.
-    pub cleanup: &'a [String],
 }
 
-/// What one establish pass did. `repaired` counts drifted managed paths restored from the store;
-/// `skipped` reports retained or blocked sweep paths. A commit ignores the count; `exec.start`
-/// returns both to the controller.
+/// What one establish pass did. `repaired` counts drifted managed paths the engine restored plus
+/// the drift verification repaired; `skipped` reports retained or blocked sweep paths. A commit
+/// ignores the count; `exec.start` returns both to the controller.
 #[derive(Debug, Default)]
 pub struct InvariantOutcome {
     pub repaired: usize,
     pub skipped: Vec<SweepSkip>,
-}
-
-/// Remove Fleet's own `.fleet-tmp-*` leftovers. They are direct children of non-excluded
-/// directories collected by the ownership scan. A symlink is unlinked as a link and never
-/// followed; a directory is removed only when empty. A failure is reported like any other sweep
-/// conflict and never aborts the apply. Deletions run deepest-first.
-fn sweep_fleet_temps(replica: &Replica, paths: &[String]) -> Vec<SweepSkip> {
-    let mut ordered: Vec<&String> = paths.iter().collect();
-    ordered.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
-    let mut skipped = Vec::new();
-    for path in ordered {
-        let metadata = match inspect_path(&replica.root, path) {
-            Ok(LeafState::Absent) => continue,
-            Ok(LeafState::Present(metadata)) => metadata,
-            Err(_) => {
-                skipped.push(SweepSkip {
-                    path: path.clone(),
-                    reason: "changed".into(),
-                });
-                continue;
-            }
-        };
-        // `safe_join` rejects a symlink leaf, but cleanup must unlink one. `inspect_path` above
-        // already proved every component is a real directory and never followed a link.
-        if crate::model::validate_path(path).is_err() {
-            skipped.push(SweepSkip {
-                path: path.clone(),
-                reason: "changed".into(),
-            });
-            continue;
-        }
-        let absolute = replica.root.join(path);
-        let removed = if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            fs::remove_file(&absolute)
-        } else {
-            fs::remove_dir(&absolute)
-        };
-        match removed {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                let reason = match error.kind() {
-                    io::ErrorKind::DirectoryNotEmpty => "enotempty",
-                    io::ErrorKind::PermissionDenied => "eacces",
-                    _ => "changed",
-                };
-                skipped.push(SweepSkip {
-                    path: path.clone(),
-                    reason: reason.into(),
-                });
-            }
-        }
-    }
-    skipped
 }
 
 /// The one establish-invariant path: sweep, transitions, directories, writes, then verify.
@@ -1374,11 +1309,10 @@ pub fn establish_invariant(
     replica: &mut Replica,
     input: InvariantInput<'_>,
 ) -> Result<InvariantOutcome, SyncError> {
-    let mut skipped = sweep_fleet_temps(replica, input.cleanup);
     match input.mode {
         InvariantMode::VerifyOnly => {
             let pre = capture_pre(replica, &[], input.transitions, input.ownership);
-            skipped.extend(run_engine(
+            let engine = run_engine(
                 replica,
                 input.desired,
                 &[],
@@ -1388,12 +1322,17 @@ pub fn establish_invariant(
                 input.retained,
                 &pre,
                 input.mtime_watermark,
-            )?);
-            let repaired = verify_and_repair_manifest(replica, input.desired)?;
-            Ok(InvariantOutcome { repaired, skipped })
+            )?;
+            // A transition or a missing desired directory is applied by the engine before the
+            // drift pass sees it, so its count must include what the engine materialized.
+            let repaired = engine.applied + verify_and_repair_manifest(replica, input.desired)?;
+            Ok(InvariantOutcome {
+                repaired,
+                skipped: engine.skipped,
+            })
         }
         InvariantMode::Commit => {
-            skipped.extend(run_engine(
+            let engine = run_engine(
                 replica,
                 input.desired,
                 input.changes,
@@ -1403,7 +1342,7 @@ pub fn establish_invariant(
                 input.retained,
                 input.pre,
                 input.mtime_watermark,
-            )?);
+            )?;
             if !input.changes.is_empty() || !input.transitions.is_empty() {
                 store::validate_manifest_blobs(&replica.store, input.desired)?;
             }
@@ -1420,7 +1359,7 @@ pub fn establish_invariant(
             .map_err(SyncError::from)?;
             Ok(InvariantOutcome {
                 repaired: 0,
-                skipped,
+                skipped: engine.skipped,
             })
         }
     }
@@ -1458,7 +1397,6 @@ fn finish(
             pre: &record.pre,
             mtime_watermark: &mut mtime_watermark,
             mode: InvariantMode::Commit,
-            cleanup: &record.cleanup,
         },
     )?;
     store::publish_manifest(&replica.store, &desired)?;
@@ -1665,7 +1603,6 @@ pub fn establish_verify_only(
     ownership: &[OwnershipEntry],
     retained: &[RetainedEntry],
     desired: &Manifest,
-    cleanup: &[String],
 ) -> Result<InvariantOutcome, SyncError> {
     let compiled = policy.compile()?;
     let transitions = derive_transitions(&replica.root, desired)?;
@@ -1682,7 +1619,6 @@ pub fn establish_verify_only(
             pre: &[],
             mtime_watermark: &mut mtime_watermark,
             mode: InvariantMode::VerifyOnly,
-            cleanup,
         },
     )
 }
@@ -1737,14 +1673,7 @@ pub fn establish_for_exec(
     if scan.required && !durable {
         return Err(ownership_required(replica, &matcher, &scan));
     }
-    establish_verify_only(
-        replica,
-        policy,
-        &scan.entries,
-        &scan.retained,
-        &manifest,
-        &scan.cleanup,
-    )
+    establish_verify_only(replica, policy, &scan.entries, &scan.retained, &manifest)
 }
 
 fn apply_directory(replica: &Replica, entry: &Entry) -> Result<(), WriteFailure> {
@@ -2028,6 +1957,14 @@ fn directory_check(
     Ok(())
 }
 
+/// What the apply engine changed. `applied` counts desired directories it created plus transition
+/// paths it wrote; a commit ignores it, and verify-only adds it to the drift repair count.
+#[derive(Debug, Default)]
+struct EngineOutcome {
+    applied: usize,
+    skipped: Vec<SweepSkip>,
+}
+
 /// One engine for a commit apply, a verify-only repair and a finish repair.
 ///
 /// Order: the delete set (deepest first, children before parents), directories parents-first,
@@ -2045,7 +1982,7 @@ fn run_engine(
     retained: &[RetainedEntry],
     pre: &[PreState],
     mtime_watermark: &mut i64,
-) -> Result<Vec<SweepSkip>, SyncError> {
+) -> Result<EngineOutcome, SyncError> {
     let desired_map: BTreeMap<&str, &Entry> = desired
         .entries
         .iter()
@@ -2116,6 +2053,11 @@ fn run_engine(
             reason: entry.reason.clone(),
         })
         .collect();
+    let transition_paths: HashSet<&str> = transitions
+        .iter()
+        .map(|transition| transition.path.as_str())
+        .collect();
+    let mut applied = 0usize;
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(&replica.root).map_err(io_message)?.dev()
@@ -2286,6 +2228,7 @@ fn run_engine(
         match fs::symlink_metadata(&absolute) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 apply_directory(replica, entry).map_err(WriteFailure::into_sync_error)?;
+                applied += 1;
                 continue;
             }
             Err(error) => return Err(SyncError::from(io_message(error))),
@@ -2425,6 +2368,9 @@ fn run_engine(
         }
         if entry.is_symlink() {
             write_symlink(replica, entry).map_err(WriteFailure::into_sync_error)?;
+            if transition_paths.contains(path) {
+                applied += 1;
+            }
             continue;
         }
         let digest = entry
@@ -2439,13 +2385,16 @@ fn run_engine(
             mtime_watermark,
         )
         .map_err(WriteFailure::into_sync_error)?;
+        if transition_paths.contains(path) {
+            applied += 1;
+        }
         if !wrote {
             wrote = true;
             fault("mid-writes")?;
         }
     }
     skipped.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    Ok(skipped)
+    Ok(EngineOutcome { applied, skipped })
 }
 
 fn clone_or_copy(blob: &Path, destination: &mut File) -> Result<(), String> {
@@ -2780,7 +2729,6 @@ mod tests {
             ownership_required: false,
             ownership_grant: None,
             retained: Vec::new(),
-            cleanup: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
             metrics: None,
@@ -3076,84 +3024,137 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_and_a_verify_sweep_fleet_temporary_leftovers() {
-        let (root, state, _guard) = temp_workspace("cleanup");
+    fn a_created_root_sweeps_a_stray_fleet_temporary_as_foreign() {
+        let (root, state, _guard) = temp_workspace("temps-created");
         let mut replica = replica(&root, &state);
-        let mut txn = begin_sweep(&replica, Policy::default(), 0, "txn1", "lease").unwrap();
-        let (entry, digest) = file_entry("dir/app.txt", "hello\n");
-        add_entries(&mut txn, vec![entry], &replica).unwrap();
+        let policy = managed_policy();
+        let dir = dir_entry("d", "0755");
+        let (app, app_digest) = file_entry("d/app.txt", "hello\n");
+        put_blob(&replica, &app_digest, b"hello\n").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "temps-1", "lease").unwrap();
+        add_entries(&mut txn, vec![dir.clone(), app.clone()], &replica).unwrap();
         let planned = plan(&mut txn, &replica).unwrap();
-        put_blob(&replica, &digest, b"hello\n").unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
-        assert_eq!(replica.generation, 1);
 
-        fs::write(root.join("dir/.fleet-tmp-1-left"), b"leftover").unwrap();
-        fs::write(root.join(".fleet-tmp-2-root"), b"leftover").unwrap();
-        std::os::unix::fs::symlink(root.join("dir/app.txt"), root.join(".fleet-tmp-3-link"))
-            .unwrap();
-        fs::create_dir_all(root.join("keep")).unwrap();
-        fs::write(root.join("keep/.fleet-tmp-4-excluded"), b"keep").unwrap();
+        fs::write(root.join("d/.fleet-tmp-stray"), b"stray").unwrap();
+        fs::write(root.join(".fleet-tmp-root"), b"stray").unwrap();
+        let outcome = establish_for_exec(&mut replica, &policy).unwrap();
+        assert_eq!(outcome.repaired, 0);
+        assert_eq!(outcome.skipped, Vec::<SweepSkip>::new());
+        assert!(!root.join("d/.fleet-tmp-stray").exists());
+        assert!(!root.join(".fleet-tmp-root").exists());
 
-        let policy = Policy {
-            excludes: vec!["keep/".into()],
-        };
-        let matcher = crate::model::matcher_digest_for(&policy.excludes).unwrap();
-        let mut txn2 = begin_with_entries(
-            &replica,
-            policy.clone(),
-            1,
-            "txn2",
-            "claim",
-            None,
-            matcher,
-            Vec::new(),
-        )
-        .unwrap();
-        let (entry2, digest2) = file_entry("dir/second.txt", "two\n");
-        let (entry1, _) = file_entry("dir/app.txt", "hello\n");
-        add_entries(&mut txn2, vec![entry1, entry2], &replica).unwrap();
-        let planned2 = plan(&mut txn2, &replica).unwrap();
-        put_blob(&replica, &digest2, b"two\n").unwrap();
+        // The next commit with a change sweeps a fresh stray the same ordinary way.
+        fs::write(root.join("d/.fleet-tmp-stray"), b"stray").unwrap();
+        let (second, second_digest) = file_entry("d/second.txt", "two\n");
+        put_blob(&replica, &second_digest, b"two\n").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 1, "temps-2", "lease").unwrap();
+        add_entries(&mut txn, vec![dir, app, second], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
         let (generation, _, skipped) =
-            commit(&mut txn2, &mut replica, &planned2.plan_digest, None).unwrap();
+            commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         assert_eq!(generation, 2);
-        assert!(
-            !root.join("dir/.fleet-tmp-1-left").exists(),
-            "a nested leftover survived the commit: {skipped:?}"
-        );
-        assert!(
-            !root.join(".fleet-tmp-2-root").exists(),
-            "a root leftover survived the commit: {skipped:?}"
-        );
-        assert!(
-            !root.join(".fleet-tmp-3-link").exists(),
-            "a temporary symlink survived the commit: {skipped:?}"
+        assert_eq!(skipped, Vec::<SweepSkip>::new());
+        assert!(!root.join("d/.fleet-tmp-stray").exists());
+    }
+
+    #[test]
+    fn managed_fleet_temporary_names_are_ordinary_manifest_paths() {
+        let (root, state, _guard) = temp_workspace("temps-managed");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let dir = dir_entry("d", "0755");
+        let (app, app_digest) = file_entry("d/app.txt", "hello\n");
+        let (notes, notes_digest) = file_entry(".fleet-tmp-notes", "managed notes\n");
+        let temp_dir = dir_entry(".fleet-tmp-dir", "0755");
+        let (kept, kept_digest) = file_entry(".fleet-tmp-dir/keep.txt", "keep\n");
+        for (digest, content) in [
+            (&app_digest, &b"hello\n"[..]),
+            (&notes_digest, &b"managed notes\n"[..]),
+            (&kept_digest, &b"keep\n"[..]),
+        ] {
+            put_blob(&replica, digest, content).unwrap();
+        }
+        let entries = vec![
+            dir.clone(),
+            app.clone(),
+            notes.clone(),
+            temp_dir.clone(),
+            kept,
+        ];
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "temps-managed-1", "lease").unwrap();
+        add_entries(&mut txn, entries.clone(), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+
+        let outcome = establish_for_exec(&mut replica, &policy).unwrap();
+        assert_eq!(outcome.repaired, 0);
+        assert_eq!(outcome.skipped, Vec::<SweepSkip>::new());
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-notes")).unwrap(),
+            b"managed notes\n"
         );
         assert_eq!(
-            fs::read_to_string(root.join("dir/app.txt")).unwrap(),
-            "hello\n",
-            "the cleanup followed a symlink or removed a managed file"
-        );
-        assert!(
-            root.join("keep/.fleet-tmp-4-excluded").exists(),
-            "cleanup entered an excluded directory"
+            fs::read(root.join(".fleet-tmp-dir/keep.txt")).unwrap(),
+            b"keep\n"
         );
 
-        // A verify-only establish removes the same leftovers without changing generation or
-        // manifest: cleanup is not a content change.
-        fs::write(root.join("dir/.fleet-tmp-5-verify"), b"leftover").unwrap();
-        let desired = replica.manifest.clone();
-        let scan = scan_now(&replica, &desired, &policy);
-        assert_eq!(scan.cleanup, vec!["dir/.fleet-tmp-5-verify".to_string()]);
-        let before_generation = replica.generation;
-        let before_digest = replica.manifest.digest.clone();
-        let outcome =
-            establish_verify_only(&mut replica, &policy, &[], &[], &desired, &scan.cleanup)
-                .unwrap();
-        assert_eq!(outcome.repaired, 0);
-        assert!(!root.join("dir/.fleet-tmp-5-verify").exists());
-        assert_eq!(replica.generation, before_generation);
-        assert_eq!(replica.manifest.digest, before_digest);
+        let (second, second_digest) = file_entry("d/second.txt", "two\n");
+        put_blob(&replica, &second_digest, b"two\n").unwrap();
+        let mut txn = begin_sweep(&replica, policy, 1, "temps-managed-2", "lease").unwrap();
+        add_entries(
+            &mut txn,
+            entries.into_iter().chain(std::iter::once(second)).collect(),
+            &replica,
+        )
+        .unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let (generation, _, skipped) =
+            commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(skipped, Vec::<SweepSkip>::new());
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-notes")).unwrap(),
+            b"managed notes\n"
+        );
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-dir/keep.txt")).unwrap(),
+            b"keep\n"
+        );
+    }
+
+    #[test]
+    fn a_temporary_directory_is_entered_for_a_directory_to_file_transition() {
+        let (root, state, _guard) = temp_workspace("temps-transition");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let dir = dir_entry("x", "0755");
+        let (app, app_digest) = file_entry("x/app.txt", "old\n");
+        put_blob(&replica, &app_digest, b"old\n").unwrap();
+        let mut txn =
+            begin_sweep(&replica, policy.clone(), 0, "temps-transition-1", "lease").unwrap();
+        add_entries(&mut txn, vec![dir, app], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+
+        fs::create_dir_all(root.join("x/.fleet-tmp-d")).unwrap();
+        fs::write(root.join("x/.fleet-tmp-d/f"), b"foreign\n").unwrap();
+        let (replacement, replacement_digest) = file_entry("x", "now a file\n");
+        put_blob(&replica, &replacement_digest, b"now a file\n").unwrap();
+        let mut txn =
+            begin_sweep(&replica, policy.clone(), 1, "temps-transition-2", "lease").unwrap();
+        add_entries(&mut txn, vec![replacement], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let (generation, _, skipped) =
+            commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(skipped, Vec::<SweepSkip>::new());
+        assert_eq!(
+            fs::read(root.join("x")).unwrap(),
+            b"now a file\n",
+            "the directory-to-file transition did not complete"
+        );
+        assert!(!root.join("x/.fleet-tmp-d").exists());
     }
 
     #[test]
@@ -3168,10 +3169,6 @@ mod tests {
 
         let desired = replica.manifest.clone();
         let scan = scan_now(&replica, &desired, &policy);
-        assert!(
-            scan.cleanup.is_empty(),
-            "an adopted root must not own a temporary name: {scan:?}"
-        );
         let entry = scan
             .entries
             .iter()
@@ -5248,7 +5245,6 @@ mod tests {
             ownership_required: false,
             ownership_grant: None,
             retained: Vec::new(),
-            cleanup: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
             metrics: None,

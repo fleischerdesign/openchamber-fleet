@@ -125,20 +125,14 @@ in-memory preview for `mode=plan`.
 - The controller claims a replica, then sends its desired manifest. The agent diffs it against the
   replica's last committed manifest. A different replica runs the same flow in parallel.
 - `begin` has three modes: `noop` when the replica already carries the desired digest and policy,
-  verifies clean and the ownership set is empty; Fleet `.fleet-tmp-*` cleanup in a created root
-  does not block it, because the establish pass removes it; `known` when the store has the desired
-  manifest (seeded, no entries streamed); `entries` otherwise. Protocol 1.3 has one claim contract;
-  there is no old-controller shape.
+  verifies clean and the ownership set is empty; `known` when the store has the desired manifest
+  (seeded, no entries streamed); `entries` otherwise. Protocol 1.3 has one claim contract; there is
+  no old-controller shape.
 - Missing blobs are content-addressed, verified on receipt and published by rename. A transaction
   holds the store shared lock from begin through commit so GC cannot remove what it references.
 - Commit applies a journal in place under the claim, publishes the manifest, records the stat cache
   and only then writes generation + manifest. A crash during apply leaves `applying`; completing
   forward is the recovery. `sync.inspect` classifies by journal + claim, not by journal alone.
-- In a root recorded as `origin:"created"`, a direct `.fleet-tmp-*` child of a non-excluded
-  directory is Fleet's own write leftover. The establish pass removes it deepest-first without a
-  grant and without changing the generation or manifest; a symlink is unlinked as a link and an
-  excluded subtree is never entered. In an `adopted` root the name gives no ownership: the path is
-  an ordinary foreign delete that needs the grant. `.fleet-probe-*` is left alone.
 - Replica 0 uses its original state paths and `lease.lock`; derived replicas use
   `<root>.fleet/replicas/<id>` and `<state>/<ws>/replicas/<id>`. New replicas start empty and
   materialize from the store. `workspace.lease` is only the admin/recovery lock.
@@ -270,6 +264,8 @@ at handshake; there is no fallback to `workspace.lease`.
   live tree under that replica's shared claim lock: one file is opened once and its transferred
   bytes are digest-verified, while a concurrent exclusive claim is `WORKSPACE_BUSY` instead of
   mutating the tree underneath the read. The read has no multi-file snapshot across calls.
+  `workspace.remove` probes the claim file exclusively, so an open managed transfer or read makes
+  removal `WORKSPACE_BUSY`.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob. Deletes are deepest-first, so an empty managed directory is removed;
