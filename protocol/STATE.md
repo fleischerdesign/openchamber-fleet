@@ -400,6 +400,28 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 - A claim covers sync and exec. Release is refused while the claim owns a transaction or a running
   job; connection death releases it through the kernel.
 
+## Lock order
+
+Locks are acquired in one order, and the claim lock is never waited on:
+
+```
+store.lock → .registry.lock → claim lock
+```
+
+- `store.lock` is the store's shared/exclusive lock (§6.3.1). A transaction takes it `LOCK_SH` before
+  it can reach the registry or a claim; GC takes `LOCK_EX | LOCK_NB` and yields.
+- `.registry.lock` is the node-wide workspace registry lock. Every state, policy, pool-metadata and
+  staging write holds it; it is never taken while a claim lock is held.
+- A replica's claim lock (`lease.lock` for replica 0, `claim.lock` for a derived replica) is taken
+  last. Acquisition is `LOCK_EX | LOCK_NB`: a contended replica is skipped, never waited for. The
+  bounded retry exists only to let a momentary shared list probe pass; an exclusive holder fails
+  immediately. Advisory release metadata (`pool.json`/`meta.json`) is refreshed while the claim is
+  still held and takes the registry lock after it; that cannot deadlock because no registry holder
+  waits for a claim lock.
+- An operation that stages paths (removal, eviction) takes the registry lock, renames the doomed
+  paths, releases the registry lock, and only then deletes them. Size measurement of staged trees
+  also happens outside the registry lock.
+
 ## Store and GC
 
 ```

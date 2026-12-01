@@ -454,10 +454,18 @@ fn save_policy_unlocked(workspace: &Workspace, policy: &PoolPolicy) -> Result<()
     workspace::write_json_atomic(&policy_path(workspace), policy)
 }
 
+/// Persist the caller-owned policy fields (`maxReplicas`, `replicaIdleHours`, `idleMs`) as a
+/// read-modify-write under the registry lock. `replica0` is advisory idleness state owned by
+/// release; a caller that loaded a policy before a concurrent release must not write its stale
+/// copy back. Loading inside the lock is what makes that safe.
 pub fn save_policy(workspace: &Workspace, policy: &PoolPolicy) -> Result<(), String> {
     let _lock = workspace::registry_lock()?;
     workspace::assert_registered(workspace)?;
-    save_policy_unlocked(workspace, policy)
+    let mut current = load_policy(workspace);
+    current.max_replicas = policy.max_replicas;
+    current.replica_idle_hours = policy.replica_idle_hours;
+    current.idle_ms = policy.idle_ms;
+    save_policy_unlocked(workspace, &current)
 }
 
 fn clamp_max(value: u64) -> u64 {
@@ -4877,6 +4885,32 @@ mod tests {
         let loaded = load_policy(&ws);
         assert_eq!(loaded.max_replicas, 9);
         assert_eq!(loaded.effective_idle_ms(), 1234);
+    }
+
+    #[test]
+    fn a_policy_save_does_not_erase_a_concurrent_replica0_release() {
+        let (base, _guard) = temp("policy-lost-update");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        // A claim request loads the policy before a release refreshes `replica0.lastUsedAt`.
+        let mut stale = load_policy(&ws);
+        let released_at = 1_764_000_000_000u64;
+        let mut concurrent = load_policy(&ws);
+        concurrent.replica0.last_used_at = Some(released_at);
+        save_policy_unlocked(&ws, &concurrent).unwrap();
+        stale.max_replicas = 2;
+        stale.replica0.last_used_at = Some(1);
+        save_policy(&ws, &stale).unwrap();
+        let loaded = load_policy(&ws);
+        assert_eq!(
+            loaded.max_replicas, 2,
+            "the caller-owned field was not written"
+        );
+        assert_eq!(
+            loaded.replica0.last_used_at,
+            Some(released_at),
+            "the stale caller copy erased a concurrent release"
+        );
     }
 
     #[allow(dead_code)]
