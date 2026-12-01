@@ -29,8 +29,6 @@ pub const DEFAULT_IDLE_MS: u64 = DEFAULT_REPLICA_IDLE_HOURS * 60 * 60 * 1000;
 thread_local! {
     static CLAIM_ENTRY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-    static BEFORE_CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
     static BEFORE_CLAIM_META_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_REACCEPT_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -48,19 +46,6 @@ fn claim_entry_hook() {
 #[cfg(test)]
 fn set_claim_entry_hook(hook: impl FnOnce() + 'static) {
     CLAIM_ENTRY_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
-}
-
-#[cfg(test)]
-fn before_create_hook() {
-    let hook = BEFORE_CREATE_HOOK.with(|cell| cell.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-fn set_before_create_hook(hook: impl FnOnce() + 'static) {
-    BEFORE_CREATE_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(test)]
@@ -1956,8 +1941,6 @@ pub fn claim(
             if exists(workspace, id) {
                 None
             } else {
-                #[cfg(test)]
-                before_create_hook();
                 Some(create_replica_locked(workspace, id)?)
             }
         };
