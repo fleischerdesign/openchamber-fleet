@@ -174,8 +174,10 @@ in-memory preview for `mode=plan`.
   spelling and never deleted; a desired-only sibling with no exact disk entry is an overwrite
   needing a grant. Non-UTF-8 names, special files and a non-preserving non-folding destination are
   `UNSUPPORTED_METADATA`; names fold with full NFD and full case folding.
-- A recorded root identity that no longer matches the current root is `ROOT_MISMATCH` before apply;
-  the state is kept, because a replaced root is not repair by deletion.
+- A root identity that compares `Same` or `Renumbered` is accepted; `Unverifiable` is
+  `ROOT_MISMATCH` before apply with `reaccept:true` and an opaque `consentDigest` that re-accepts
+  the root on claim or recovery lease; `Replaced` or `Missing` is `ROOT_MISMATCH` with
+  `reaccept:false`. The state, journal and root are kept, never repaired by deletion.
 
 Run flow:
 

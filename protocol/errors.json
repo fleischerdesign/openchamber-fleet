@@ -163,7 +163,7 @@
     {
       "code": "STATE_TOO_OLD",
       "retryable": false,
-      "meaning": "the journal or state predates protocol 1.3; finish/abort with 0.12 or remove and re-adopt"
+      "meaning": "the journal is older than this agent's schema 3; finish it with the agent that wrote it or move it aside deliberately, never by deleting the tree"
     },
     {
       "code": "STATE_TOO_NEW",
@@ -173,7 +173,7 @@
     {
       "code": "ROOT_MISMATCH",
       "retryable": false,
-      "meaning": "the replica root (dev, ino, birthNs) differs from the identity recorded in state; the tree was replaced"
+      "meaning": "the root's current (dev, ino, birthNs) does not match the identity recorded in state; Unverifiable offers an opaque consentDigest, Replaced or Missing is never re-accepted"
     }
   ]
 }

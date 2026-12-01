@@ -80,7 +80,7 @@ Protocol 1.3 is a clean break.
 
 1. Stop fleet work on the host.
 2. With 0.12, finish or abort every journal (`fleet recover`), or move the journal and state aside
-   deliberately per SPEC 7.7 and re-adopt the root if the tree is expendable.
+   deliberately per SPEC 7.7. Re-adoption is a separate, explicit step.
 3. Upgrade controller and agent together.
 4. Start work. Existing adopted trees keep their managed set; paths that appear later need a grant
    as before.
@@ -92,7 +92,8 @@ compatibility mode in 1.3; the config migration is a separate follow-up.
 
 - A mixed 0.12/0.13 pair fails immediately and visibly instead of staging a journal under two
   contracts.
-- Old state data remains usable; old journals require an explicit 0.12 recovery or removal.
+- Old state data remains usable; old journals require an explicit 0.12 recovery or a deliberate
+  move-aside per SPEC 7.7.
 - There is one apply engine and one set of tests. The migration suite proves the refusals and the
   data-only state load; it does not assert compatibility.
 - A future breaking change must take the same shape: a minor bump, an explicit refusal, and a
