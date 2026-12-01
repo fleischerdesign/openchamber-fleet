@@ -110,7 +110,7 @@ export async function openWorkspaceReadOnly(client, workspaceId, root, signal) {
     return result;
 }
 /** Register a root as unmanaged scratch; the agent creates no state directory or manifest. */
-export async function openWorkspaceUnmanaged(client, workspaceId, root, signal, idleMs) {
+export async function openWorkspaceUnmanaged(client, workspaceId, root, signal, idleMs, spaceOptions = {}) {
     throwIfAborted(signal);
     const result = (await client.request('workspace.open', {
         workspaceId,
@@ -119,17 +119,17 @@ export async function openWorkspaceUnmanaged(client, workspaceId, root, signal, 
         ...(idleMs === undefined ? {} : { idleMs }),
     }));
     throwIfAborted(signal);
-    checkScratchSpace(result.space);
+    checkScratchSpace(result.space, spaceOptions);
     return result;
 }
 /**
  * Refuse an obviously full node before a job starts. The agent reports free/total from `statvfs`;
  * a host that omits the field is not refused here (the write itself still fails honestly).
  */
-export function checkScratchSpace(space) {
+export function checkScratchSpace(space, options = {}) {
     if (space === undefined)
         return;
-    if (space.freeBytes < MIN_SCRATCH_FREE_BYTES) {
+    if (options.refuseLowSpace !== false && space.freeBytes < MIN_SCRATCH_FREE_BYTES) {
         const free = (space.freeBytes / 1024 ** 3).toFixed(2);
         throw new AgentError('DISK_FULL', `the scratch root has ${free} GiB free; at least 1 GiB is required`);
     }
@@ -1233,7 +1233,10 @@ export async function downloadFile(client, options) {
         throw new AgentError('PATH_UNSAFE', `download parent changed after permission check: ${parentPath}`);
     }
     if (unmanaged) {
-        await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
+        // A full node must still be able to deliver results; keep the warning, skip the refusal.
+        await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal, undefined, {
+            refuseLowSpace: false,
+        });
     }
     const parent = path.dirname(target);
     const temporary = path.join(parent, `.fleet-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);

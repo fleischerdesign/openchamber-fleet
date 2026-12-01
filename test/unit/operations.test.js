@@ -37,6 +37,11 @@ describe('scratch space preflight', () => {
       (error) => error.code === 'DISK_FULL' && /at least 1 GiB/.test(error.message),
     );
     assert.doesNotThrow(() => checkScratchSpace({ freeBytes: MIN_SCRATCH_FREE_BYTES, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES }));
+    // A download keeps the warning but is not refused on a full node.
+    assert.doesNotThrow(() => checkScratchSpace(
+      { freeBytes: MIN_SCRATCH_FREE_BYTES - 1, totalBytes: 10 * MIN_SCRATCH_FREE_BYTES },
+      { refuseLowSpace: false },
+    ));
     assert.doesNotThrow(() => checkScratchSpace(undefined));
   });
 });
