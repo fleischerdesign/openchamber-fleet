@@ -358,6 +358,8 @@ export interface ReplicaInfo {
     readonly message: string;
     readonly data?: unknown;
   };
+  /** Why idle eviction would refuse this derived replica. */
+  readonly evictionHold?: 'weak-root-identity' | 'not-owned';
   readonly entries: number;
 }
 

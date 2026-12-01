@@ -136,6 +136,47 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
     }
 }
 
+/// A root with no journal and no committed state. An absent root, or a real directory whose only
+/// top-level names are Fleet temporary/probe names, is a never-committed materialization and may
+/// be wiped. Anything else is an unrecorded root: a non-empty directory, a file, a symlink (even a
+/// dangling one) or an unreadable directory may hold a third party's data and is retained.
+fn unrecorded_root(root: &Path) -> Option<Retention> {
+    let unrecorded = || {
+        Some(Retention::with_data(
+            "ROOT_MISMATCH",
+            format!(
+                "the replica root {} has no journal or committed state and is not a Fleet temporary directory",
+                root.display()
+            ),
+            json!({"root": root.to_string_lossy(), "reason": "unrecorded"}),
+        ))
+    };
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return unrecorded(),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return unrecorded();
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return unrecorded();
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return unrecorded();
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return unrecorded();
+        };
+        if !name.starts_with(".fleet-tmp-") && !name.starts_with(".fleet-probe-") {
+            return unrecorded();
+        }
+    }
+    None
+}
+
 /// The authoritative state a wipe or an idle sweep must not destroy.
 ///
 /// Any journal is retained, whatever its schema and whether or not it parses: it is the only record
@@ -143,7 +184,8 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
 /// but do not load are retained for the same reason. A state file that loads but records another
 /// root path, or records a root identity the object at `root` no longer has, is retained too: a
 /// wipe or eviction must never delete third-party content that replaced the root. A
-/// never-committed materialization (no journal, no state) is not retained and may still be wiped.
+/// never-committed materialization (no journal, no state) is retained unless the root is absent or
+/// holds only Fleet temporary names; see [`unrecorded_root`].
 pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     let journal = state.join("journal.json");
     if entry_exists(&journal) {
@@ -195,7 +237,10 @@ pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     let state_exists = entry_exists(&state_file);
     let manifest_exists = entry_exists(&manifest_file);
     if !state_exists && !manifest_exists {
-        return None;
+        // A replica with no journal and no committed state may still be a never-committed
+        // materialization (wiped and recreated) or an unrecorded root a human must resolve. Only
+        // an absent root or a root that holds nothing but Fleet's own temporary names is safe.
+        return unrecorded_root(root);
     }
     if state_exists {
         let parsed = fs::read_to_string(&state_file)
@@ -723,7 +768,10 @@ fn exists(workspace: &Workspace, id: u64) -> bool {
     if id == 0 {
         return workspace.state.join("state.json").exists();
     }
-    workspace::replica_state(&workspace.state, id).exists()
+    // A derived slot exists when either its state directory or its root path remains. A state
+    // directory removed on its own must not hide the root, its content and its slot.
+    entry_exists(&workspace::replica_state(&workspace.state, id))
+        || entry_exists(&workspace::replica_root(&workspace.root, id))
 }
 
 /// Read the committed generation and digest from `state.json` only. A derived replica without a
@@ -1002,8 +1050,37 @@ fn ordered_candidates(workspace: &Workspace, request: &ClaimRequest, max: u64) -
     ordered
 }
 
+/// Why a root-only slot (state directory removed) must keep its id. Only a root that `retained`
+/// refuses to touch is protected; an absent or empty/temp-only root is reusable by creation.
+fn root_only_retention(workspace: &Workspace, id: u64) -> Option<Retention> {
+    if id == 0 {
+        return None;
+    }
+    let state = workspace::replica_state(&workspace.state, id);
+    let root = workspace::replica_root(&workspace.root, id);
+    if entry_exists(&state) || !entry_exists(&root) {
+        return None;
+    }
+    retained(&state, &root)
+}
+
+fn first_root_only_retention(workspace: &Workspace, max: u64) -> Option<(u64, Retention)> {
+    (1..max).find_map(|id| root_only_retention(workspace, id).map(|cause| (id, cause)))
+}
+
+/// Whether creation may use `id`. A state directory always keeps the id. A root-only slot keeps it
+/// when `retained` protects the root; an absent or empty/temp-only root is safe to wipe and reuse.
+fn creation_slot_available(workspace: &Workspace, id: u64) -> bool {
+    let state = workspace::replica_state(&workspace.state, id);
+    if entry_exists(&state) {
+        return false;
+    }
+    let root = workspace::replica_root(&workspace.root, id);
+    !entry_exists(&root) || retained(&state, &root).is_none()
+}
+
 fn lowest_free_id(workspace: &Workspace, max: u64) -> Option<u64> {
-    (1..max).find(|id| !exists(workspace, *id))
+    (1..max).find(|id| creation_slot_available(workspace, *id))
 }
 
 fn count_replicas(workspace: &Workspace, max: u64) -> u64 {
@@ -1309,6 +1386,13 @@ pub fn claim(
     if c0_stale && explicit_zero {
         return Err(recovery_required_zero());
     }
+    // A preferred root-only slot is not a candidate, so its cause is reported here rather than
+    // falling through to another replica or bare exhaustion.
+    if let Some(prefer) = request.prefer.filter(|id| *id >= 1 && *id < max) {
+        if let Some(cause) = root_only_retention(workspace, prefer) {
+            return Err(recovery_required_retained(workspace, prefer, &cause));
+        }
+    }
     // Opportunistic, bounded idle sweep before selection. It never waits for a held replica and a
     // sweep failure must not fail the claim.
     let sweep_policy = if request.idle_ms.is_some() {
@@ -1447,6 +1531,9 @@ pub fn claim(
         if let Some((id, cause)) = retained_candidate {
             return Err(recovery_required_retained(workspace, id, &cause));
         }
+        if let Some((id, cause)) = first_root_only_retention(workspace, max) {
+            return Err(recovery_required_retained(workspace, id, &cause));
+        }
         let current_holders = holders(workspace, max);
         return Err(PoolError::new(
             "REPLICA_POOL_EXHAUSTED",
@@ -1471,7 +1558,9 @@ pub fn claim(
         };
         let created = {
             let _lock = workspace::registry_lock().map_err(PoolError::other)?;
-            if exists(workspace, id) {
+            // Recheck the same predicate `lowest_free_id` uses: a state directory, or a root-only
+            // slot that `retained` protects, must not be created over.
+            if !creation_slot_available(workspace, id) {
                 None
             } else {
                 Some(create_replica_locked(workspace, id)?)
@@ -1513,6 +1602,11 @@ pub fn claim(
     if let Some((id, cause)) = retained_candidate {
         // Retained replicas keep their slots, so a full pool with a human-needed replica reports
         // why it cannot serve instead of claiming exhaustion.
+        return Err(recovery_required_retained(workspace, id, &cause));
+    }
+    if let Some((id, cause)) = first_root_only_retention(workspace, max) {
+        // A root-only slot is not lockable or claimable, but its content is still protected and
+        // occupies the id. A full pool reports the cause instead of bare exhaustion.
         return Err(recovery_required_retained(workspace, id, &cause));
     }
     let current_holders = holders(workspace, max);
@@ -1662,6 +1756,12 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             if retained(&entry.path(), &root).is_some() {
                 continue;
             }
+            // A root is never deleted on a weak identity: eviction requires a loadable committed
+            // state and manifest, a Fleet-created origin, a recorded birth time and a matching
+            // real directory.
+            if eviction_hold(&entry.path(), &root).is_some() {
+                continue;
+            }
             let meta = read_meta(workspace, id);
             let last_used = meta
                 .last_used_at
@@ -1678,6 +1778,10 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             // root or its state may have been replaced while the lock was being taken.
             let root = workspace::replica_root(&workspace.root, id);
             if retained(&entry.path(), &root).is_some() {
+                drop(lock);
+                continue;
+            }
+            if eviction_hold(&entry.path(), &root).is_some() {
                 drop(lock);
                 continue;
             }
@@ -1742,6 +1846,63 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
     Ok(evicted)
 }
 
+/// Why a free derived replica must not be evicted even though `retained` is empty. The idle sweep
+/// and the replica list share one rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvictionHold {
+    /// The committed state records an adopted root; Fleet does not own the whole tree.
+    NotOwned,
+    /// No loadable state/manifest, no recorded birth time, or the recorded identity no longer
+    /// matches the real root. A root is never deleted on a weak identity.
+    WeakRootIdentity,
+}
+
+/// The additional eviction gate for a free derived replica: committed state and manifest load,
+/// the root is Fleet-created, and its recorded birth time matches the real directory. Returns
+/// `None` only when eviction may proceed.
+fn eviction_hold(state: &Path, root: &Path) -> Option<EvictionHold> {
+    let Ok(text) = fs::read_to_string(state.join("state.json")) else {
+        return Some(EvictionHold::WeakRootIdentity);
+    };
+    let Ok(recorded) = serde_json::from_str::<workspace::WorkspaceState>(&text) else {
+        return Some(EvictionHold::WeakRootIdentity);
+    };
+    let Ok(manifest) = fs::read_to_string(state.join("manifest.json")) else {
+        return Some(EvictionHold::WeakRootIdentity);
+    };
+    if serde_json::from_str::<Manifest>(&manifest).is_err() {
+        return Some(EvictionHold::WeakRootIdentity);
+    }
+    if recorded.origin != workspace::Origin::Created {
+        return Some(EvictionHold::NotOwned);
+    }
+    let Some(identity) = recorded.root_identity else {
+        return Some(EvictionHold::WeakRootIdentity);
+    };
+    if identity.birth_ns.is_none() {
+        return Some(EvictionHold::WeakRootIdentity);
+    }
+    let Ok(metadata) = fs::symlink_metadata(root) else {
+        return Some(EvictionHold::WeakRootIdentity);
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Some(EvictionHold::WeakRootIdentity);
+    }
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = workspace::RootIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            birth_ns: crate::stat::birth_ns(&metadata),
+        };
+        if !identity.matches(&current) {
+            return Some(EvictionHold::WeakRootIdentity);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplicaInfo {
     #[serde(rename = "replicaId")]
@@ -1764,6 +1925,10 @@ pub struct ReplicaInfo {
     /// A readable current-schema journal is described by `state` (`SYNCING`/`STALE`), not here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Retention>,
+    /// Why idle eviction would refuse this derived replica. Absent when eviction may proceed, for
+    /// replica 0, or when a `recovery` cause already explains a blocked replica.
+    #[serde(skip_serializing_if = "Option::is_none", rename = "evictionHold")]
+    pub eviction_hold: Option<EvictionHold>,
     pub entries: usize,
 }
 
@@ -1804,6 +1969,15 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
     } else {
         None
     };
+    let retained_cause = retained(&state, &root);
+    let recovery = retained_cause
+        .clone()
+        .filter(|cause| cause.code != "RECOVERY_REQUIRED");
+    let hold = if id != 0 && retained_cause.is_none() {
+        eviction_hold(&state, &root)
+    } else {
+        None
+    };
     Some(ReplicaInfo {
         replica_id: id,
         root: root.to_string_lossy().to_string(),
@@ -1819,7 +1993,8 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
         // `retained` is the wipe/eviction guard: it retains any unfinished transaction. The list
         // only reports causes a human must resolve. A readable current-schema journal is a live or
         // self-healing transaction, described by `state`, and is not a blocked replica.
-        recovery: retained(&state, &root).filter(|cause| cause.code != "RECOVERY_REQUIRED"),
+        recovery,
+        eviction_hold: hold,
         entries: 0,
     })
     .map(|mut info| {
@@ -1890,19 +2065,99 @@ mod tests {
         }
     }
 
-    fn seed_state(ws: &Workspace, generation: u64, manifest: &Manifest) {
+    fn seed_state_with_origin(
+        ws: &Workspace,
+        generation: u64,
+        manifest: &Manifest,
+        origin: workspace::Origin,
+    ) {
         let value = workspace::WorkspaceState {
             root: ws.root.to_string_lossy().to_string(),
             generation,
             manifest_digest: manifest.digest.clone(),
             policy_digest: None,
-            origin: workspace::Origin::Adopted,
+            origin,
             ownership: None,
             policy: None,
             root_identity: workspace::current_root_identity(&ws.root),
         };
         workspace::write_json_atomic(&ws.state.join("state.json"), &value).unwrap();
         workspace::write_json_atomic(&ws.state.join("manifest.json"), manifest).unwrap();
+    }
+
+    fn seed_state(ws: &Workspace, generation: u64, manifest: &Manifest) {
+        seed_state_with_origin(ws, generation, manifest, workspace::Origin::Adopted);
+    }
+
+    fn listed(ws: &Workspace, id: u64) -> ReplicaInfo {
+        list(ws, 4, DEFAULT_IDLE_MS)
+            .unwrap()
+            .replicas
+            .into_iter()
+            .find(|replica| replica.replica_id == id)
+            .unwrap()
+    }
+
+    /// Replace a root with a directory that reuses the same inode and has a new birth time. A
+    /// freed inode can be taken by another test thread, so a failed attempt starts from a fresh
+    /// original; the returned identity is the one the state must record. Fail clearly only when
+    /// even fresh originals cannot be reused.
+    fn replace_root_with_a_reused_inode(root: &Path) -> workspace::RootIdentity {
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::stat::inode_reuse_guard();
+        for _ in 0..64 {
+            if !root.exists() {
+                fs::create_dir(root).unwrap();
+            }
+            let original = fs::symlink_metadata(root).unwrap();
+            let original_birth = original.created().expect(
+                "the inode-reuse test needs a filesystem that reports a directory birth time",
+            );
+            let original_identity = workspace::RootIdentity {
+                dev: original.dev(),
+                ino: original.ino(),
+                birth_ns: crate::stat::birth_ns(&original),
+            };
+            fs::remove_dir(root).unwrap();
+            for _ in 0..64 {
+                fs::create_dir(root).unwrap();
+                let metadata = fs::symlink_metadata(root).unwrap();
+                if metadata.ino() == original.ino() {
+                    let birth = metadata
+                        .created()
+                        .expect("the replacement root must report a birth time");
+                    assert_ne!(
+                        birth, original_birth,
+                        "the replacement root must have a new birth"
+                    );
+                    assert!(
+                        !original_identity.matches(&workspace::RootIdentity {
+                            dev: metadata.dev(),
+                            ino: metadata.ino(),
+                            birth_ns: crate::stat::birth_ns(&metadata),
+                        }),
+                        "the replacement root must not match the replaced identity"
+                    );
+                    return original_identity;
+                }
+                fs::remove_dir(root).unwrap();
+            }
+        }
+        panic!(
+            "the filesystem did not reuse a fresh root inode at {}; the inode-reuse test cannot run here",
+            root.display()
+        );
+    }
+
+    fn set_root_identity(state: &Path, identity: workspace::RootIdentity) {
+        let text = fs::read_to_string(state.join("state.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["rootIdentity"] = json!({
+            "dev": identity.dev,
+            "ino": identity.ino,
+            "birthNs": identity.birth_ns,
+        });
+        fs::write(state.join("state.json"), value.to_string()).unwrap();
     }
 
     fn seed_derived(
@@ -1920,7 +2175,8 @@ mod tests {
             root: root.clone(),
             ..ws.clone()
         };
-        seed_state(&derived, generation, manifest);
+        // Production creates a derived replica; a fresh derived load is `Origin::Created`.
+        seed_state_with_origin(&derived, generation, manifest, workspace::Origin::Created);
         let mut meta = read_meta(ws, id);
         meta.replica_id = id;
         meta.root = root.to_string_lossy().to_string();
@@ -2079,6 +2335,18 @@ mod tests {
         drop(derived);
         drop(zero);
         let root1 = workspace::replica_root(&ws.root, 1);
+        let state1 = workspace::replica_state(&ws.state, 1);
+        // Eviction requires a committed, Fleet-created root with a strong identity.
+        seed_state_with_origin(
+            &Workspace {
+                state: state1,
+                root: root1.clone(),
+                ..ws.clone()
+            },
+            0,
+            &Manifest::empty(),
+            workspace::Origin::Created,
+        );
         fs::write(root1.join("untracked.tmp"), b"local").unwrap();
         let mut meta = read_meta(&ws, 1);
         meta.last_used_at = Some(0);
@@ -2153,6 +2421,281 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_state_directory_does_not_wipe_a_derived_root() {
+        let base = temp("root-only-claim");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
+        fs::write(root1.join("third-party.txt"), b"third party\n").unwrap();
+        fs::remove_dir_all(&state1).unwrap();
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(
+            claimed.replica_id, 2,
+            "creation moves past the root-only slot"
+        );
+        assert_eq!(
+            fs::read(root1.join("third-party.txt")).unwrap(),
+            b"third party\n",
+            "a root-only slot is never wiped"
+        );
+        assert!(!state1.exists());
+        assert!(replica_exists(&ws, 1), "the root-only slot still exists");
+        assert_eq!(count_replicas(&ws, 4), 3, "it counts against maxReplicas");
+
+        let info = listed(&ws, 1);
+        let cause = info.recovery.as_ref().expect("the slot is reported");
+        assert_eq!(cause.code, "ROOT_MISMATCH");
+        assert_eq!(
+            cause.data.as_ref().unwrap()["reason"],
+            "unrecorded",
+            "the cause names the unrecorded root"
+        );
+        assert_eq!(
+            cause.data.as_ref().unwrap()["root"],
+            root1.to_string_lossy().as_ref(),
+            "the cause names the root path"
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn a_full_pool_with_an_unrecorded_root_reports_recovery() {
+        let base = temp("root-only-full");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(root1.join("third-party.txt"), b"third party\n").unwrap();
+        fs::remove_dir_all(&state1).unwrap();
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        let mut full = request("victim");
+        full.max_replicas = Some(2);
+        let error = claim(&ws, &full, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        let data = error.data.unwrap();
+        assert_eq!(data["replicaId"], 1);
+        assert_eq!(data["cause"]["code"], "ROOT_MISMATCH");
+        assert_eq!(data["cause"]["data"]["reason"], "unrecorded");
+        assert_eq!(data["statePath"], state1.to_string_lossy().as_ref());
+        assert_eq!(data["rootPath"], root1.to_string_lossy().as_ref());
+
+        // `prefer` reports the same cause instead of falling through or exhausting.
+        let mut prefer = request("victim-prefer");
+        prefer.max_replicas = Some(2);
+        prefer.prefer = Some(1);
+        let error = claim(&ws, &prefer, load_policy(&ws)).unwrap_err();
+        assert_eq!(error.code, "RECOVERY_REQUIRED");
+        assert_eq!(error.data.unwrap()["replicaId"], 1);
+        assert!(root1.join("third-party.txt").exists());
+        drop(zero);
+    }
+
+    #[test]
+    fn a_state_directory_without_committed_state_retains_a_nonempty_root() {
+        let base = temp("unrecorded-heal");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::remove_file(state1.join("state.json")).unwrap();
+        fs::remove_file(state1.join("manifest.json")).unwrap();
+        fs::write(root1.join("third-party.txt"), b"third party\n").unwrap();
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(
+            claimed.replica_id, 2,
+            "healing returns the cause, not a wipe"
+        );
+        assert_eq!(
+            fs::read(root1.join("third-party.txt")).unwrap(),
+            b"third party\n"
+        );
+        assert_eq!(
+            listed(&ws, 1).recovery.as_ref().map(|cause| cause.code),
+            Some("ROOT_MISMATCH")
+        );
+        assert_eq!(
+            listed(&ws, 1)
+                .recovery
+                .as_ref()
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap()["reason"],
+            "unrecorded"
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn removing_only_state_json_is_retained() {
+        let base = temp("root-only-manifest");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        fs::write(root1.join("keep"), b"keep\n").unwrap();
+        fs::remove_file(state1.join("state.json")).unwrap();
+
+        let mut hold = request("holder");
+        hold.prefer = Some(0);
+        let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+        let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+        assert_eq!(claimed.replica_id, 2);
+        assert_eq!(fs::read(root1.join("keep")).unwrap(), b"keep\n");
+        assert!(!state1.join("state.json").exists());
+        assert_eq!(
+            listed(&ws, 1).recovery.as_ref().map(|cause| cause.code),
+            Some("STORE_CORRUPT")
+        );
+        drop(claimed);
+        drop(zero);
+    }
+
+    #[test]
+    fn an_empty_or_temp_only_root_without_state_is_wiped() {
+        for (label, temporary) in [("empty", None), ("temp", Some(".fleet-tmp-old"))] {
+            let base = temp(&format!("root-only-reuse-{label}"));
+            let ws = workspace(&base);
+            seed_state(&ws, 0, &Manifest::empty());
+            let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+            fs::remove_dir_all(&state1).unwrap();
+            if let Some(name) = temporary {
+                fs::write(root1.join(name), b"temporary\n").unwrap();
+            }
+
+            let mut hold = request("holder");
+            hold.prefer = Some(0);
+            let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
+            let claimed = claim(&ws, &request("victim"), load_policy(&ws)).unwrap();
+            assert_eq!(claimed.replica_id, 1, "{label}: the empty slot is reused");
+            assert!(claimed.created, "{label}: creation made a fresh replica");
+            assert!(root1.is_dir(), "{label}: the root is recreated");
+            if let Some(name) = temporary {
+                assert!(
+                    !root1.join(name).exists(),
+                    "{label}: Fleet's temporary name is wiped"
+                );
+            }
+            drop(claimed);
+            drop(zero);
+        }
+    }
+
+    #[test]
+    fn an_idle_replica_without_a_birth_time_is_held() {
+        let base = temp("evict-no-birth");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let text = fs::read_to_string(state1.join("state.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["rootIdentity"]["birthNs"] = serde_json::Value::Null;
+        fs::write(state1.join("state.json"), value.to_string()).unwrap();
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 0);
+        assert!(root1.is_dir(), "a weak identity is never deleted");
+        assert_eq!(
+            listed(&ws, 1).eviction_hold,
+            Some(EvictionHold::WeakRootIdentity)
+        );
+    }
+
+    #[test]
+    fn an_idle_replica_without_a_recorded_identity_is_held() {
+        let base = temp("evict-no-identity");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let text = fs::read_to_string(state1.join("state.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("rootIdentity");
+        fs::write(state1.join("state.json"), value.to_string()).unwrap();
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 0);
+        assert!(
+            root1.is_dir(),
+            "a missing recorded identity is never deleted"
+        );
+        assert_eq!(
+            listed(&ws, 1).eviction_hold,
+            Some(EvictionHold::WeakRootIdentity)
+        );
+    }
+
+    #[test]
+    fn an_idle_adopted_derived_replica_is_not_evicted() {
+        let base = temp("evict-adopted");
+        let ws = workspace(&base);
+        seed_state(&ws, 0, &Manifest::empty());
+        let (state1, root1) = seed_derived(&ws, 1, 1, &Manifest::empty());
+        let text = fs::read_to_string(state1.join("state.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["origin"] = serde_json::Value::String("adopted".into());
+        fs::write(state1.join("state.json"), value.to_string()).unwrap();
+        let mut meta = read_meta(&ws, 1);
+        meta.last_used_at = Some(0);
+        workspace::write_json_atomic(&meta_path(&ws, 1), &meta).unwrap();
+
+        assert_eq!(sweep_idle(&ws, &idle_policy(3, 1)).unwrap(), 0);
+        assert!(root1.is_dir(), "an adopted derived root is never evicted");
+        assert_eq!(listed(&ws, 1).eviction_hold, Some(EvictionHold::NotOwned));
+    }
+
+    #[test]
+    fn adopting_over_a_journal_without_state_is_refused() {
+        let base = temp("adopt-journal");
+        let ws = workspace(&base);
+        fs::write(ws.root.join("keep"), b"keep\n").unwrap();
+        fs::write(ws.state.join("journal.json"), br#"{"txnId":"t"}"#).unwrap();
+
+        let error = match workspace::open_workspace(
+            "test",
+            ws.root.to_str().unwrap(),
+            true,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("adopting over a journal without state must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "STORE_CORRUPT");
+        let data = error.data.unwrap();
+        assert_eq!(
+            data["statePath"],
+            ws.state.join("state.json").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            data["journalPath"],
+            ws.state.join("journal.json").to_string_lossy().as_ref()
+        );
+        assert!(ws.state.join("journal.json").exists());
+        assert_eq!(fs::read(ws.root.join("keep")).unwrap(), b"keep\n");
+
+        fs::remove_file(ws.state.join("journal.json")).unwrap();
+        let adopted =
+            workspace::open_workspace("test", ws.root.to_str().unwrap(), true, None, None, None)
+                .unwrap();
+        assert!(adopted.state.join("state.json").exists());
+    }
+
+    #[test]
     fn a_missing_state_without_a_journal_is_a_fresh_materialization() {
         let base = temp("claim-missing-state");
         let ws = workspace(&base);
@@ -2160,7 +2703,7 @@ mod tests {
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
         fs::remove_file(state1.join("state.json")).unwrap();
         fs::remove_file(state1.join("manifest.json")).unwrap();
-        fs::write(root1.join("stale"), b"old tree").unwrap();
+        fs::write(root1.join(".fleet-tmp-old"), b"old tree").unwrap();
         let mut hold = request("holder");
         hold.prefer = Some(0);
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
@@ -2169,7 +2712,7 @@ mod tests {
         assert_eq!(claimed.replica_id, 1);
         assert_eq!(claimed.generation, 0);
         assert!(
-            !root1.join("stale").exists(),
+            !root1.join(".fleet-tmp-old").exists(),
             "a never-committed materialization is wiped and starts empty"
         );
         drop(claimed);
@@ -2258,6 +2801,16 @@ mod tests {
         drop(zero);
         let state1 = workspace::replica_state(&ws.state, 1);
         let root1 = workspace::replica_root(&ws.root, 1);
+        seed_state_with_origin(
+            &Workspace {
+                state: state1.clone(),
+                root: root1.clone(),
+                ..ws.clone()
+            },
+            0,
+            &Manifest::empty(),
+            workspace::Origin::Created,
+        );
         let ordered = ordered_candidates(&ws, &request("next"), 3);
         assert!(ordered.contains(&1));
         let mut meta = read_meta(&ws, 1);
@@ -2301,6 +2854,16 @@ mod tests {
         drop(zero);
         let state1 = workspace::replica_state(&ws.state, 1);
         let root1 = workspace::replica_root(&ws.root, 1);
+        seed_state_with_origin(
+            &Workspace {
+                state: state1.clone(),
+                root: root1.clone(),
+                ..ws.clone()
+            },
+            0,
+            &Manifest::empty(),
+            workspace::Origin::Created,
+        );
         let identity = candidate_identity(&ws, 1).unwrap();
         let mut meta = read_meta(&ws, 1);
         meta.last_used_at = Some(0);
@@ -2454,39 +3017,12 @@ mod tests {
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
-        let _guard = crate::stat::inode_reuse_guard();
-        let recorded = fs::symlink_metadata(&root1).unwrap();
-        let recorded_birth = recorded
-            .created()
-            .expect("the inode-reuse test needs a filesystem that reports a directory birth time");
-        // Replace the root with a different directory that reuses the recorded inode number.
-        fs::remove_dir(&root1).unwrap();
-        let mut reused = None;
-        for _ in 0..4096 {
-            fs::create_dir(&root1).unwrap();
-            let metadata = fs::symlink_metadata(&root1).unwrap();
-            if metadata.ino() == recorded.ino() {
-                reused = Some(metadata);
-                break;
-            }
-            fs::remove_dir(&root1).unwrap();
-        }
-        let reused = reused.unwrap_or_else(|| {
-            panic!(
-                "the filesystem did not reuse inode {} in 4096 attempts; the inode-reuse test cannot run here",
-                recorded.ino()
-            )
-        });
-        let reused_birth = reused
-            .created()
-            .expect("the replacement root must report a birth time");
-        assert_ne!(
-            reused_birth, recorded_birth,
-            "the replacement root must have a new birth time"
-        );
+        let recorded = replace_root_with_a_reused_inode(&root1);
+        // The fixture may have started from a fresh original; the state must record it.
+        set_root_identity(&state1, recorded);
         assert_eq!(
             workspace::current_root_identity(&root1).unwrap().ino,
-            recorded.ino(),
+            recorded.ino,
             "the replacement has the recorded inode number"
         );
 

@@ -1083,6 +1083,16 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await holdZero.release();
       }
       assert.ok(freshDerived.replicaId >= 1);
+      // A never-synced root with content is now an unrecorded root, not an idle replica. Commit
+      // an empty/Created baseline so the held replica survives the sweep for the intended reason.
+      await syncWorkspace(client, {
+        workspaceId,
+        source,
+        root,
+        excludes: [],
+        mode: 'apply',
+        claim: freshDerived,
+      });
       const freshRoot = `${root}.fleet/replicas/${freshDerived.replicaId}`;
       fs.writeFileSync(path.join(freshRoot, 'keep.tmp'), 'keep\n');
       await new Promise((resolve) => setTimeout(resolve, 1200));
@@ -1136,11 +1146,15 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     const writeState = (directory, replicaRoot, generation, digest, manifestEntries) => {
       fs.mkdirSync(replicaRoot, { recursive: true });
       fs.mkdirSync(directory, { recursive: true });
-      fs.writeFileSync(path.join(directory, 'state.json'), JSON.stringify({
-        root: replicaRoot,
-        generation,
-        manifestDigest: digest,
-      }));
+      // The eviction gate requires a created origin, a loadable state/manifest and a recorded
+      // birth time matching the real root. Write birthNs as raw digits: it is above Number's
+      // safe integer range and must not be round-tripped through a JS number.
+      const stat = fs.statSync(replicaRoot, { bigint: true });
+      if (typeof stat.birthtimeNs !== 'bigint') {
+        throw new Error('the sweep-race fixture needs a filesystem that reports a birth time');
+      }
+      const stateJson = `{"root":${JSON.stringify(replicaRoot)},"generation":${generation},"manifestDigest":${JSON.stringify(digest)},"origin":"created","rootIdentity":{"dev":${stat.dev},"ino":${stat.ino},"birthNs":${stat.birthtimeNs}}}`;
+      fs.writeFileSync(path.join(directory, 'state.json'), stateJson);
       fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({
         entries: manifestEntries,
         digest,
@@ -1174,7 +1188,8 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
           replicaId: 1,
           root: rootOne,
           createdAt: 1,
-          lastUsedAt: Date.now(),
+          // Idle for the 10 ms sweeper but not for the holder's default 168 h sweep.
+          lastUsedAt: Date.now() - 1000,
         }));
         const holder = await acquireClaim(setup, {
           excludes: [],
@@ -1187,10 +1202,14 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
             beforeVictim.replicas.some((replica) => replica.replicaId === 1),
             'the victim candidate must exist before the victim claim starts',
           );
+          // Compile both matchers before the victim starts: the sweeper's claim must reach its
+          // agent immediately after the race delay, without an extra round trip.
+          const victimDigest = await compileMatcherDigest(victimClient, []);
+          const sweeperDigest = await compileMatcherDigest(sweeper, []);
           let victimSettled = false;
           const victimRun = acquireClaim(victimClient, {
             excludes: [],
-            matcherDigest: await compileMatcherDigest(victimClient, []),
+            matcherDigest: victimDigest,
             workspaceId,
             root,
             owner: 'session:race-victim',
@@ -1206,10 +1225,10 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
             victimSettled = true;
             return { claim: null, error };
           });
-          // 200k entries keep the victim enumerating while the sweeper lands. The sweep must
-          // start immediately after this check; no extra round trip may give the victim time to
-          // win. If the timer itself is delayed past the whole claim under load, retry.
-          await new Promise((resolve) => setTimeout(resolve, 20));
+          // 200k entries keep the victim enumerating while the sweeper lands. Start the sweep in
+          // the same tick as the victim request: a loaded test runner can delay a timer past the
+          // whole claim. If the victim nevertheless wins, retry on a fresh workspace.
+          await new Promise((resolve) => setImmediate(resolve));
           if (victimSettled) {
             const settled = await victimRun;
             if (settled.claim !== null) {
@@ -1222,7 +1241,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
 
           const sweepRun = acquireClaim(sweeper, {
             excludes: [],
-            matcherDigest: await compileMatcherDigest(sweeper, []),
+            matcherDigest: sweeperDigest,
             workspaceId,
             root,
             owner: 'session:race-sweeper',

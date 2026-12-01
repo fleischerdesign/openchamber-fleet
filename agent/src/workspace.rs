@@ -896,6 +896,85 @@ pub fn safe_directory(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// An error from the mutating workspace open. Most failures keep the protocol code carried by
+/// their message; the refusal to adopt over a journal also carries the two paths for a human.
+#[derive(Debug)]
+pub struct OpenError {
+    pub code: &'static str,
+    pub message: String,
+    pub data: Option<serde_json::Value>,
+}
+
+impl OpenError {
+    fn with_data(code: &'static str, message: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: Some(data),
+        }
+    }
+}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        let mut parts = message.splitn(2, ' ');
+        let candidate = parts.next().unwrap_or("INTERNAL").trim_end_matches(':');
+        let rest = parts.next().unwrap_or(&message).to_string();
+        const CODES: &[&str] = &[
+            "WORKSPACE_UNKNOWN",
+            "WORKSPACE_BUSY",
+            "WORKSPACE_ROOT_CONFLICT",
+            "WORKSPACE_UNMANAGED",
+            "PLAN_STALE",
+            "RECOVERY_REQUIRED",
+            "GENERATION_MISMATCH",
+            "PATH_UNSAFE",
+            "UNSUPPORTED_METADATA",
+            "PLAN_MISMATCH",
+            "INVALID_REQUEST",
+            "DEST_EXISTS",
+            "NOT_FOUND",
+            "PERMISSION_DENIED",
+            "RESOURCE_EXHAUSTED",
+            "MANIFEST_MISMATCH",
+            "STORE_CORRUPT",
+            "WORKSPACE_MANAGED",
+            "POLICY_MISMATCH",
+            "OWNERSHIP_REQUIRED",
+            "NAME_COLLISION",
+            "ROOT_MISMATCH",
+            "STATE_TOO_OLD",
+            "STATE_TOO_NEW",
+        ];
+        let code = if CODES.contains(&candidate) {
+            CODES
+                .iter()
+                .copied()
+                .find(|known| *known == candidate)
+                .unwrap_or("INTERNAL")
+        } else {
+            "INTERNAL"
+        };
+        Self {
+            code,
+            message: rest,
+            data: None,
+        }
+    }
+}
+
+impl From<&str> for OpenError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
 pub fn open_workspace(
     id: &str,
     root_input: &str,
@@ -903,7 +982,7 @@ pub fn open_workspace(
     expected_root: Option<&str>,
     expected_manifest: Option<&str>,
     expected_state: Option<&str>,
-) -> Result<Workspace, String> {
+) -> Result<Workspace, OpenError> {
     validate_workspace_id(id)?;
     let _lock = registry_lock()?;
     let root = resolve_root(root_input)?;
@@ -946,7 +1025,8 @@ pub fn open_workspace(
                 "workspace {id} is registered at {} not {}",
                 value.root,
                 root.display()
-            ));
+            )
+            .into());
         }
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
@@ -992,6 +1072,22 @@ pub fn open_workspace(
         return Err(format!(
             "WORKSPACE_UNMANAGED {} exists and is not managed; pass adopt=true to take it over",
             root.display()
+        )
+        .into());
+    }
+    // An adoption must never write state over a journal whose state is gone: the journal is the
+    // only record of that transaction. The human moves it aside deliberately and plans again.
+    if fs::symlink_metadata(&journal_file).is_ok() {
+        return Err(OpenError::with_data(
+            "STORE_CORRUPT",
+            format!(
+                "{} has a journal but no state; move the journal aside deliberately before adopting (see SPEC 7.7)",
+                state_file.display()
+            ),
+            serde_json::json!({
+                "statePath": state_file.to_string_lossy(),
+                "journalPath": journal_file.to_string_lossy(),
+            }),
         ));
     }
     if exists && expected_manifest.is_some() {

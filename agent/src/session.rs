@@ -436,10 +436,10 @@ impl Session {
         let expected_state = request.params.get("expectedState").and_then(Value::as_str);
         let opened = if read_only {
             // A reader must never create a state directory, a root or a manifest.
-            workspace::preview_workspace(id, root, false)
+            workspace::preview_workspace(id, root, false).map_err(workspace::OpenError::from)
         } else if unmanaged {
             // Scratch has no managed tree and therefore no state, journal or manifest.
-            workspace::open_unmanaged(id, root)
+            workspace::open_unmanaged(id, root).map_err(workspace::OpenError::from)
         } else {
             workspace::open_workspace(
                 id,
@@ -466,7 +466,10 @@ impl Session {
                 self.registry.insert(workspace);
                 Action::Reply(rpc::response(&request.id, result))
             }
-            Err(error) => Action::Reply(error_response(&request.id, &error)),
+            Err(error) => Action::Reply(match error.data {
+                Some(data) => rpc::error_data(&request.id, error.code, &error.message, false, data),
+                None => error_response(&request.id, &error.to_string()),
+            }),
         }
     }
 

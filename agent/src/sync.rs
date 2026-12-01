@@ -3438,45 +3438,64 @@ mod tests {
         inspect(&replica.state).unwrap().unwrap()
     }
 
+    fn record_pre(record: &mut TxnRecord, path: &str, identity: stat::ObjectIdentity) {
+        let entry = record
+            .pre
+            .iter_mut()
+            .find(|entry| entry.path == path)
+            .expect("the journal records the planned path");
+        entry.identity = identity;
+    }
+
     /// Remove a directory and recreate it until the filesystem hands back the same inode number,
     /// optionally with a child. The fixture must prove the reuse happened: a replacement with a
-    /// new birth time is what makes the identity test meaningful. Fail with a clear message when
-    /// the filesystem cannot force reuse in a bounded number of attempts.
-    fn replace_directory_with_a_reused_inode(path: &Path, mode: u32, child: Option<&str>) {
+    /// new birth time is what makes the identity test meaningful. A freed inode can be taken by
+    /// another test thread, so a failed attempt starts again from a fresh original directory; the
+    /// returned identity is the one the caller must record in the journal/state. Fail with a clear
+    /// message only when even fresh originals cannot be reused.
+    fn replace_directory_with_a_reused_inode(
+        path: &Path,
+        mode: u32,
+        child: Option<&str>,
+    ) -> stat::ObjectIdentity {
         use std::os::unix::fs::MetadataExt;
         let _guard = crate::stat::inode_reuse_guard();
-        let original = fs::symlink_metadata(path).unwrap();
-        let original_birth = original
-            .created()
-            .expect("the inode-reuse test needs a filesystem that reports a directory birth time");
-        fs::remove_dir(path).unwrap();
-        for _ in 0..4096 {
-            fs::create_dir(path).unwrap();
-            let metadata = fs::symlink_metadata(path).unwrap();
-            if metadata.ino() == original.ino() {
-                let birth = metadata
-                    .created()
-                    .expect("the recreated directory must report a birth time");
-                assert_ne!(
-                    birth, original_birth,
-                    "the recreated directory must have a new birth time"
-                );
-                assert!(
-                    !stat::ObjectIdentity::of(&original)
-                        .matches(&stat::ObjectIdentity::of(&metadata)),
-                    "the recreated directory must not match the replaced identity"
-                );
-                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-                if let Some(child) = child {
-                    fs::write(path.join(child), b"third party\n").unwrap();
-                }
-                return;
+        for _ in 0..64 {
+            if !path.exists() {
+                fs::create_dir(path).unwrap();
             }
+            let original = fs::symlink_metadata(path).unwrap();
+            let original_birth = original.created().expect(
+                "the inode-reuse test needs a filesystem that reports a directory birth time",
+            );
+            let original_identity = stat::ObjectIdentity::of(&original);
             fs::remove_dir(path).unwrap();
+            for _ in 0..64 {
+                fs::create_dir(path).unwrap();
+                let metadata = fs::symlink_metadata(path).unwrap();
+                if metadata.ino() == original.ino() {
+                    let birth = metadata
+                        .created()
+                        .expect("the recreated directory must report a birth time");
+                    assert_ne!(
+                        birth, original_birth,
+                        "the recreated directory must have a new birth time"
+                    );
+                    assert!(
+                        !original_identity.matches(&stat::ObjectIdentity::of(&metadata)),
+                        "the recreated directory must not match the replaced identity"
+                    );
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+                    if let Some(child) = child {
+                        fs::write(path.join(child), b"third party\n").unwrap();
+                    }
+                    return original_identity;
+                }
+                fs::remove_dir(path).unwrap();
+            }
         }
         panic!(
-            "the filesystem did not reuse inode {} at {} in 4096 attempts; the inode-reuse test cannot run here",
-            original.ino(),
+            "the filesystem did not reuse a fresh directory inode at {}; the inode-reuse test cannot run here",
             path.display()
         );
     }
@@ -3924,7 +3943,10 @@ mod tests {
                 vec![("d", "overwrite")]
             );
             persist_applying(&mut txn, &replica);
-            replace_directory_with_a_reused_inode(&root.join("d"), 0o700, None);
+            let original = replace_directory_with_a_reused_inode(&root.join("d"), 0o700, None);
+            // The fixture may have started from a fresh original; the journal must name it.
+            record_pre(&mut txn, "d", original);
+            persist(&replica, &txn).unwrap();
             let mut loaded = applied_journal(&replica);
             let error = resume(&mut loaded, &mut replica).unwrap_err();
             assert_eq!(
@@ -3956,7 +3978,9 @@ mod tests {
             let planned = plan(&mut txn, &replica).unwrap();
             assert_eq!(planned.changes.len(), 1);
             persist_applying(&mut txn, &replica);
-            replace_directory_with_a_reused_inode(&root.join("gone"), 0o700, None);
+            let original = replace_directory_with_a_reused_inode(&root.join("gone"), 0o700, None);
+            record_pre(&mut txn, "gone", original);
+            persist(&replica, &txn).unwrap();
             let mut loaded = applied_journal(&replica);
             let (_, _, skipped) = resume(&mut loaded, &mut replica).unwrap();
             assert_eq!(
@@ -3978,6 +4002,7 @@ mod tests {
     /// new inode or a new birth time is enough; when the allocator reuses the inode, the birth time
     /// still differs. Fail clearly when a bounded retry cannot produce a different identity.
     fn replace_with_a_different_identity(path: &Path) -> fs::Metadata {
+        let _guard = crate::stat::inode_reuse_guard();
         let original = fs::symlink_metadata(path).unwrap();
         let identity = stat::ObjectIdentity::of(&original);
         fs::remove_dir(path).unwrap();

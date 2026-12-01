@@ -627,6 +627,143 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     }
   });
 
+  test('adopting over a journal without state is refused with both paths', { timeout: 60_000 }, async () => {
+    const name = 'adopt-journal-no-state';
+    const root = rootFor(name);
+    const stateDir = stateOf(name);
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'journal.json'), JSON.stringify({ txnId: 't' }));
+    fs.writeFileSync(path.join(root, 'keep'), 'keep\n');
+    const client = await connectProcess(binary);
+    try {
+      await assert.rejects(
+        openWorkspace(client, name, root, true),
+        (error) => {
+          assert.equal(error.code, 'STORE_CORRUPT', String(error));
+          assert.equal(error.details.statePath, path.join(stateDir, 'state.json'));
+          assert.equal(error.details.journalPath, path.join(stateDir, 'journal.json'));
+          return true;
+        },
+      );
+      assert.equal(fs.readFileSync(path.join(root, 'keep'), 'utf8'), 'keep\n');
+      assert.equal(fs.existsSync(path.join(stateDir, 'journal.json')), true);
+
+      fs.rmSync(path.join(stateDir, 'journal.json'));
+      const adopted = await openWorkspace(client, name, root, true);
+      assert.equal(adopted.state, 'READY', JSON.stringify(adopted));
+    } finally {
+      client.close();
+    }
+  });
+
+  test('a removed derived state directory retains its root and slot', { timeout: 120_000 }, async () => {
+    const name = 'root-only-derived';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
+    let zero;
+    let derived;
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      zero = await acquireClaim(client, { ...options, prefer: 0 });
+      derived = await acquireClaim(client, { ...options, prefer: 1 });
+      assert.equal(derived.replicaId, 1);
+      await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
+      const derivedRoot = derived.root;
+      await derived.release();
+      derived = undefined;
+
+      const stateOne = replicaStateOf(name, 1);
+      fs.rmSync(stateOne, { recursive: true, force: true });
+      fs.writeFileSync(path.join(derivedRoot, 'third-party.txt'), 'third party\n');
+
+      const pool = await poolStatus(client, name, root);
+      const info = pool.replicas.find((replica) => replica.replicaId === 1);
+      assert.ok(info, 'the root-only slot is listed');
+      assert.equal(info.recovery.code, 'ROOT_MISMATCH', JSON.stringify(pool));
+      assert.equal(info.recovery.data.reason, 'unrecorded', JSON.stringify(pool));
+
+      const claimed = await acquireClaim(client, {
+        ...options,
+        owner: 'session:after-removed-state',
+        maxReplicas: 4,
+      });
+      try {
+        assert.equal(claimed.replicaId, 2, 'creation moves past the root-only slot');
+      } finally {
+        await claimed.release();
+      }
+      assert.equal(
+        fs.readFileSync(path.join(derivedRoot, 'third-party.txt'), 'utf8'),
+        'third party\n',
+        'the unrecorded root is never wiped',
+      );
+      assert.equal(fs.existsSync(stateOne), false);
+    } finally {
+      if (derived) await derived.release().catch(() => {});
+      if (zero) await zero.release().catch(() => {});
+      client.close();
+    }
+  });
+
+  test('an adopted derived replica reports an eviction hold and is not evicted', { timeout: 120_000 }, async () => {
+    const name = 'eviction-hold-adopted';
+    const root = rootFor(name);
+    const source = sourceTree(name, { k: 'k\n' });
+    const client = await connectProcess(binary);
+    let zero;
+    let derived;
+    let claim;
+    try {
+      await syncWorkspace(client, { workspaceId: name, source, root, excludes: [], mode: 'apply' });
+      const matcherDigest = await compileMatcherDigest(client, []);
+      const options = { workspaceId: name, root, excludes: [], matcherDigest };
+      zero = await acquireClaim(client, { ...options, prefer: 0 });
+      derived = await acquireClaim(client, { ...options, prefer: 1 });
+      assert.equal(derived.replicaId, 1);
+      await syncWorkspace(client, { ...options, source, mode: 'apply', claim: derived });
+      const derivedRoot = derived.root;
+      await derived.release();
+      derived = undefined;
+      await zero.release();
+      zero = undefined;
+
+      const stateFile = path.join(replicaStateOf(name, 1), 'state.json');
+      const before = fs.readFileSync(stateFile, 'utf8');
+      const changed = before.replace(/"origin"\s*:\s*"created"/, '"origin":"adopted"');
+      assert.notEqual(changed, before, 'the fixture rewrites only the origin');
+      fs.writeFileSync(stateFile, changed);
+      const metaFile = path.join(replicaStateOf(name, 1), 'meta.json');
+      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      meta.lastUsedAt = 0;
+      fs.writeFileSync(metaFile, JSON.stringify(meta));
+
+      claim = await acquireClaim(client, {
+        ...options,
+        prefer: 0,
+        maxReplicas: 3,
+        idleMs: 1,
+      });
+      await claim.release();
+      claim = undefined;
+
+      assert.ok(fs.existsSync(derivedRoot), 'an adopted derived root is not evicted');
+      const pool = await poolStatus(client, name, root);
+      const info = pool.replicas.find((replica) => replica.replicaId === 1);
+      assert.ok(info, 'the held replica is listed');
+      assert.equal(info.evictionHold, 'not-owned', JSON.stringify(pool));
+      assert.equal(info.recovery, undefined, JSON.stringify(pool));
+    } finally {
+      if (claim) await claim.release().catch(() => {});
+      if (derived) await derived.release().catch(() => {});
+      if (zero) await zero.release().catch(() => {});
+      client.close();
+    }
+  });
+
   test('r1: a third party that changes a planned path after a crash is never overwritten', { timeout: 240_000 }, async () => {
     const cases = [
       {
