@@ -149,6 +149,13 @@ enum ClaimKind {
     Recovery,
 }
 
+/// The live on-disk registration for a cached workspace object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveRegistration {
+    Managed,
+    Scratch,
+}
+
 #[allow(dead_code)]
 struct ClaimBinding {
     workspace_id: String,
@@ -998,6 +1005,68 @@ impl Session {
             )),
             Err(error) => Action::Reply(error_response(&request.id, &error)),
         }
+    }
+
+    /// The live registration for a cached workspace object. A missing entry, an unreadable scratch
+    /// entry, or a registration that names another root is `WORKSPACE_UNMANAGED`; a corrupt
+    /// managed state is `STORE_CORRUPT`. The cached object is never proof of its own registration.
+    fn live_registration(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Result<LiveRegistration, String> {
+        let state_file = workspace.state.join("state.json");
+        if state_file.exists() {
+            let text = fs::read_to_string(&state_file).map_err(|error| {
+                format!(
+                    "STORE_CORRUPT workspace state {} cannot be read: {error}",
+                    state_file.display()
+                )
+            })?;
+            let value: workspace::WorkspaceState =
+                serde_json::from_str(&text).map_err(|error| {
+                    format!(
+                        "STORE_CORRUPT workspace state {} is corrupt: {error}",
+                        state_file.display()
+                    )
+                })?;
+            if !workspace::root_path_matches(&value.root, &workspace.root) {
+                return Err(format!(
+                    "WORKSPACE_UNMANAGED workspace {} registration names another root: registered at {} not {}; a cached workspace object is not proof",
+                    workspace.id,
+                    value.root,
+                    workspace.root.display()
+                ));
+            }
+            return Ok(LiveRegistration::Managed);
+        }
+        let scratch_file = workspace.state.join("scratch.json");
+        if !scratch_file.exists() {
+            return Err(format!(
+                "WORKSPACE_UNMANAGED workspace {} is no longer registered",
+                workspace.id
+            ));
+        }
+        let text = fs::read_to_string(&scratch_file).map_err(|error| {
+            format!(
+                "WORKSPACE_UNMANAGED workspace {} has an unreadable scratch entry: {error}",
+                workspace.id
+            )
+        })?;
+        let value: workspace::ScratchState = serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "WORKSPACE_UNMANAGED workspace {} has an unreadable scratch entry: {error}",
+                workspace.id
+            )
+        })?;
+        if !workspace::root_path_matches(&value.root, &workspace.root) {
+            return Err(format!(
+                "WORKSPACE_UNMANAGED workspace {} registration names another root: registered at {} not {}; a cached workspace object is not proof",
+                workspace.id,
+                value.root,
+                workspace.root.display()
+            ));
+        }
+        Ok(LiveRegistration::Scratch)
     }
 
     /// Store operations address a workspace by id and do not need `workspace.open` on this
@@ -1954,6 +2023,9 @@ impl Session {
                 false,
             ));
         };
+        if let Err(error) = self.live_registration(workspace) {
+            return Action::Reply(error_response(&request.id, &error));
+        }
         let target = match workspace::safe_join(&workspace.root, path, true) {
             Ok(path) => path,
             Err(error) => {
@@ -2025,6 +2097,9 @@ impl Session {
             .get("replicaId")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        if let Err(error) = self.live_registration(workspace) {
+            return Action::Reply(error_response(&request.id, &error));
+        }
         let root = match self.replica_root(workspace, replica_id) {
             Ok(root) => root,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
@@ -2721,6 +2796,18 @@ impl Session {
                     "workspace has no registered scratch entry",
                     false,
                 ));
+            }
+            match self.live_registration(&workspace) {
+                Ok(LiveRegistration::Scratch) => {}
+                Ok(LiveRegistration::Managed) => {
+                    return Action::Reply(rpc::error(
+                        &request.id,
+                        "LEASE_UNKNOWN",
+                        "a claimId is required for a managed workspace",
+                        false,
+                    ))
+                }
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
             }
             (
                 String::new(),
@@ -4497,6 +4584,128 @@ mod tests {
             !state_dir.exists(),
             "the completion write recreated the state directory"
         );
+    }
+
+    #[test]
+    fn exec_start_rejects_a_cached_scratch_object_registered_to_another_root() {
+        let (root, state, _env) = pool_workspace("exec-reregister");
+        let elsewhere = root.with_file_name("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"scratch-q","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        // The old session keeps this object after the entry is removed and re-registered.
+        let stale = session.registry.get("scratch-q").cloned().unwrap();
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"scratch-q","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        let owner = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"own","method":"workspace.open","params":{
+                "workspaceId":"owner","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(owner.get("result").is_some(), "{owner}");
+        let scratch = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s","method":"workspace.open","params":{
+                "workspaceId":"scratch-q","root":elsewhere.to_string_lossy(),"unmanaged":true}}),
+        );
+        assert!(scratch.get("result").is_some(), "{scratch}");
+        session.registry.insert(stale);
+
+        let exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":"scratch-q","argv":["sh","-c","touch started"]}}),
+        );
+        assert_eq!(exec["error"]["code"], "WORKSPACE_UNMANAGED", "{exec}");
+        assert!(
+            exec["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("another root"),
+            "{exec}"
+        );
+        assert!(
+            !root.join("started").exists(),
+            "the old session ran in the owner's root"
+        );
+        assert!(!state.join("scratch-q/jobs").exists());
+    }
+
+    #[test]
+    fn transfer_put_and_get_require_a_live_matching_registration() {
+        let (root, state, _env) = pool_workspace("transfer-live");
+        let elsewhere = root.with_file_name("transfer-elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let digest = format!("sha256:{}", sha256_hex(b""));
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"scratch-t","root":root.to_string_lossy(),"unmanaged":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let stale = session.registry.get("scratch-t").cloned().unwrap();
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"scratch-t","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(!state.join("scratch-t").exists());
+
+        for method in ["transfer.put", "transfer.get"] {
+            let response = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"t","method":method,"params":{
+                    "workspaceId":"scratch-t","path":"uploaded.txt","digest":digest,"size":0}}),
+            );
+            assert_eq!(
+                response["error"]["code"], "WORKSPACE_UNMANAGED",
+                "{method}: {response}"
+            );
+        }
+        assert!(!root.join("uploaded.txt").exists());
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".fleet-upload-")
+        }));
+
+        let reopened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s","method":"workspace.open","params":{
+                "workspaceId":"scratch-t","root":elsewhere.to_string_lossy(),"unmanaged":true}}),
+        );
+        assert!(reopened.get("result").is_some(), "{reopened}");
+        session.registry.insert(stale);
+        let mismatched = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"transfer.put","params":{
+                "workspaceId":"scratch-t","path":"uploaded.txt","digest":digest,"size":0}}),
+        );
+        assert_eq!(
+            mismatched["error"]["code"], "WORKSPACE_UNMANAGED",
+            "{mismatched}"
+        );
+        assert!(!root.join("uploaded.txt").exists());
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".fleet-upload-")
+        }));
     }
 
     #[test]

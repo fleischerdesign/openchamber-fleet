@@ -1071,9 +1071,11 @@ cwd?, env?, timeoutMs?, output?}`
   the same identity before repairing and reports `ROOT_MISMATCH`, never `INTERNAL`.
 - An unmanaged/scratch workspace has no managed manifest and no apply, so it may run without a
   claim. Register it with `workspace.open {unmanaged:true}`; it has no state directory, journal or
-  manifest. A claim-less start rechecks the entry: `state.json` is `LEASE_UNKNOWN`, `scratch.json`
-  allows the run, and neither is `WORKSPACE_UNMANAGED`. A cached workspace object is not proof of a
-  surviving registration. This is the only exception; a managed workspace always requires a claim.
+  manifest. A claim-less start rechecks the entry: `state.json` is `LEASE_UNKNOWN`, a readable
+  `scratch.json` naming the same root as the cached object allows the run, and a missing,
+  unreadable or differently rooted entry is `WORKSPACE_UNMANAGED`. A cached workspace object is
+  never proof; the registration must exist and name the same root. This is the only exception; a
+  managed workspace always requires a claim.
 - One claim cannot run two jobs concurrently (`WORKSPACE_BUSY`); another replica runs in parallel.
 - `env` replaces the base environment except `HOME`, `PATH`, `LANG=C.UTF-8`, `TZ=UTC`. `PATH` is the
   agent process PATH (node-local); declared entries may override any of them.
@@ -1110,8 +1112,14 @@ outside the workspace. The controller verifies the digest itself.
 `stream.end` verifies size and digest, fsyncs the temporary file and publishes it atomically.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
 `transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
-special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. The controller decides
-which root is scratch; the agent enforces the root boundary, not a scratch identity.
+special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. Both methods require a live
+registration for the id whose recorded root matches the cached workspace root, checked before any
+path, lock or `.fleet-upload-*` temporary is touched: a removed entry or a registration naming
+another root is `WORKSPACE_UNMANAGED`, and an unreadable managed state is `STORE_CORRUPT`. A cached
+workspace object is never proof. Transfer takes no claim, so a registered managed replica is
+served as before; the check only proves that the cached object still names the live entry. The
+controller decides which root is scratch; the agent enforces the root boundary, not a scratch
+identity.
 
 ## 10. Errors
 

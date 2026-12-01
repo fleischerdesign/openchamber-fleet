@@ -43,10 +43,13 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   prefix) with the same root and an idle state is converted once: the state directory is renamed
   to `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed, then the
   scratch entry is written. Other ids stay `WORKSPACE_MANAGED`.
-- Scratch (`UNMANAGED`) has no claim: `transfer.put` and `exec.start` without a claim work against
-  it. A claim-less `exec.start` requires the live entry: `state.json` is `LEASE_UNKNOWN`,
-  `scratch.json` allows the run, and neither is `WORKSPACE_UNMANAGED`. `replica.claim`, `store.*`
-  and sync refuse scratch. `workspace.list` reports it with `kind:"scratch"` and
+- Scratch (`UNMANAGED`) has no claim: `transfer.put`/`transfer.get` and `exec.start` without a
+  claim work against it only while the live registration names the same root as the cached object.
+  A claim-less `exec.start` requires `state.json` → `LEASE_UNKNOWN` or a readable `scratch.json`
+  naming the cached root; a missing, unreadable or differently rooted entry is
+  `WORKSPACE_UNMANAGED`. Transfer additionally accepts a live managed `state.json` naming the same
+  root (it takes no claim) and reports `STORE_CORRUPT` for an unreadable managed state. A cached
+  workspace object is never proof. `replica.claim`, `store.*` and sync refuse scratch. `workspace.list` reports it with `kind:"scratch"` and
   `state:"UNMANAGED"`; `workspace.remove` deletes only its state directory and keeps the root. A
   running claim-less job continues in the surviving root; its later record write is dropped, and a
   new id may adopt that root.
