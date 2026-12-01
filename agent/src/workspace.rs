@@ -1369,6 +1369,7 @@ pub fn open_workspace(
             )
             .into());
         }
+        remove_stale_scratch_marker(&state);
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(&manifest_file).map_err(io_message)?)
                 .map_err(|error| format!("STORE_CORRUPT workspace manifest is corrupt: {error}"))?;
@@ -1476,6 +1477,7 @@ pub fn open_workspace(
     // two leaves an unmanaged root, never a state file without a manifest.
     write_json_atomic(&manifest_file, &manifest)?;
     write_json_atomic(&state_file, &value)?;
+    remove_stale_scratch_marker(&state);
     let _ = crate::store::backfill(&state, &manifest);
     Ok(Workspace {
         id: id.to_string(),
@@ -1591,6 +1593,32 @@ pub fn preview_workspace(
         policy: value.policy,
         root_identity: value.root_identity,
     })
+}
+
+/// A directory that carries managed markers is a managed workspace even when a stale
+/// `scratch.json` is still beside them. The marker check never follows a symlink: a managed state
+/// file or journal is enough to keep the directory out of every scratch TTL candidate.
+fn has_managed_markers(state: &Path) -> bool {
+    for name in ["state.json", "journal.json", "manifest.json"] {
+        if fs::symlink_metadata(state.join(name)).is_ok() {
+            return true;
+        }
+    }
+    fs::symlink_metadata(state.join("manifests"))
+        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Drop a leftover scratch marker once a managed `state.json` is durable. Only a regular file is
+/// removed; anything else stays, and the sweep's managed-marker check keeps it out of TTL.
+fn remove_stale_scratch_marker(state: &Path) {
+    let marker = state.join("scratch.json");
+    if fs::symlink_metadata(&marker)
+        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&marker);
+    }
 }
 
 /// Register an existing or absent root as an unmanaged scratch workspace. A `scratch.json`
@@ -1765,6 +1793,7 @@ fn sweep_scratch_locked(
             || is_internal_state_name(&id)
             || !entry.path().is_dir()
             || !entry.path().join("scratch.json").exists()
+            || has_managed_markers(&entry.path())
         {
             continue;
         }
@@ -2123,6 +2152,92 @@ mod tests {
             }),
             RootComparison::Unverifiable,
             "no birth time and a different inode cannot be proven"
+        );
+    }
+
+    #[test]
+    fn scratch_ttl_skips_directories_with_managed_markers() {
+        let base = temp_state("ttl-managed-markers");
+        let root = base.join("shared-root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("precious.txt"), "keep").unwrap();
+        let identity = current_root_identity(&root);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let markers = ["state.json", "journal.json", "manifest.json", "manifests"];
+        let mut states = Vec::new();
+        for (index, marker) in markers.iter().enumerate() {
+            let state = base.join(format!("managed-{index}"));
+            fs::create_dir_all(&state).unwrap();
+            write_json_atomic(
+                &state.join("scratch.json"),
+                &ScratchState {
+                    root: root.to_string_lossy().to_string(),
+                    created_at: 0,
+                    installation_id: None,
+                    origin: Origin::Created,
+                    root_identity: identity,
+                    last_used_at: Some(0),
+                },
+            )
+            .unwrap();
+            if *marker == "manifests" {
+                fs::create_dir_all(state.join(marker)).unwrap();
+            } else {
+                fs::write(state.join(marker), "{}").unwrap();
+            }
+            states.push(state);
+        }
+        let trash = sweep_scratch_locked(&base, now, 1, None).unwrap();
+        assert!(trash.is_empty(), "{trash:?}");
+        for (state, marker) in states.iter().zip(markers.iter()) {
+            assert!(
+                state.exists(),
+                "the sweep deleted a state directory with {marker}"
+            );
+        }
+        assert!(root.join("precious.txt").exists());
+    }
+
+    #[test]
+    fn a_managed_open_removes_a_stale_scratch_marker_once_state_is_durable() {
+        let base = temp_state("adopt-marker");
+        let _guard = set_test_state_root(base.clone());
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file.txt"), "data").unwrap();
+        let root_text = root.to_string_lossy().to_string();
+        let _ = open_unmanaged("ws-marker", &root_text, None).unwrap();
+        let state = base.join("ws-marker");
+        assert!(state.join("scratch.json").exists());
+        let adopted = open_workspace("ws-marker", &root_text, true, None, None, None).unwrap();
+        assert_eq!(adopted.state_label, "READY");
+        assert!(state.join("state.json").exists());
+        assert!(
+            !state.join("scratch.json").exists(),
+            "adoption left a stale scratch marker"
+        );
+
+        // A managed open also cleans a marker left behind by an earlier build or a crash.
+        write_json_atomic(
+            &state.join("scratch.json"),
+            &ScratchState {
+                root: root_text.clone(),
+                created_at: 1,
+                installation_id: None,
+                origin: Origin::Adopted,
+                root_identity: current_root_identity(&root),
+                last_used_at: Some(1),
+            },
+        )
+        .unwrap();
+        assert!(state.join("scratch.json").exists());
+        let _ = open_workspace("ws-marker", &root_text, false, None, None, None).unwrap();
+        assert!(
+            !state.join("scratch.json").exists(),
+            "a managed reopen left a stale scratch marker"
         );
     }
 
