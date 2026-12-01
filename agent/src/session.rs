@@ -4839,11 +4839,23 @@ mod tests {
 
         wait_terminal(&mut session, &job_id);
         assert!(root.join("finished").exists(), "the job did not finish");
-        let removed = call(
-            &mut session,
+        // The session drops its scratch lock when it observes the terminal state, but a child
+        // forked by a concurrent job (this suite, or any other workspace on the agent) can hold a
+        // duplicate of that file description between fork and exec. The lock is therefore free
+        // momentarily after the terminal state, so the removal is retried instead of assuming it.
+        let remove = || {
             json!({"jsonrpc":"2.0","id":"r2","method":"workspace.remove","params":{
-                "workspaceId":"scratch-busy-remove","root":root.to_string_lossy(),"dryRun":false}}),
-        );
+                "workspaceId":"scratch-busy-remove","root":root.to_string_lossy(),"dryRun":false}})
+        };
+        let mut removed = call(&mut session, remove());
+        for _ in 0..200 {
+            if removed.get("result").is_some() {
+                break;
+            }
+            assert_eq!(removed["error"]["code"], "WORKSPACE_BUSY", "{removed}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            removed = call(&mut session, remove());
+        }
         assert_eq!(removed["result"]["removed"], true, "{removed}");
         assert_eq!(removed["result"]["rootKept"], false, "{removed}");
         assert!(!state_dir.exists());
