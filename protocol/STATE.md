@@ -207,17 +207,22 @@ FREE ─────────────────────────
   explicit replica 0 or no usable alternative returns `RECOVERY_REQUIRED`, while a derived replica
   heals on its next claim.
 - `replica.list` reports a human cause in `recovery` only: a journal from another schema or one
-  the agent cannot read, unloadable authoritative state, a stored-root mismatch, or a root that is
-  missing, unreadable or no longer carries the recorded identity. A readable current-schema
-  journal is described by `state`; `SYNCING` and the self-healing `STALE` are not blocked.
-  `fleet recover` reports `READY` when replica 0 is clean and no human-blocked replica exists.
+  the agent cannot read, unloadable authoritative state, a stored-root mismatch, a root that is
+  missing, unreadable or no longer carries the recorded identity, or a root with no journal and no
+  committed state that is not absent or Fleet temporary-only (`ROOT_MISMATCH`,
+  `data:{root,reason:"unrecorded"}`). A readable current-schema journal is described by `state`;
+  `SYNCING` and the self-healing `STALE` are not blocked. An otherwise healthy derived replica
+  that the idle sweep would refuse carries `evictionHold:"not-owned"|"weak-root-identity"`; replica
+  0 never carries it. `fleet recover` reports `READY` when replica 0 is clean and no human-blocked
+  replica exists.
 
 Derived healing under a fresh claim:
 
 | Found | Action |
 |---|---|
 | journal from another schema, unreadable, not JSON or without `matcherDigest` | retained: `STATE_TOO_OLD`, `STATE_TOO_NEW` or `STORE_CORRUPT`; never wiped |
-| no committed `state.json`/`manifest.json`, and no journal | wipe the tree and start empty |
+| no committed `state.json`/`manifest.json`, and no journal, root absent or only `.fleet-tmp-*`/`.fleet-probe-*` | wipe the tree and start empty |
+| no committed `state.json`/`manifest.json`, and no journal, root holds anything else | retained: `ROOT_MISMATCH` `reason:"unrecorded"`; never wiped |
 | current-schema journal before `applying` | discard the journal, keep the committed generation; nothing was applied |
 | journal `applying` | resume forward; a blocked removal, root mismatch, missing blob or unloadable journal retains it |
 | committed state, no journal | use the replica as-is |
@@ -228,7 +233,14 @@ Derived healing under a fresh claim:
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
 root-identity mismatch, and never discards a pre-`applying` journal. Only a fresh claim's healing
-step discards that journal.
+step discards that journal. The sweep deletes an idle derived replica only when `retained()` is
+empty and the committed `state.json`/`manifest.json` load, `origin` is `created`, a birth time was
+recorded, and the root is a real directory matching that identity; otherwise the root stays and the
+list reports `evictionHold`. A root is never deleted on a weak identity.
+
+Adopting over a state directory that has `journal.json` but no `state.json` is `STORE_CORRUPT`
+with `data:{statePath,journalPath}`; the journal and root are untouched. Move the journal aside
+deliberately before adopting.
 
 Crash windows:
 
@@ -279,8 +291,13 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   a derived replica that fails to load and has a journal, unloadable authoritative state, a stored
   root that differs from the replica root or a missing/replaced root is retained (see the healing
   table) and selection moves past it. A readable replica with a current-schema journal is not
-  skipped here; its claim heals it. Only a never-committed materialization (no journal, no state)
-  is wiped and claimed.
+  skipped here; its claim heals it. A never-committed materialization (no journal, no state) is
+  wiped and claimed only when its root is absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`;
+  any other root is retained `ROOT_MISMATCH` `reason:"unrecorded"`. A derived slot exists when its
+  state directory or its root path exists, so a root-only slot is listed and counts against
+  `maxReplicas`. Creation moves past a protected root-only slot; an absent or temp-only root-only
+  slot is wiped and reused. A full pool or `prefer` for a protected slot reports
+  `RECOVERY_REQUIRED` with `{replicaId,cause,statePath,rootPath}`.
   When selection reaches an unloadable replica 0, the claim returns `STORE_CORRUPT` and does not
   continue to the next candidate. `Changed` makes the claim re-enumerate the candidates once and
   retry.
@@ -290,7 +307,10 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   best-effort idle sweep runs; it never waits, skips replica 0 and held replicas, and refreshes
   `lastUsedAt` at release. The sweep also skips a replica retained by the healing table: a journal,
   unloadable authoritative state or a root that no longer matches the recorded `rootIdentity` is
-  never renamed to trash or deleted.
+  never renamed to trash or deleted. Eviction additionally requires loadable state and manifest,
+  `origin:created`, a recorded birth time and a real root matching that identity; otherwise the
+  replica is held (`evictionHold:"not-owned"|"weak-root-identity"`) and a root is never deleted on a
+  weak identity.
   `createDerived:false` never creates an empty derived fallback.
 - Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
   to replica 0, or no usable alternative after selection/creation/eviction returns

@@ -343,10 +343,14 @@ instruction. The recovery lock still claims replica 0 and reports recovery; deri
 under a new claim, and manual `fleet_recover` keeps working on replica 0. A pre-0.13 journal is
 `STATE_TOO_OLD` and is never resumed or wiped. A corrupt or stale stat
 cache never wipes a derived replica or its untracked files; verification rebuilds it. A damaged but
-existing replica stays selectable: a failed derived load or an unresumable journal triggers a wipe
-and the claim continues empty, a missing, non-directory or symlinked derived root is recreated the
-same way, and when selection reaches a corrupt replica 0, its manifest returns `STORE_CORRUPT` and
-the claim does not continue to the next candidate.
+existing replica stays selectable but retained: an unresumable journal, unloadable authoritative
+state, a stored-root or root-identity mismatch, and a root with no journal or committed state that
+holds anything other than Fleet temporary names are skipped without a wipe. Only a never-committed
+materialization whose root is absent or Fleet temporary-only is wiped and claimed; a root-only slot
+counts against `maxReplicas`. Idle eviction additionally requires `origin:created`, loadable state
+and manifest, a recorded birth time and a matching real root; a weak identity is never deleted.
+When selection reaches a corrupt replica 0, its manifest returns `STORE_CORRUPT` and the claim does
+not continue to the next candidate.
 
 ## 9. Non-goals for v1
 

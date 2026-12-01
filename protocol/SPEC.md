@@ -210,10 +210,15 @@ journal and exclusive claim:
   `<stateRoot>/<workspaceId>/replicas/<id>/` (`state.json`, `manifest.json`, `journal.json`,
   `claim.lock`, `claim.json`, `stat.json`, `meta.json`). `<root>.fleet` MUST NOT be a symlink, and a
   derived root MUST NOT overlap another workspace's root or its own workspace root.
-- Replica ids are integers `0..maxReplicas-1`; the lowest free id `>=1` is created. `maxReplicas`
-  defaults to 4, is capped at 16, and is persisted in `<state>/<ws>/pool.json` together with
-  `replicaIdleHours` (default 168). `replicaIdleHours` is the default eviction age; `idleMs` may
-  override it per claim.
+- Replica ids are integers `0..maxReplicas-1`. A derived slot exists when its state directory or
+  its root path exists, so a slot whose state directory was removed is still listed and counts
+  against `maxReplicas`. Creation uses the lowest id with no state directory when its root is
+  absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`; it moves past a root-only slot whose root
+  holds anything else. A full pool or an explicit `prefer` for such a protected slot
+  reports `RECOVERY_REQUIRED` with `{replicaId,cause,statePath,rootPath}`, never bare
+  `REPLICA_POOL_EXHAUSTED`. `maxReplicas` defaults to 4, is capped at 16, and is persisted in
+  `<state>/<ws>/pool.json` together with `replicaIdleHours` (default 168). `replicaIdleHours` is the
+  default eviction age; `idleMs` may override it per claim.
 - New derived replicas start empty and are materialized from the store (§7.6). They contain managed
   files only; excluded canonical paths are not copied.
 
@@ -283,35 +288,55 @@ never created as an empty fallback. When every existing replica is held the erro
   follows a claim does not pay twice.
 
 `replica.list {workspaceId, root?}` → `{replicas:[{replicaId, root, state, generation,
-manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, recovery?:{code,message?}, entries}], store:{blobs, bytes,
-manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
+manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, recovery?:{code,message?},
+evictionHold?: "weak-root-identity"|"not-owned", entries}], store:{blobs, bytes, manifests},
+maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
 no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present only
 when a human must resolve the cause: a journal from another schema or one this agent cannot read,
 `state.json`/`manifest.json` that does not load, a stored root that differs from the replica root,
-or a root that is missing, unreadable or no longer carries the recorded identity. A readable
-current-schema journal is described by `state`: a held journal is a live `SYNCING` transaction and
-a free one is `STALE` and heals under its next claim; neither is `recovery`. The call is read-only:
-it never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
+a root that is missing, unreadable or no longer carries the recorded identity, or a root with no
+journal and no committed state that is not Fleet temporary-only. A readable current-schema journal
+is described by `state`: a held journal is a live `SYNCING` transaction and a free one is `STALE`
+and heals under its next claim; neither is `recovery`. `evictionHold` is present only on an
+otherwise healthy derived replica that the idle sweep would refuse: `not-owned` when the committed
+state's origin is not `created`, `weak-root-identity` when the state or manifest does not load, no
+birth time was recorded, or the recorded identity no longer matches the real directory. Replica 0
+never carries it. The call is read-only: it never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
 
 Eviction is opportunistic at claim time, not a background timer. It removes only free derived
-replicas (`id >= 1`) that Fleet created and that are idle longer than the policy; idle is measured
-from `lastUsedAt`, refreshed at release while the claim lock is still held. Held replicas are
-skipped; replica 0 is never an eviction candidate. Before either an idle eviction or a healing
-wipe deletes anything, the agent compares the object at the replica root with the recorded
-`rootIdentity`; a missing, unreadable or different root, unloadable state or any journal retains
-the replica and nothing is deleted. A slot stays a claim candidate while it exists, but a load
-failure alone never authorizes a wipe: only a never-committed materialization (no journal, no
-state) is wiped and claimed. When selection reaches an unloadable replica 0, the claim returns
-`STORE_CORRUPT` and does not continue to the next candidate.
-The root is renamed to
+replicas (`id >= 1`) that are idle longer than the policy; idle is measured from `lastUsedAt`,
+refreshed at release while the claim lock is still held. Held replicas are skipped; replica 0 is
+never an eviction candidate. Before either an idle eviction or a healing wipe deletes anything, the
+agent compares the object at the replica root with the recorded `rootIdentity`; a missing,
+unreadable or different root, unloadable state or any journal retains the replica and nothing is
+deleted.
+
+A derived replica is evicted only when, in addition to `retained() == None`, a free claim and the
+idle age: `state.json` and `manifest.json` exist and parse; `origin` is `created`; `rootIdentity`
+records a birth time; and the root is a real directory (not a symlink) whose current
+`symlink_metadata` matches that identity. Otherwise nothing is renamed or deleted; the replica stays
+claimable and keeps its slot. A root is never deleted on a weak identity. The list reports the
+reason as `evictionHold` (`not-owned` or `weak-root-identity`); a replica with a `recovery` cause is
+already explained by that cause and carries no hold. The sweep makes the same checks before and
+under the claim lock.
+
+A never-committed materialization is a derived replica with no journal, `state.json` or
+`manifest.json`. It is wiped only when the root is absent or is a real directory whose top-level
+names all start with `.fleet-tmp-` or `.fleet-probe-`. Any other root — a non-empty directory, a
+file, a symlink or a dangling symlink, an unreadable directory — is retained as `ROOT_MISMATCH`
+with `data:{root,reason:"unrecorded"}` and is never wiped or evicted. Such a slot still counts
+against `maxReplicas`; creation moves to the next id, and a full pool reports `RECOVERY_REQUIRED`
+with the cause. A slot stays a claim candidate while it exists, but a load failure alone never
+authorizes a wipe. When selection reaches an unloadable replica 0, the claim returns
+`STORE_CORRUPT` and does not continue to the next candidate. The root is renamed to
 `<root>.fleet/trash/<id>-<timestamp>` before deletion. A claim that races the sweep rechecks the
 enumerated identity under the registry lock and skips the vanished replica; it never claims a
 recreated empty tree. The replica tree, including untracked files, is removed; leftover trash is
-reclaimed by later sweeps. A sweep failure is logged and does
-not fail the claim. The same claim-start sweep also evicts idle replicas above a lowered cap;
-there is no separate exhaustion-only eviction path.
+reclaimed by later sweeps. A sweep failure is logged and does not fail the claim. The same
+claim-start sweep also evicts idle replicas above a lowered cap; there is no separate
+exhaustion-only eviction path.
 
 ### 6.3.1 Store
 
@@ -789,13 +814,16 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   journal and is bound to its `txnId`.
 - A pre-0.13 journal (no `schema:2` or no `matcherDigest`) is `STATE_TOO_OLD` on open/recover. A
   journal with a schema newer than 2 is `STATE_TOO_NEW`. Neither is resumed, wiped or evicted;
-  finish or abort a pre-0.13 journal with 0.12, upgrade the agent for a newer one, or remove the
-  workspace state and re-adopt deliberately.
+  finish or abort a pre-0.13 journal with 0.12, upgrade the agent for a newer one, or use the
+  move-aside procedure below.
 - A derived replica is retained when its journal comes from another schema or cannot be read, when
   `state.json`/`manifest.json` exists but does not load, when the stored root differs from the
-  replica root, or when the root is missing, unreadable or no longer carries the recorded
-  `(dev, ino, birthNs)`. Healing and the idle sweep never delete retained state; a current-schema
-  journal that never reached `applying` may still be discarded because nothing was applied. Selection
+  replica root, when the root is missing, unreadable or no longer carries the recorded
+  `(dev, ino, birthNs)`, or when the root has no journal and no committed state and is not an
+  absent or Fleet temporary-only real directory (`ROOT_MISMATCH`,
+  `data:{root,reason:"unrecorded"}`). Healing and the idle sweep never delete retained state; a
+  current-schema journal that never reached `applying` may still be discarded because nothing was
+  applied. Selection
   skips a retained replica without wiping it, keeps its slot against `maxReplicas`, and reports
   `RECOVERY_REQUIRED` with
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}` when nothing usable or creatable
@@ -807,9 +835,10 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   eviction returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. The recovery lock also claims
   replica 0 and is accepted only while its journal exists. A derived replica heals under its new
   claim: discard a current-schema journal before `applying`, resume an `applying` journal forward,
-  wipe a never-committed materialization. A missing, stale or corrupt
-  stat cache is derived data and is kept for verification to rebuild. A never-committed
-  materialization (no journal, no state) is wiped and starts empty. A journal from another schema
+  and wipe only a never-committed materialization whose root is absent or holds only Fleet
+  temporary names. A missing, stale or corrupt
+  stat cache is derived data and is kept for verification to rebuild. A root with no journal and
+  no committed state that holds anything else is retained, never wiped. A journal from another schema
   or one this agent cannot read, `state.json`/`manifest.json` that exists but does not load, a
   stored root that differs from the replica root, and a root whose identity is missing, unreadable
   or different from the recorded `rootIdentity` retain the replica with `STORE_CORRUPT`,
@@ -819,6 +848,14 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}`. A root identity mismatch, a
   pre-0.13 or newer journal and a blocked mandatory removal are not damage and never wipe the state
   or the journal.
+
+To resolve a retained replica deliberately, move the authoritative files aside instead of deleting
+them in place. For a derived replica, move `<root>.fleet/replicas/<k>` aside, then remove
+`<stateRoot>/<ws>/replicas/<k>/`. For replica 0, move `journal.json`, `state.json` and
+`manifest.json` aside and keep the shared store; plan the root, then apply only if the adoption
+preview is acceptable. Adopting over a state directory that has `journal.json` but no `state.json`
+is `STORE_CORRUPT` with `data:{statePath,journalPath}`: the journal is the only record of that
+transaction and must be moved aside explicitly, not overwritten by re-adoption.
 
 Resume applies this table from the journal; it never rescans the disk to rebuild identity. "Disk ==
 `pre`" means the current object has the journal's `pre` identity: equal type, `dev` and `ino`; a
@@ -969,7 +1006,10 @@ Structured details are additive and ignored by old clients:
 paths:[{path,type,action}] (at most 100, sorted by path bytes), truncated}`; the full list is
 available through `sync.planPage kind:"foreign"` while the transaction is `planned`.
 `NAME_COLLISION` carries `{paths:[a,b], fold:"case"|"normalization"}` and `ROOT_MISMATCH` carries
-`{root, expected, actual}`. `UNSUPPORTED_METADATA` carries `{path, reason}` with `reason` one of
+`{root, registeredRoot?, expected?, actual?, reason?}`; `registeredRoot` names a stored root that
+differs from the replica root, `expected`/`actual` are the recorded and current root identities,
+and `reason:"unrecorded"` names a root with no journal or committed state that holds content Fleet
+cannot claim. `UNSUPPORTED_METADATA` carries `{path, reason}` with `reason` one of
 `non-utf8` or `special-file`, and `{reason:"non-preserving"}` when the destination rewrites names
 without folding. All of these are non-retryable.
 

@@ -62,9 +62,12 @@ Protocol 1.3 is a clean break.
   claim time: a free derived replica older than `replicaIdleHours`/`idleMs` is renamed to
   `<root>.fleet/trash/<id>-<timestamp>` and deleted. The sweep first checks the recorded
   `rootIdentity` against the object at the root and the retention rules above; a journal,
-  unloadable state, a different or unreadable root is skipped and nothing is deleted. A
-  human's only 1.3 removal path is to resolve the cause or remove the replica state and root
-  deliberately.
+  unloadable state, a different or unreadable root is skipped and nothing is deleted. A root without
+  state may hold a third party's data, and a root without a recorded birth time is never deleted
+  automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
+  files aside deliberately: for a derived replica move `<root>.fleet/replicas/<k>` aside and then
+  remove `<stateRoot>/<ws>/replicas/<k>/`; for replica 0 move `journal.json`, `state.json` and
+  `manifest.json` aside, keep the store, plan, and adopt only if the preview is acceptable.
 
 ## One-way upgrade
 

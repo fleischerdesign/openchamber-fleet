@@ -63,8 +63,11 @@ not compatibility.
 | Deepest-first delete ordering | CTL-37 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |
 | Drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
 | Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/v1/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
-| Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption; an unrecorded root is retained | CTL-40 | `agent/src/pool.rs`, `test/v1/pool.test.js`, `test/v1/recovery-safety.test.js` |
 | Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
+| Root-only derived slot detection, counting, creation skip/reuse and `RECOVERY_REQUIRED` cause | POOL-15, WS-16 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
+| Eviction hold without a birth time, without a recorded identity and for an adopted origin | POOL-16, INV-20 | `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
+| Adoption over a journal without state is refused with both paths | WS-17 | `agent/src/pool.rs` test, `test/v1/recovery-safety.test.js` |
 | Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/v1/pool.test.js` |
 | Adopted-workspace foreground never, verifyOnly and SYNC_REQUIRED | CTL-42 | `test/v1/legacy-state.test.js`, `test/unit/operations.test.js` |
 | Trash reclamation and failed-state-rename undo leaving other candidates intact | POOL-13 | `agent/src/pool.rs` tests |
@@ -126,7 +129,7 @@ not compatibility.
 | File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
 | Pure sweep deepest-first, replaced delete vs overwrite, retained directory, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
 | Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
-| Root identity mismatch | INV-13 | `agent/src/sync.rs` tests |
+| Root identity mismatch and unrecorded root retention | INV-13 | `agent/src/sync.rs` tests, `agent/src/pool.rs` tests |
 | `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
 | Non-UTF-8, special file and non-preserving rejection | INV-15 | `agent/src/sync.rs` tests |
 | Full NFD and case folding | INV-16 | `agent/src/probe.rs` tests |
@@ -142,7 +145,7 @@ not compatibility.
 | Root identity includes birth time; a reused inode is retained | INV-13 | `agent/src/pool.rs` test |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
 | Stale c0 skipped by pool; explicit/no-alternative recovery; recovery lock | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |
-| Claim-time eviction of idle derived replicas only; held/0 survive; untracked removed | POOL-05 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
+| Claim-time eviction of idle created derived replicas with a strong identity only; held/0/weak identities survive; untracked removed | POOL-05, POOL-16 | `agent/src/pool.rs` tests, `test/v1/pool.test.js` |
 | Recovery lock maps to replica 0 | POOL-06 | `agent/src/pool.rs`, `agent/src/session.rs` tests |
 | Read-only replica list and liveness labels | POOL-07, WS-14 | `agent/src/pool.rs` tests |
 | Pool policy persistence | POOL-08 | `agent/src/pool.rs` test |
