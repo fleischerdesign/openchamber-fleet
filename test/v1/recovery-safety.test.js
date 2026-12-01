@@ -357,7 +357,12 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
           createDerived: false,
           verify: true,
         }),
-        (error) => error.code === 'ROOT_MISMATCH',
+        (error) => {
+          assert.equal(error.code, 'ROOT_MISMATCH', String(error));
+          assert.doesNotMatch(error.message, /^ROOT_MISMATCH:/, String(error));
+          assert.match(error.message, /root inode/, String(error));
+          return true;
+        },
         'the claim reports ROOT_MISMATCH, not INTERNAL with a prefixed message',
       );
       assert.deepEqual(fs.readdirSync(root), [], 'the replacement root is not written');

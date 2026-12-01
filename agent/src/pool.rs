@@ -428,16 +428,15 @@ impl PoolError {
     }
 
     /// Preserve a known `CODE message` prefix from the sync/store layer instead of flattening it
-    /// to INTERNAL.
+    /// to INTERNAL. The code moves into `code`; the message carries only the cause once.
     pub fn from_message(message: impl Into<String>) -> Self {
         let message = message.into();
         // `SyncError::to_string` is `CODE: message`; the colon is not part of the code.
-        let candidate = message
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(':')
-            .to_string();
+        let (candidate, cause) = message
+            .split_once(' ')
+            .map(|(code, rest)| (code.trim_end_matches(':'), rest))
+            .unwrap_or_else(|| (message.trim_end_matches(':'), ""));
+        let candidate = candidate.to_string();
         let known = matches!(
             candidate.as_str(),
             "BLOB_MISSING"
@@ -479,7 +478,7 @@ impl PoolError {
                     "STATE_TOO_NEW" => "STATE_TOO_NEW",
                     _ => "MANIFEST_MISMATCH",
                 },
-                message,
+                cause,
                 false,
             )
         } else {
@@ -3174,6 +3173,16 @@ mod tests {
             ("FREE".into(), Some("ROOT_MISMATCH"))
         );
         drop(zero);
+    }
+
+    #[test]
+    fn a_mapped_pool_error_carries_the_cause_once() {
+        let error = PoolError::from_message("ROOT_MISMATCH: the root inode changed");
+        assert_eq!(error.code, "ROOT_MISMATCH");
+        assert_eq!(error.message, "the root inode changed");
+        let unknown = PoolError::from_message("not a protocol code");
+        assert_eq!(unknown.code, "INTERNAL");
+        assert_eq!(unknown.message, "not a protocol code");
     }
 
     #[test]
