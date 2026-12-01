@@ -3974,21 +3974,25 @@ mod tests {
         }
     }
 
-    /// Replace a directory with an empty one whose inode differs, so the resumed journal cannot
-    /// mistake it for the recorded `pre` object even on a filesystem without a birth time.
-    fn replace_with_a_new_inode(path: &Path) -> fs::Metadata {
-        use std::os::unix::fs::MetadataExt;
+    /// Replace a directory with an empty one whose object identity differs from the original. A
+    /// new inode or a new birth time is enough; when the allocator reuses the inode, the birth time
+    /// still differs. Fail clearly when a bounded retry cannot produce a different identity.
+    fn replace_with_a_different_identity(path: &Path) -> fs::Metadata {
         let original = fs::symlink_metadata(path).unwrap();
+        let identity = stat::ObjectIdentity::of(&original);
         fs::remove_dir(path).unwrap();
-        for _ in 0..1024 {
+        for _ in 0..4096 {
             fs::create_dir(path).unwrap();
             let metadata = fs::symlink_metadata(path).unwrap();
-            if metadata.ino() != original.ino() {
+            if !identity.matches(&stat::ObjectIdentity::of(&metadata)) {
                 return metadata;
             }
             fs::remove_dir(path).unwrap();
         }
-        panic!("the fixture could not create a directory with a new inode");
+        panic!(
+            "the fixture could not create a directory whose identity differs from the original at {}",
+            path.display()
+        );
     }
 
     #[test]
@@ -4023,7 +4027,7 @@ mod tests {
             .find(|entry| entry.path == "d")
             .cloned()
             .expect("the journal records the directory pre identity");
-        let recreated = replace_with_a_new_inode(&root.join("d"));
+        let recreated = replace_with_a_different_identity(&root.join("d"));
         assert!(
             !recorded.matches(&recreated),
             "the recreated directory is not the recorded object"
@@ -4066,7 +4070,7 @@ mod tests {
         plan(&mut second, &replica).unwrap();
         persist_applying(&mut second, &replica);
 
-        replace_with_a_new_inode(&root.join("d"));
+        replace_with_a_different_identity(&root.join("d"));
         fs::set_permissions(&root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join("d/third"), b"third party\n").unwrap();
 
