@@ -2195,7 +2195,7 @@ impl Session {
             Ok(registration) => registration == LiveRegistration::Scratch,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
-        let _scratch_lock = if scratch {
+        let scratch_guard = if scratch {
             match workspace::acquire_scratch_shared(&workspace.state) {
                 Ok(lock) => {
                     let _ = workspace::touch_scratch(&workspace.state, unix_ms());
@@ -2290,6 +2290,9 @@ impl Session {
             },
         );
         thread::spawn(move || {
+            // Hold the shared scratch lock until the last bytes are spooled; the reply has already
+            // been sent, but the transfer is still using the root.
+            let _scratch_guard = scratch_guard;
             let mut reader = BufReader::new(file);
             let mut chunk = [0u8; 65536];
             loop {
@@ -4958,6 +4961,85 @@ mod tests {
         assert_eq!(removed["result"]["rootKept"], true, "{removed}");
         assert!(!legacy_state.exists());
         assert!(legacy_root.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_transfer_get_holds_the_scratch_lock_until_the_stream_ends() {
+        let (base_root, state, _env) = pool_workspace("scratch-get-lock");
+        let root = base_root.with_file_name("scratch-get-lock");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"scratch-get-lock","root":root.to_string_lossy(),
+                "unmanaged":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let state_dir = state.join("scratch-get-lock");
+        // Larger than the stream spool so the producer thread blocks and keeps the lock.
+        let bytes = vec![b'x'; exec::SPOOL_LIMIT + 1];
+        fs::write(root.join("large.bin"), &bytes).unwrap();
+
+        let get = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":"scratch-get-lock","path":"large.bin"}}),
+        );
+        let stream = get["result"]["streamId"].as_u64().unwrap() as u32;
+        let busy = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"scratch-get-lock","root":root.to_string_lossy(),
+                "dryRun":false}}),
+        );
+        assert_eq!(busy["error"]["code"], "WORKSPACE_BUSY", "{busy}");
+        assert!(state_dir.exists());
+
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"stream.credit","params":{
+                "streamId":stream,"bytes":64 * 1024 * 1024}}),
+        );
+        let mut output = Vec::new();
+        for _ in 0..4000 {
+            session.pump(&mut output).unwrap();
+            if session.out_streams.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(session.out_streams.is_empty(), "the stream did not drain");
+        // The producer may still be returning after `buffer.end()`; wait for its guard to drop.
+        let mut ready = false;
+        for _ in 0..200 {
+            let probe = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"probe","method":"workspace.remove","params":{
+                    "workspaceId":"scratch-get-lock","root":root.to_string_lossy(),
+                    "dryRun":true}}),
+            );
+            if probe.get("result").is_some() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ready,
+            "the scratch lock was not released after the stream ended"
+        );
+
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"workspace.remove","params":{
+                "workspaceId":"scratch-get-lock","root":root.to_string_lossy(),
+                "dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert_eq!(removed["result"]["rootKept"], false, "{removed}");
+        assert!(!root.exists());
+        assert!(!state_dir.exists());
     }
 
     #[test]
