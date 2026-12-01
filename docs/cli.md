@@ -135,7 +135,9 @@ eviction from the root the list reports, then repeats the request with `dryRun:f
 unfinished journal or a symlinked `.fleet`/state container. A free replica that is not Fleet-owned
 (or whose root identity is weak) reports `evicted:false` with `reason:"not-owned"` or
 `"weak-root-identity"`; a root-only or already-staged slot reports `"root-only"` or `"unknown"`. The
-plan prints the root, any reason and the planned bytes. `--yes` with `evicted:false` exits non-zero.
+plan prints the root, any reason and the planned bytes; a plan that the apply would evict reports
+`evicted:false, wouldEvict:true`, and one that would not reports the reason. `--yes` with
+`evicted:false` exits non-zero.
 The agent stages the root to `<root>.fleet/trash` and the state to `replicas/.trash-*`, measures
 `deletedBytes` after the registry lock is released, and deletes outside it. There is no force path.
 

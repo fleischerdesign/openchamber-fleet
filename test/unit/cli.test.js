@@ -619,7 +619,7 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
       cli, 'workspaces', 'evict', 'evict-cli', '--replica', '1', '--host', 'local', '--config-dir', configDir,
     ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
     assert.equal(plan.status, 0, plan.stderr);
-    assert.match(plan.stdout, /plan to evict/);
+    assert.match(plan.stdout, /would evict/);
     assert.equal(fs.existsSync(derivedRoot), true, 'a plan must not evict');
 
     // An adopted derived replica is not Fleet-owned: --yes reports evicted:false and exits non-zero.

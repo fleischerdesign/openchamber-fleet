@@ -933,9 +933,12 @@ fn evicted_response(
         "workspaceId": id,
         "replicaId": replica_id,
         "dryRun": dry_run,
-        "evicted": true,
+        "evicted": !dry_run,
         "root": root,
     });
+    if dry_run {
+        value["wouldEvict"] = json!(true);
+    }
     if let Some(bytes) = deleted_bytes {
         value["deletedBytes"] = json!(bytes);
     }
@@ -2300,7 +2303,8 @@ mod tests {
         let replica_state = workspace::replica_state(&state_dir, 1);
 
         let plan = evict("ws", root.to_str().unwrap(), 1, true).unwrap();
-        assert_eq!(plan["evicted"], true);
+        assert_eq!(plan["evicted"], false);
+        assert_eq!(plan["wouldEvict"], true);
         assert_eq!(plan["dryRun"], true);
         assert!(plan.get("deletedBytes").is_none());
         assert!(replica_root.join("marker").exists());
@@ -2352,8 +2356,6 @@ mod tests {
         let state_dir = state_root.join("ws");
         write_state(&state_dir, &root, Origin::Adopted);
         seed_derived(&state_dir, &root, 1);
-        let replica_root = workspace::replica_root(&root, 1);
-        let replica_state = workspace::replica_state(&state_dir, 1);
         let root_clone = root.clone();
         let state_dir_clone = state_dir.clone();
         set_before_evict_lock_hook(move || {

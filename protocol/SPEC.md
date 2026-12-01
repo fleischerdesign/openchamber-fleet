@@ -336,7 +336,8 @@ lowered below its id.
 where `storeBytesAdded` and `blobsAdded` count only blobs that `blob.put` actually added to the
 store. The summary is per replica: `runs`, the median and maximum of `storeBytesAdded`, and the last
 `desiredBytes`. `capacity` reports `statvfs` free bytes of the shared store and the replica root;
-`estimatedRuns` is `floor(rootFreeBytes / medianStoreBytes)` when the median is above zero. Neither
+`estimatedRuns` is `floor(min(storeFreeBytes, rootFreeBytes) / medianStoreBytes)` when the median
+is above zero; a run grows both, so the smaller free space bounds it. Neither
 field is a second replica counter or an eviction decision.
 
 Eviction is opportunistic at claim time, not a background timer. It removes only free derived
@@ -386,8 +387,8 @@ directory nor its root path is `REPLICA_UNKNOWN`; a stored root that differs fro
 root identity reports `evicted:false, reason:"not-owned"|"weak-root-identity"`; a root-only slot
 (state directory gone, root present) reports `reason:"root-only"`; a slot staged by a concurrent
 sweep reports `reason:"unknown"`. Age is ignored. `dryRun` defaults to true, plans with the same
-checks, creates no lock file and stages nothing; `evicted:true` on a dry run means the apply would
-evict, and `deletedBytes` is absent. An apply takes the claim lock non-blocking, stages
+checks, creates no lock file and stages nothing; a plan reports `evicted:false` and, when the apply
+would evict, `wouldEvict:true`, with `deletedBytes` absent. An apply takes the claim lock non-blocking, stages
 the replica root to `<root>.fleet/trash/<id>-<stamp>` and its state directory to
 `<state>/replicas/.trash-<id>-<stamp>` under the registry lock, releases the lock, measures
 `deletedBytes` from the staged trash, and deletes it; `remains` lists undeleted staged paths. There

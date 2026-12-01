@@ -952,7 +952,7 @@ async function cmdWorkspacesEvict(parsed) {
             return;
         }
         if (!flagSet(parsed.flags, 'json')) {
-            process.stdout.write(`replica ${replicaId} of ${id} on ${host.alias}: ${plan.evicted ? 'plan to evict' : 'not evicted'}\n`);
+            process.stdout.write(`replica ${replicaId} of ${id} on ${host.alias}: ${plan.wouldEvict ? 'would evict' : 'not evicted'}\n`);
             process.stdout.write(`  root ${plan.root}\n`);
             if (plan.reason)
                 process.stdout.write(`  reason: ${plan.reason}\n`);
@@ -961,8 +961,8 @@ async function cmdWorkspacesEvict(parsed) {
         }
         if (!flagSet(parsed.flags, 'yes')) {
             if (!flagSet(parsed.flags, 'json')) {
-                process.stdout.write(plan.evicted
-                    ? 'not evicted; run again with --yes to delete exactly this replica\n'
+                process.stdout.write(plan.wouldEvict
+                    ? 'nothing evicted yet; run again with --yes to delete exactly this replica\n'
                     : 'nothing was evicted\n');
             }
             return;

@@ -2596,7 +2596,10 @@ fn capacity_summary(replica: &Replica, median_store_bytes: u64) -> CapacitySumma
     CapacitySummary {
         store_free_bytes: store_free,
         root_free_bytes: root_free,
-        estimated_runs: (median_store_bytes > 0).then(|| root_free / median_store_bytes),
+        // A run grows the store and the replica root; when they live on different filesystems
+        // the smaller free space bounds the estimate.
+        estimated_runs: (median_store_bytes > 0)
+            .then(|| store_free.min(root_free) / median_store_bytes),
     }
 }
 

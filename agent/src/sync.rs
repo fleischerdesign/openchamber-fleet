@@ -2773,7 +2773,7 @@ mod tests {
     #[test]
     fn plan_metrics_report_top_prefixes_with_a_byte_order_tie_break() {
         let (root, state, _guard) = temp_workspace("metrics-prefixes");
-        let mut replica = replica(&root, &state);
+        let replica = replica(&root, &state);
         let mut desired = vec![
             dir_entry("dir", "0755"),
             file_entry("dir/large", &"x".repeat(100)).0,
@@ -3950,7 +3950,7 @@ mod tests {
         put_blob(&replica, &new_digest, b"new\n").unwrap();
         let mut second = begin_sweep(&replica, policy, 1, "consent-2", "lease").unwrap();
         add_entries(&mut second, vec![new], &replica).unwrap();
-        let planned = plan(&mut second, &replica).unwrap();
+        plan(&mut second, &replica).unwrap();
         persist_applying(&mut second, &replica);
 
         let current = workspace::current_root_identity(&root).unwrap();
@@ -4013,7 +4013,7 @@ mod tests {
         put_blob(&replica, &new_digest, b"new\n").unwrap();
         let mut second = begin_sweep(&replica, policy, 1, "renumber-2", "lease").unwrap();
         add_entries(&mut second, vec![new], &replica).unwrap();
-        let planned = plan(&mut second, &replica).unwrap();
+        plan(&mut second, &replica).unwrap();
         persist_applying(&mut second, &replica);
 
         let current = workspace::current_root_identity(&root).unwrap();
@@ -4175,7 +4175,7 @@ mod tests {
         fs::create_dir(&replacement).unwrap();
         fs::remove_dir_all(&root).unwrap();
         fs::rename(&replacement, &root).unwrap();
-        let mut replica = loaded;
+        let replica = loaded;
         let mut second = begin_sweep(&replica, managed_policy(), 1, "root-2", "lease").unwrap();
         add_entries(&mut second, vec![entry], &replica).unwrap();
         // The ownership scan is the earliest writer-adjacent step, so it refuses a replaced root

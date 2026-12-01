@@ -309,7 +309,10 @@ export interface AdminReplicaEvict {
   readonly workspaceId: string;
   readonly replicaId: number;
   readonly dryRun: boolean;
+  /** True only when an apply deleted the replica; a plan never reports it. */
   readonly evicted: boolean;
+  /** A plan sets this when the apply would evict; an apply never sets it. */
+  readonly wouldEvict?: boolean;
   readonly root: string;
   /** `not-owned`, `weak-root-identity`, `root-only` or `unknown` when nothing was evicted. */
   readonly reason?: string;
