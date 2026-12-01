@@ -360,8 +360,8 @@ export function initProjectConfig(cwd, options) {
         else if (options.scope !== 'name'
             && !isOpenChamberInternalDirectory(paths.workspaceRoot)
             && (options.scope === 'checkout' || Object.keys(registryHosts).length > 0)) {
-            // A project without a project file that already has a host registry used the
-            // A host registry without a project file used the old implicit checkout identity.
+            // A project without a project file but with an existing host registry used the old
+            // implicit checkout identity.
             project = { ...defaultProjectConfig(name), scope: 'checkout' };
         }
         else {
