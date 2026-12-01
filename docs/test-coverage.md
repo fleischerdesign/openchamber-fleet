@@ -170,15 +170,15 @@ not compatibility.
 | Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/v1/clean-break.test.js` |
 | Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-20 | `test/v1/strategy-d.test.js`, `agent/src/sync.rs` tests |
-| Scratch TTL, origin/identity ownership, scratch lock, legacy adoption, statvfs preflight | WS-20 | `session::tests::scratch_ttl_sweeps_created_roots_but_keeps_adopted_roots`, `session::tests::a_running_scratch_job_blocks_removal_and_keeps_its_entry`, `test/unit/operations.test.js` |
-| Optional workspace sizes with a shared walk budget | WS-21 | `admin::tests::size_walks_respect_the_entry_budget_and_do_not_follow_symlinks`, `test/unit/cli.test.js` |
-| Removal plan under the lock, size walk outside it | WS-22 | `admin::tests::remove_measures_deleted_bytes_outside_the_registry_lock` |
+| Scratch TTL, origin/identity ownership, scratch lock, legacy adoption, statvfs preflight | WS-27 | `session::tests::scratch_ttl_sweeps_created_roots_but_keeps_adopted_roots`, `session::tests::a_running_scratch_job_blocks_removal_and_keeps_its_entry`, `test/unit/operations.test.js` |
+| Optional workspace sizes with a shared walk budget | WS-28 | `admin::tests::size_walks_respect_the_entry_budget_and_do_not_follow_symlinks`, `test/unit/cli.test.js` |
+| Removal plan under the lock, size walk outside it | WS-29 | `admin::tests::remove_measures_deleted_bytes_outside_the_registry_lock` |
 | Plan metrics, exposed paths and byte-order top prefixes | SYNC-30 | `agent/src/sync.rs` `plan_metrics_*` tests |
 | Controller source report: special bits, special files, non-UTF-8 names, U+FFFD | SYNC-31 | `test/unit/workspace.test.js` |
-| Explicit replica eviction and CLI plan/apply | CTL-44, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
-| Advisory commit growth and replica capacity | CTL-45 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
-| Supervisor admission per host/workspace key and first-attempt retry window | CTL-42 | `test/unit/supervisor.test.js` |
-| Policy save read-modify-write | CTL-43 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
+| Explicit replica eviction and CLI plan/apply | CTL-48, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
+| Advisory commit growth and replica capacity | CTL-49 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
+| Supervisor admission per host/workspace key and first-attempt retry window | CTL-46 | `test/unit/supervisor.test.js` |
+| Policy save read-modify-write | CTL-47 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
 
 ## Planned (the failure suite)
 
