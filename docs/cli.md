@@ -9,6 +9,8 @@ fleet hosts [--tag a,b] [--json]
 fleet status --host <alias> [--json]
 fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
 fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
+fleet workspaces list --host <alias> [--json]
+fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]
 fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
@@ -23,15 +25,19 @@ Every command opens one SSH session, performs one operation and closes it. `FLEE
 overrides the agent binary name. Every command accepts `--config-dir <dir>`; the default is
 `$XDG_CONFIG_HOME/openchamber-fleet`.
 
-`fleet init` writes the host registry and, when needed, a project configuration there, never into
-the repository. A project without a file is fully usable: Fleet derives a safe workspace from the
-project directory. `fleet init` is the explicit way to add a host or create overrides. The host
-registry is reusable by every project. A project can restrict hosts with `requires` or an explicit
-`hosts` allowlist. A host's `allow` field is controller policy for the operations `workspace`,
-`scratch` and `transfer`; omitted means all and an explicit empty array denies all. Tags remain
-suitability, not authorization. Selecting an alias that already exists keeps its SSH target and its
-policy; `--force` replaces the target but preserves the policy. `--scope name` creates one shared
-replica identity; the default for a derived project is `checkout`. An existing legacy `fleet.json` is migrated with its name, hosts, roots, excludes,
+`fleet init` writes the host registry and the project configuration there, never into the
+repository. A project without a file is `CONFIG_MISSING`; run `fleet init` in the project before
+using sync, exec or a managed workspace. `fleet init` is also the explicit way to add a host or
+create overrides. The host registry is reusable by every project. A project can restrict hosts
+with `requires` or an explicit `hosts` allowlist. A host's `allow` field is controller policy for
+the operations `workspace`, `scratch` and `transfer`; omitted means all and an explicit empty array
+denies all. Tags remain suitability, not authorization. Selecting an alias that already exists
+keeps its SSH target and its policy; `--force` replaces the target but preserves the policy.
+`--scope name` creates one shared replica identity; the default for a project initialized over an
+existing host registry is `checkout`, and a fresh project with no legacy configuration uses its
+`name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
+`defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
+is found again. An existing legacy `fleet.json` is migrated with its name, hosts, roots, excludes,
 environment and shell intact. Use `--workspace-file` only when a repository-local legacy file is
 explicitly wanted; it is written at the workspace root even from a subdirectory.
 `--tag` adds host capabilities such as `linux,gpu`; `fleet hosts` lists them and `fleet run` can
@@ -98,6 +104,21 @@ workspaces own` plans, prints the same list, and grants it only with `--yes`. `-
 a specific replica for both the plan and the apply. The grant is durable per compiled matcher:
 later foreign paths under the same policy need no new consent. A created replica owns its whole
 non-excluded area and needs no grant.
+
+## Workspace administration
+
+`fleet workspaces list --host <alias>` reads the agent's workspace state root. It prints one row
+per managed or scratch entry: id, kind, state, origin, replica count and root. `--json` returns the
+same fields plus per-replica state and any retained cause. The call is read-only: it creates no
+state, lock file or replica.
+
+`fleet workspaces remove <workspaceId> --host <alias>` first requests a dry run and prints the plan:
+the state directory, replica 0's root and every derived replica root. The root is looked up from
+the list result; the command takes only the id. Nothing is deleted until the same command is run
+with `--yes`. `--yes` is the only execution switch; there is no `--dry-run` flag. The plan refuses
+a root mismatch, a held claim or an unfinished journal. Derived replicas and the state directory
+are deleted; replica 0's tree is deleted only when Fleet created it, and kept for an adopted root
+or scratch. A second remove reports `removed:false` and succeeds.
 
 ## Garbage collection
 

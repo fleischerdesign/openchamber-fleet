@@ -140,10 +140,13 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | XFR-03 | An existing destination is not overwritten by default | `test/v1/protocol.test.js` |
 | XFR-04 | Jobs are addressed by id and owning session, not by the current workspace | `test/unit/jobs.test.js`, `test/unit/supervised.test.js` |
 | XFR-05 | A background exec carries the synchronized generation | `test/unit/supervised.test.js` |
-| WS-07 | A project without a workspace file derives a safe, isolated workspace | `test/unit/config.test.js` |
-| WS-08 | Two checkouts with the same basename get different replica ids | `test/unit/config.test.js` |
-| WS-09 | A real project derives its own workspace instead of borrowing the default | `test/unit/config.test.js` |
-| WS-10 | Saving a derived config keeps replica ids per checkout while settings stay shared | `test/unit/config.test.js` |
+| WS-07 | A project without a workspace file is `CONFIG_MISSING` with a `fleet init` hint; init then loads and no default excludes are created | `test/unit/config.test.js` |
+| WS-08 | Two checkout-scoped projects with the same basename get different workspace ids | `test/unit/config.test.js` |
+| WS-09 | A real project without a project file does not borrow the configured default | `test/unit/config.test.js` |
+| WS-10 | A panel save or init over an existing host registry keeps checkout identity and writes no default excludes | `test/unit/config.test.js` |
+| WS-18 | `workspace.list` reports managed, scratch and unreadable entries, sorted by id, without writing or locking | `admin::tests::list_reports_managed_scratch_and_unreadable_entries` |
+| WS-19 | `workspace.remove` dry-run mutates nothing; adopted/scratch replica 0 survives; created replica 0 is deleted; a second remove is a no-op | `admin::tests::remove_dry_run_keeps_everything_and_adopted_keeps_the_root`, `admin::tests::remove_created_deletes_the_replica_zero_root`, `admin::tests::remove_scratch_keeps_the_root_and_second_remove_is_a_noop`, `session::tests::workspace_list_and_remove_default_to_a_dry_run` |
+| WS-20 | `workspace.remove` refuses a held claim, a journal and a root mismatch | `admin::tests::remove_refuses_a_held_claim_or_a_journal_and_a_root_mismatch` |
 | HOST-01 | A host's `allow` limits workspace, scratch and transfer operations | `test/unit/config.test.js` |
 | HOST-04 | An explicit empty allowlist denies every operation | `test/unit/config.test.js` |
 | HOST-02 | Invalid host operation names are refused | `test/unit/config.test.js` |
@@ -213,7 +216,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | WS-14 | A journal with a held claim is SYNCING; the same journal with a free claim is STALE/RECOVERY | `pool::tests::list_is_read_only_and_reports_syncing_stale`, `test/v1/failure.test.js` |
 | SYNC-22 | Apply never copies controller mtimes and a repaired file's mtime stays above the previous watermark | `pool::tests::repair_keeps_mtime_monotonic` |
 | SYNC-23 | `sync.previewBegin.replicaId` previews the selected replica's committed manifest; missing derived replica is `REPLICA_UNKNOWN`; preview writes nothing | `session::tests::preview_can_target_a_derived_replica` |
-| WS-15 | `workspace.open {unmanaged:true}` creates only a private root with no state/manifest/journal; transfer and claim-less exec work there; managed open is `WORKSPACE_UNMANAGED`; unmanaged open of a managed workspace is `WORKSPACE_MANAGED` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
+| WS-15 | `workspace.open {unmanaged:true}` creates a private root and `scratch.json` bookkeeping with no state/manifest/journal; transfer and claim-less exec work there; a managed open of the same root under another id is `WORKSPACE_ROOT_CONFLICT`; unmanaged open of a managed workspace is `WORKSPACE_MANAGED` | `session::tests::unmanaged_scratch_open_and_exec_without_claim` |
 | EXEC-10 | `exec.start` under a claim checks the manifest and verifies the replica; verify/repair is filtered by the claim's excludes | `session::tests`, `test/v1/strategy-d.test.js` |
 | XFR-08 | `artifact.open`/`transfer.get` resolve an optional `replicaId`; an unknown id is `REPLICA_UNKNOWN` | `session::tests::replica_pool_wire_modes_and_lease` (artifact), shared root resolver for transfer |
 

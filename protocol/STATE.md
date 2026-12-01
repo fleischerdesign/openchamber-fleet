@@ -22,7 +22,7 @@ owner overwrites or removes them.
 ## Workspace
 
 ```
-ABSENT ──open unmanaged──▶ UNMANAGED (root only; no state, journal or manifest)
+ABSENT ──open unmanaged──▶ UNMANAGED (root + scratch.json; no managed state, journal or manifest)
 UNMANAGED ──open/adopt──▶ READY
 UNMANAGED ──open unmanaged──▶ UNMANAGED
 ABSENT ──preview──▶ ABSENT (no state, no journal)
@@ -33,14 +33,25 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - A workspace has no generation of its own. `workspace.open`, `workspace.status` and
   `workspace.probe` report replica 0 for compatibility; each replica carries its own generation and
   manifest.
-- `workspace.open {unmanaged:true}` creates the root `0700` if absent but no state directory,
-  `state.json`, manifest or journal. It returns `UNMANAGED`. Managed open of the same root is
-  `WORKSPACE_UNMANAGED` unless adopted. A managed scratch id (`scratch-` prefix) with the same root
-  and an idle state is converted once: the state directory is renamed to
-  `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed. Other ids stay
-  `WORKSPACE_MANAGED`.
+- `workspace.open {unmanaged:true}` creates the root `0700` if absent and writes
+  `<stateRoot>/<workspaceId>/scratch.json` (`{root, createdAt, installationId?}`). It creates no
+  `state.json`, manifest, claim or journal and returns `UNMANAGED`. A scratch entry reserves its
+  root; another workspace id with the same root is `WORKSPACE_ROOT_CONFLICT`. Managed open of an
+  unregistered root is `WORKSPACE_UNMANAGED` unless adopted. A managed scratch id (`scratch-`
+  prefix) with the same root and an idle state is converted once: the state directory is renamed
+  to `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed, then the
+  scratch entry is written. Other ids stay `WORKSPACE_MANAGED`.
 - Scratch (`UNMANAGED`) has no claim: `transfer.put` and `exec.start` without a claim work against
-  it. `replica.claim`, `store.*` and sync refuse it.
+  it. `replica.claim`, `store.*` and sync refuse it. `workspace.list` reports it with
+  `kind:"scratch"` and `state:"UNMANAGED"`; `workspace.remove` deletes only its state directory and
+  keeps the root.
+- `workspace.list` is read-only. A managed entry with a free journal is `RECOVERY`, a held journal
+  is `SYNCING`, a human-retained cause is `RETAINED`, and a registered-looking directory that
+  cannot be read is `UNREADABLE` with an error rather than a failed list.
+- `workspace.remove` defaults to a dry run. It refuses `ROOT_MISMATCH`, `WORKSPACE_BUSY` with
+  holders, and `RECOVERY_REQUIRED` with journal causes. It deletes derived replica state and roots,
+  then the workspace state directory; replica 0's tree survives for `adopted` and scratch, and is
+  deleted only for `created`. An unknown id is a successful `removed:false`.
 
 ## Ownership
 
@@ -239,6 +250,18 @@ Derived healing under a fresh claim:
 | root identity `Replaced`, or root missing/unreadable/symlinked | retained: `ROOT_MISMATCH` with `reaccept:false`; never resumed, accepted or wiped |
 | first materialization (no `state.json`) with an `applying` journal whose `rootIdentity` compares `Unverifiable`/`Replaced` (or is missing) | retained: `ROOT_MISMATCH` with `reaccept:false`; move the root and state directory aside deliberately |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
+
+Workspace administration:
+
+| Found | `workspace.list` | `workspace.remove` |
+|---|---|---|
+| managed `state.json`, no human cause | `READY` | plan/delete as origin allows |
+| free journal | `RECOVERY` | refused `RECOVERY_REQUIRED` with the journal cause |
+| held claim (with or without a journal) | `SYNCING` | refused `WORKSPACE_BUSY` with holders |
+| root/state/channel cause from the table above | `RETAINED` with `retained` | still removable; the root survives when adopted |
+| `scratch.json` | `UNMANAGED`, kind `scratch` | deletes the state entry only; root kept |
+| state directory without readable state | `UNREADABLE` + `error` | refused `STORE_CORRUPT` until a human inspects it |
+| no state directory | absent | `removed:false`, `reason:"unknown"` |
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
 root-identity mismatch, and never discards a pre-`applying` journal. Only a fresh claim's healing

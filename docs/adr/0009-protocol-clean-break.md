@@ -93,6 +93,13 @@ Protocol 1.3 is a clean break.
 `fleet init` is the only configuration migration path. There is no runtime `fleet.json`
 compatibility mode in 1.3; the config migration is a separate follow-up.
 
+## A2 administrative follow-up
+
+The controller-side `derived` configuration mode is gone: a project without a project file is
+`CONFIG_MISSING` and `fleet init` is required. Protocol 1.3 keeps the same version and capability
+names and adds the admin methods `workspace.list` and `workspace.remove`; scratch roots carry a
+`scratch.json` bookkeeping entry so they can be listed and removed without becoming managed state.
+
 ## Consequences
 
 - A mixed 0.12/0.13 pair fails immediately and visibly instead of staging a journal under two

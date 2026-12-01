@@ -65,20 +65,20 @@ alias in a legacy file keeps the registry's policy unless the legacy entry names
 Machines belong to the host registry, not to a project. A project describes what it needs and owns
 its excludes and optional replica-root overrides.
 
-A project file is **optional**. Without one, Fleet derives a safe workspace from the project
-directory and the global registry:
+A project file is **required**. Without one the controller reports `CONFIG_MISSING` (the wire code
+is `CONFIG_MISSING`); run `fleet init` in the project. There is no synthesized project and no
+default exclude list.
 
-- `label` is the directory name; the stable workspace id adds a hash of the project identity and
-  the canonical checkout path, so two checkouts with the same name get separate replicas.
-- all registry hosts are candidates; `hosts`/`requires` only exist when the user adds a file.
-- excludes are `.git`, `.direnv/` and `result*`.
-- the default replica root is `~/.cache/openchamber-fleet/<workspace-id>`.
-
-Saving the derived configuration from the panel writes `scope: "checkout"`: the settings file is
-still shared by clones, but each checkout computes its own replica id and root. `fleet init` on a
-derived project persists the same checkout scope and the derived excludes. Pass `--scope name` to
-`fleet init` when the project deliberately wants one shared replica id across checkouts. An existing
-explicit scope is preserved; a later panel save cannot silently switch it.
+`fleet init` writes `workspaces.json` and the shared host registry in the local XDG configuration
+directory. A fresh project with no legacy configuration and no existing host registry keeps the
+plain `name` scope. A project initialized over an existing host registry, or with
+`--scope checkout`, stores `scope: "checkout"`: the settings file is shared by clones, but each
+checkout computes its own workspace id and root. That id is
+`defaultWorkspaceName + "-" + first 10 hex characters of SHA-256(projectId + NUL + canonical root)`,
+the same identity the removed derived view used, so existing state is found again. `--scope name`
+is the explicit opt-in to one shared replica id across checkouts. An existing explicit scope is
+preserved; a later panel save cannot silently switch it. The panel's save path creates the project
+file when it is missing.
 
 ```json
 {
@@ -100,7 +100,7 @@ explicit scope is preserved; a later panel save cannot silently switch it.
 | `scope` | `name` \| `checkout` | optional; `checkout` keeps replica id per working tree while settings stay shared |
 | `hosts` | string[] | optional allowlist; omitted means every host in the registry |
 | `requires` | string[] | optional capabilities; a host must carry every listed tag |
-| `roots` | object | optional per-host replica roots; under `checkout` scope each value is a **base** and the derived workspace id is appended |
+| `roots` | object | optional per-host replica roots; under `checkout` scope each value is a **base** and the checkout workspace id is appended |
 | `excludes` | string[] | baseline rsync-compatible patterns |
 | `env` | object | environment variables passed to remote commands |
 | `shell` | string | `bash`, `sh`, `dash` or `zsh` |
@@ -133,15 +133,16 @@ Unknown keys are an error.
 
 The project settings file is keyed by the repository's `remote.origin.url`, so clones and worktrees
 share the same local project settings. Without a git remote, the canonical workspace path is used.
-Moving a non-git directory therefore creates a new settings identity. A derived replica id also
-includes the canonical checkout path, so two checkouts never share a replica by accident. A file
-written from a derived configuration records `scope: "checkout"` and keeps that guarantee. An
-explicit `fleet init --scope name` file uses its `name` and remains opt-in sharing.
+Moving a non-git directory therefore creates a new settings identity. A checkout-scoped workspace
+id also includes the canonical checkout path, so two checkouts never share a replica by accident.
+A file written by the panel or `fleet init` over an existing host registry records
+`scope: "checkout"` and keeps that guarantee. An explicit `fleet init --scope name` file uses its
+`name` and remains opt-in sharing.
 
 The remote URL is a grouping heuristic, not a global repository identity: SSH and HTTPS spellings of
 the same repository do not share settings, and identical relative URLs can collide. A change to
 `origin` changes the settings identity; a move with the same `origin` keeps the settings but not the
-derived replica. Use `--scope name` when a team intentionally wants one identity across checkouts.
+checkout-scoped workspace id. Use `--scope name` when a team intentionally wants one identity across checkouts.
 
 ## Default workspace for projectless chats
 
@@ -161,9 +162,9 @@ fleet default                              # show it
 fleet default --clear                      # remove it
 ```
 
-The default is a real project directory; Fleet loads that project's normal split or derived
-configuration. It is consulted **only** for OpenChamber internal chat directories. A real project
-without Fleet configuration derives its own workspace instead of borrowing another project.
+The default is a real project directory; Fleet loads that project's normal split configuration.
+It is consulted **only** for OpenChamber internal chat directories. A real project without Fleet
+configuration is `CONFIG_MISSING` until `fleet init`; it never borrows another project.
 `fleet_hosts` and `fleet_jobs` also work in a projectless chat without a default.
 
 `fleet.json` is not part of this. It remains a legacy fallback for old checkouts and is never

@@ -39,6 +39,12 @@ wait-free: one path can hold only one version at a time. Readers are wait-free o
 version is published beside the old one (RCU/MVCC), so the node publishes per-replica roots and
 lets `flock` choose one.
 
+Controller configuration is explicit. `fleet init` writes the host registry and the project
+configuration outside the repository; a project without that file is `CONFIG_MISSING`. There is no
+derived configuration view and no default `result*` exclusion. A checkout-scoped project derives
+its workspace id from `projectId + root` so existing checkout state remains addressable, but the
+scope itself is stored in the project file.
+
 ## 3. Invariants
 
 | # | Invariant | Where it is enforced |

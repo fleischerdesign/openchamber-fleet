@@ -67,6 +67,8 @@ Identifiers are strings.
 | `workspace.status` | C→A | generation, lock, recovery state |
 | `workspace.lease` | C→A | acquire the admin/recovery lock for one orphan journal |
 | `workspace.release` | C→A | release a claim or recovery lock |
+| `workspace.list` | C→A | list managed and scratch workspace state read-only |
+| `workspace.remove` | C→A | plan or remove a workspace and its derived replicas |
 | `replica.claim` | C→A | claim one replica of the workspace pool |
 | `replica.release` | C→A | release a replica claim (idempotent) |
 | `replica.list` | C→A | read-only replica pool and store statistics |
@@ -162,12 +164,13 @@ Rules:
   snapshot and never creates a root, state directory or manifest; an absent workspace is returned
   with generation 0.
 - `unmanaged: true` registers a scratch root: it validates the id and root guard, creates the root
-  `0700` if absent, and creates **no** state directory, `state.json`, manifest or journal. The
-  result is the normal open shape with `generation:0`, the empty manifest digest, `recovery:false`,
-  `absent:false` and `state:"UNMANAGED"`. `unmanaged` and `readOnly` are mutually exclusive.
-  Managed open of such a root still reports `WORKSPACE_UNMANAGED` unless adopted.
-  `transfer.put`, `transfer.get` and a claim-less `exec.start` work against it; `replica.claim`,
-  `store.*` and `sync.*` refuse it as unmanaged.
+  `0700` if absent, and writes `<stateRoot>/<workspaceId>/scratch.json` as
+  `{root, createdAt, installationId?}`. It creates **no** `state.json`, manifest, claim or journal.
+  The result is the normal open shape with `generation:0`, the empty manifest digest,
+  `recovery:false`, `absent:false` and `state:"UNMANAGED"`. `unmanaged` and `readOnly` are mutually
+  exclusive. The scratch entry reserves its root: a managed or scratch open of the same root under
+  another id is `WORKSPACE_ROOT_CONFLICT`. `transfer.put`, `transfer.get` and a claim-less
+  `exec.start` work against it; `replica.claim`, `store.*` and `sync.*` refuse it as unmanaged.
 - A scratch id (`scratch-` prefix) may have been created as managed state by an older
   controller/agent. `unmanaged: true` may convert it once when the recorded root matches and the
   state has no journal and no held claim (including derived replicas): the state directory is renamed to
@@ -176,9 +179,9 @@ Rules:
   is `WORKSPACE_MANAGED`/`WORKSPACE_BUSY`; management is never silently stripped for a non-scratch
   id.
 - A process-wide registry lock serializes root reservation and state creation. One real root MUST
-  NOT be bound to two workspace ids or overlap a nested root; a conflict is
-  `WORKSPACE_ROOT_CONFLICT`. Corrupt existing state files fail the reservation instead of being
-  skipped.
+  NOT be bound to two workspace ids or overlap a nested root, including a `scratch.json` entry; a
+  conflict is `WORKSPACE_ROOT_CONFLICT`. Corrupt existing state files fail the reservation instead
+  of being skipped.
 - `expectedRoot`, `expectedManifestDigest` and `expectedState` are checked under that lock before a
   missing state directory is created. A mismatch is `PLAN_STALE`. An approval describes the
   **base**; `ABSENT → READY` is the approved transition, not a stale base. An unmanaged adopt cannot
@@ -396,6 +399,38 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
   while another process holds it, and is refused with `INVALID_REQUEST` when there is no journal.
 - `workspace.release` releases it. A 1.3 controller never uses it for a sync: `sync.begin` and
   `exec.start` require a `replica.claim` claim id and refuse `leaseId`.
+
+### 6.4 Workspace administration
+
+`workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim or
+lock, creates no directory or lock file and never materializes a replica. Each entry is
+`{workspaceId, root, kind:"managed"|"scratch", origin, generation, manifestDigest, state,
+replicas:[{replicaId, root, state, origin, generation, manifestDigest}], retained?, error?}`.
+Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch entry has
+`scratch.json`. `state` is `READY`, `RECOVERY` (a free journal), `SYNCING` (a held claim),
+`RETAINED` (a human cause is also in `retained`), `UNMANAGED` (scratch), or `UNREADABLE` with an
+`error` for a state directory that looks registered but cannot be read. A corrupt entry is one
+`UNREADABLE` row, not a failed list. `includeRetained` defaults to true; false omits entries whose
+state is `RETAINED`.
+
+`workspace.remove {workspaceId, root, dryRun?}` → `{workspaceId, dryRun, removed, rootKept,
+stateDir, replicas:[{replicaId, root, state}], deletedBytes?, reason?, remains?}`. `dryRun`
+defaults to **true**; only `dryRun:false` mutates. The request refuses with:
+
+- `ROOT_MISMATCH` when the stored root does not name `root`;
+- `WORKSPACE_BUSY` with `data:{holders:[{replicaId,lock,claim?}]}` when replica 0's `lease.lock`
+  or any derived `claim.lock` is held;
+- `RECOVERY_REQUIRED` with `data:{cause:[{replicaId,state,root}]}` when replica 0 or a derived
+  replica has a journal; move the journal and state directory aside deliberately per §7.7.
+
+The plan deletes derived replicas (`stateRoot/<workspaceId>/replicas/<k>` and
+`<root>.fleet/replicas/<k>`), then the workspace state directory. Replica 0's tree is deleted only
+when the committed `origin` is `created`; `adopted` and all scratch replica-0 trees are kept and
+reported with `rootKept:true`. Nothing under the root is deleted except a created replica-0 tree and
+derived replica roots. The guards are rechecked under the registry lock immediately before the state
+directory is renamed to a tombstone; deletions happen outside the lock. An unknown id succeeds with
+`removed:false` and `reason:"unknown"`; a second remove is therefore a no-op. A partial deletion
+reports `remains` rather than claiming success for paths that are still present.
 
 ## 7. Synchronization
 
