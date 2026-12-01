@@ -288,10 +288,10 @@ manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`
 no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present only
 when a human must resolve the cause: a journal from another schema or one this agent cannot read,
 `state.json`/`manifest.json` that does not load, a stored root that differs from the replica root,
-or a root identity that is missing or different. A readable current-schema journal is described by
-`state`: a held journal is a live `SYNCING` transaction and a free one is `STALE` and heals under
-its next claim; neither is `recovery`. The call is read-only: it
-never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
+or a root that is missing, unreadable or no longer carries the recorded identity. A readable
+current-schema journal is described by `state`: a held journal is a live `SYNCING` transaction and
+a free one is `STALE` and heals under its next claim; neither is `recovery`. The call is read-only:
+it never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
 
