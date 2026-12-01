@@ -656,6 +656,15 @@ fn release_claim_lock(lock: File) {
     unlock_claim_lock(&lock);
 }
 
+/// Release an optional claim with an explicit `LOCK_UN`, matching `release_claim_lock`. A forked
+/// child can inherit the file description, so closing a copied descriptor alone does not release
+/// the lock.
+fn release_optional_claim(claim: Option<File>) {
+    if let Some(lock) = claim {
+        release_claim_lock(lock);
+    }
+}
+
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct ClaimHandle {
@@ -2235,7 +2244,7 @@ fn evict_one_locked(
         }
     }
     if let Some(cause) = retained(&state, &root) {
-        drop(claim);
+        release_optional_claim(claim);
         return Ok(EvictOutcome::Retained(cause));
     }
     if mode == EvictMode::Idle {
@@ -2251,7 +2260,7 @@ fn evict_one_locked(
             return Ok(EvictOutcome::NotIdle);
         }
     } else if let Some(hold) = eviction_hold(&state, &root) {
-        drop(claim);
+        release_optional_claim(claim);
         return Ok(EvictOutcome::Hold(hold));
     }
     if claim.is_none() && stage {
@@ -2268,11 +2277,11 @@ fn evict_one_locked(
     // have written a journal, and the root or its state may have been replaced while the lock was
     // being taken.
     if let Some(cause) = retained(&state, &root) {
-        drop(claim);
+        release_optional_claim(claim);
         return Ok(EvictOutcome::Retained(cause));
     }
     if let Some(hold) = eviction_hold(&state, &root) {
-        drop(claim);
+        release_optional_claim(claim);
         return Ok(EvictOutcome::Hold(hold));
     }
     if mode == EvictMode::Idle {
@@ -2282,19 +2291,22 @@ fn evict_one_locked(
             .or_else(|| dir_mtime_ms(&state))
             .unwrap_or(0);
         if now.saturating_sub(last_used) < policy.effective_idle_ms() {
-            drop(claim);
+            release_optional_claim(claim);
             return Ok(EvictOutcome::NotIdle);
         }
     }
     let trash_dir = workspace::fleet_dir(&target.workspace_root).join("trash");
     if !stage {
-        drop(claim);
+        release_optional_claim(claim);
         return Ok(EvictOutcome::Evicted {
             deleted_bytes: 0,
             remains: Vec::new(),
         });
     }
-    mkdir_private(&trash_dir)?;
+    if let Err(error) = mkdir_private(&trash_dir) {
+        release_optional_claim(claim);
+        return Err(error);
+    }
     let stamp = unique("trash");
     let root_trash = entry_exists(&root).then(|| trash_dir.join(format!("{id}-{stamp}")));
     let state_trash = target
@@ -2306,12 +2318,15 @@ fn evict_one_locked(
         moves.push((root, destination.clone()));
     }
     moves.push((state, state_trash.clone()));
-    workspace::rename_all_or_rollback(&moves)?;
+    if let Err(error) = workspace::rename_all_or_rollback(&moves) {
+        release_optional_claim(claim);
+        return Err(error);
+    }
     if let Some(path) = root_trash {
         trash.push(path);
     }
     trash.push(state_trash);
-    drop(claim);
+    release_optional_claim(claim);
     Ok(EvictOutcome::Evicted {
         deleted_bytes: 0,
         remains: Vec::new(),
