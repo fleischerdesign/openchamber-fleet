@@ -9,8 +9,9 @@ fleet hosts [--tag a,b] [--json]
 fleet status --host <alias> [--json]
 fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
 fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
-fleet workspaces list --host <alias> [--json]
+fleet workspaces list --host <alias> [--sizes] [--json]
 fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]
+fleet workspaces evict <workspaceId> --replica <k> --host <alias> [--yes] [--json]
 fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]
 fleet run [--host <alias|auto>] [--tag a,b] [--cwd PATH] [--env K=V,...] [--timeout SEC]
           [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>
@@ -109,6 +110,12 @@ a specific replica for both the plan and the apply. The grant is durable per com
 later foreign paths under the same policy need no new consent. A created replica owns its whole
 non-excluded area and needs no grant.
 
+Every scan reports what the source tree could not represent. The CLI prints a warning line when
+paths carry setuid/setgid/sticky bits (the bits are dropped, the content is replicated) or when a
+FIFO, socket, device or non-UTF-8 name is present (it is not replicated; a non-UTF-8 name is shown
+as `hex:<bytes>`). This is report-only and never fails the plan; `--json` carries the same `source`
+object in the sync summary.
+
 ## Workspace administration
 
 `fleet workspaces list --host <alias>` reads the agent's workspace state root. It prints one row
@@ -118,6 +125,19 @@ state, lock file or replica. It takes no claim; its only lock is a momentary sha
 probe of a claim file. Shared probes do not conflict with each other, and a claim acquisition that
 collides with one retries briefly, so a probe cannot fail a claim or a recovery lease. A probe
 during a genuinely held claim shows `HELD`/`SYNCING`, and the next call sees the settled state.
+`--sizes` walks each listed root without following symlinks or crossing mounts, sharing one
+1,000,000-entry budget across the response; a root that hits the budget or cannot be walked reports
+`complete:false`. The walk holds no claim or registry lock. `--json` includes every `size` object.
+
+`fleet workspaces evict <workspaceId> --replica <k> --host <alias>` plans one derived replica's
+eviction from the root the list reports, then repeats the request with `dryRun:false` only when
+`--yes` is present. It refuses replica 0, an unknown replica, a root mismatch, a held claim, an
+unfinished journal or a symlinked `.fleet`/state container. A free replica that is not Fleet-owned
+(or whose root identity is weak) reports `evicted:false` with `reason:"not-owned"` or
+`"weak-root-identity"`; a root-only or already-staged slot reports `"root-only"` or `"unknown"`. The
+plan prints the root, any reason and the planned bytes. `--yes` with `evicted:false` exits non-zero.
+The agent stages the root to `<root>.fleet/trash` and the state to `replicas/.trash-*`, measures
+`deletedBytes` after the registry lock is released, and deletes outside it. There is no force path.
 
 `fleet workspaces remove <workspaceId> --host <alias>` first requests a dry run and prints the plan:
 the state directory, replica 0's root and every derived replica root, whether the root is kept and
@@ -131,8 +151,8 @@ Nothing is deleted until the same command is run with `--yes`. `--yes` is the on
 execution switch; there is no `--dry-run` flag. The plan refuses a root mismatch, a held claim, an
 unfinished journal, or a symlinked/non-directory `.fleet`/`.fleet/replicas`/`.fleet/trash` or
 state `replicas` directory. Derived replicas and the state directory
-are deleted; replica 0's tree is deleted only when Fleet created it, and kept for an adopted root
-or scratch. A derived root is deleted only with the same proof idle eviction requires: loadable
+are deleted; replica 0's tree is deleted only when Fleet created it and its recorded identity still
+matches; an adopted root is kept. A derived root is deleted only with the same proof idle eviction requires: loadable
 state and manifest, `origin:created`, a recorded birth time and a matching real directory. A second
 remove reports `removed:false` and succeeds. The dry run is advisory. `--yes` asks the agent to
 plan and execute again, and the agent's execution plan is authoritative: a change since the dry run
@@ -140,10 +160,13 @@ is refused or reported by the agent, not silently applied to the stale plan. `--
 same plan fields; an unknown id prints `removed:false, reason:"unknown"` as JSON, and `--yes`
 collects its crashed `.remove-<id>@<stamp>` state tombstone.
 
-Removing a scratch entry keeps its root. A claim-less job that outlives the entry keeps running in
-that root; its later job-record write is dropped rather than recreating the state directory, and a
-new id may `adopt:true` the root. A managed `adopt:true` open of an id that still has `scratch.json`
-writes `state.json` beside it and makes the entry managed.
+Removing a scratch entry takes its exclusive `scratch.lock`; a running transfer or claim-less job
+makes the command `WORKSPACE_BUSY`, so a job is never removed underneath. A scratch root is deleted
+only when the entry was created by Fleet (`origin:"created"`), recorded a birth time and still
+matches that identity; an `adopted` or legacy root is kept and only unregistered. Scratch entries
+also expire after 168 h idle (`lastUsedAt`, falling back to `createdAt`) on a later unmanaged open;
+the same lock and root proof apply. A managed `adopt:true` open of an id that still has
+`scratch.json` writes `state.json` beside it and makes the entry managed.
 
 ## Garbage collection
 

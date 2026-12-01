@@ -72,6 +72,7 @@ Identifiers are strings.
 | `replica.claim` | C→A | claim one replica of the workspace pool |
 | `replica.release` | C→A | release a replica claim (idempotent) |
 | `replica.list` | C→A | read-only replica pool and store statistics |
+| `replica.evict` | C→A | plan or evict one derived replica |
 | `store.pin` | C→A | protect a published manifest from GC |
 | `store.unpin` | C→A | release a manifest pin (`workspaceId`, `pinId`) |
 | `store.gc` | C→A | collect unreferenced blobs and manifests |
@@ -166,14 +167,27 @@ Rules:
   with generation 0.
 - `unmanaged: true` registers a scratch root: it validates the id and root guard, creates the root
   `0700` if absent, and writes `<stateRoot>/<workspaceId>/scratch.json` as
-  `{root, createdAt, installationId?}`. It creates **no** `state.json`, manifest, claim or journal.
-  The result is the normal open shape with `generation:0`, the empty manifest digest,
-  `recovery:false`, `absent:false` and `state:"UNMANAGED"`. `unmanaged` and `readOnly` are mutually
-  exclusive. The scratch entry reserves its root: a managed or scratch open of the same root under
-  another id is `WORKSPACE_ROOT_CONFLICT`. `transfer.put`, `transfer.get` and a claim-less
+  `{root, createdAt, installationId?, origin:"created"|"adopted", rootIdentity?, lastUsedAt}`. It
+  creates **no** `state.json`, manifest, claim or journal. `origin` is `created` only when this open
+  created the root; an existing or legacy entry is `adopted`. A legacy `scratch.json` without the
+  additive fields loads as adopted with no identity and no `lastUsedAt`. The result is the normal
+  open shape with `generation:0`, the empty manifest digest, `recovery:false`, `absent:false`,
+  `state:"UNMANAGED"` and the additive `space:{freeBytes,totalBytes}` from `statvfs` on the root.
+  `unmanaged` and `readOnly` are mutually exclusive; `idleMs` is accepted only with
+  `unmanaged:true`. The scratch entry reserves its root: a managed or scratch open of the same root
+  under another id is `WORKSPACE_ROOT_CONFLICT`. `transfer.put`, `transfer.get` and a claim-less
   `exec.start` work against it; `replica.claim`, `store.*` and `sync.*` refuse it as unmanaged.
   A managed `workspace.open` with `adopt:true` for an id that still has `scratch.json` writes
   `state.json` beside it; the entry becomes managed and the scratch file is left in place.
+- Every `unmanaged` open refreshes its entry's `lastUsedAt` and opportunistically sweeps other
+  scratch entries idle longer than 168 h, measured from `lastUsedAt` and falling back to
+  `createdAt`; `idleMs` on that open overrides the age for the sweep. A running job or transfer is
+  never expired: `exec.start` and each `transfer.*` hold a shared `scratch.lock` for its lifetime,
+  and remove/TTL take the exclusive lock non-blocking. A held lock is `WORKSPACE_BUSY` with the lock
+  holder. The sweep unregisters an expired entry and deletes its root only with `origin:"created"`,
+  a recorded birth time and a `Same`/`Renumbered` identity, staging the root to
+  `<root>.fleet/trash`; an `adopted` or weak-identity root is kept and only unregistered. The same
+  ownership rule governs explicit `workspace.remove`.
 - A scratch id (`scratch-` prefix) may have been created as managed state by an older
   controller/agent. `unmanaged: true` may convert it once when the recorded root matches and the
   state has no journal and no held claim (including derived replicas): the state directory is renamed to
@@ -254,7 +268,7 @@ an excluded path.
 Selection order:
 
 1. `prefer` if free and usable;
-2. a free replica whose `lastOwner == owner` (session affinity, warm build cache);
+2. a free replica whose `lastOwner == owner` (session affinity);
 3. a free replica whose manifest digest equals `desiredManifestDigest`;
 4. the most recently used free replica;
 5. create a new replica below `maxReplicas` (skipped when `createDerived:false`);
@@ -297,8 +311,9 @@ never created as an empty fallback. When every existing replica is held the erro
 
 `replica.list {workspaceId, root?}` → `{replicas:[{replicaId, root, state, generation,
 manifestDigest, owner?, lastOwner?, lastUsedAt, journalPhase?, recovery?:{code,message?},
-evictionHold?: "weak-root-identity"|"not-owned", entries}], store:{blobs, bytes, manifests},
-maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
+evictionHold?: "weak-root-identity"|"not-owned", entries, growth:{runs, medianStoreBytes,
+maxStoreBytes, lastDesiredBytes}, capacity:{storeFreeBytes, rootFreeBytes, estimatedRuns?}}],
+store:{blobs, bytes, manifests}, maxReplicas, idleMs}`. `state` is `FREE | HELD | SYNCING | STALE` (`HELD` = claim held,
 no journal; `SYNCING` = claim held + journal; `STALE` = free + journal). `recovery` is present only
 when a human must resolve the cause: a journal from another schema or one this agent cannot read,
 `state.json`/`manifest.json` that does not load, a stored root that differs from the replica root,
@@ -315,6 +330,14 @@ birth time was recorded, or the recorded identity compares `Unverifiable`, `Repl
 never carries it. The call is read-only: it never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
+
+`growth` is advisory: the last 20 successful commits in the workspace write
+`{at, replicaId, generation, storeBytesAdded, blobsAdded, desiredBytes}` to `<state>/<ws>/growth.json`,
+where `storeBytesAdded` and `blobsAdded` count only blobs that `blob.put` actually added to the
+store. The summary is per replica: `runs`, the median and maximum of `storeBytesAdded`, and the last
+`desiredBytes`. `capacity` reports `statvfs` free bytes of the shared store and the replica root;
+`estimatedRuns` is `floor(rootFreeBytes / medianStoreBytes)` when the median is above zero. Neither
+field is a second replica counter or an eviction decision.
 
 Eviction is opportunistic at claim time, not a background timer. It removes only free derived
 replicas (`id >= 1`) that are idle longer than the policy; idle is measured from `lastUsedAt`,
@@ -349,6 +372,26 @@ recreated empty tree. The replica tree, including untracked files, is removed; l
 reclaimed by later sweeps. A sweep failure is logged and does not fail the claim. The same
 claim-start sweep also evicts idle replicas above a lowered cap; there is no separate
 exhaustion-only eviction path.
+
+#### Explicit replica eviction
+
+`replica.evict {workspaceId, root, replicaId, dryRun?}` → `{workspaceId, replicaId, dryRun, evicted,
+root, reason?, deletedBytes?, remains?}`. It does not require `workspace.open`: the state directory
+is read by workspace id and the stored root is compared with `root` exactly like
+`workspace.remove`; `<root>.fleet`, its `replicas`/`trash` children and `<state>/replicas` must be
+real directories, never symlinks. Replica 0 is `INVALID_REQUEST`; a replica with neither a state
+directory nor its root path is `REPLICA_UNKNOWN`; a stored root that differs from `root` is
+`ROOT_MISMATCH`; a held claim is `WORKSPACE_BUSY` with `holders`; retained state is
+`RECOVERY_REQUIRED` with `{replicaId, cause}`. A free replica that is not Fleet-owned or has a weak
+root identity reports `evicted:false, reason:"not-owned"|"weak-root-identity"`; a root-only slot
+(state directory gone, root present) reports `reason:"root-only"`; a slot staged by a concurrent
+sweep reports `reason:"unknown"`. Age is ignored. `dryRun` defaults to true, plans with the same
+checks, creates no lock file and stages nothing; `evicted:true` on a dry run means the apply would
+evict, and `deletedBytes` is absent. An apply takes the claim lock non-blocking, stages
+the replica root to `<root>.fleet/trash/<id>-<stamp>` and its state directory to
+`<state>/replicas/.trash-<id>-<stamp>` under the registry lock, releases the lock, measures
+`deletedBytes` from the staged trash, and deletes it; `remains` lists undeleted staged paths. There
+is no force path: a re-accepted derived replica is `origin:adopted` and stays.
 
 ### 6.3.1 Store
 
@@ -405,20 +448,25 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 
 ### 6.4 Workspace administration
 
-`workspace.list {includeRetained?}` → `{workspaces:[...]}`. It is read-only: it takes no claim and
+`workspace.list {includeRetained?, sizes?}` → `{workspaces:[...]}`. It is read-only: it takes no claim and
 holds only a momentary shared, non-blocking `flock` probe of each replica's claim lock file. Shared
 probes never conflict with each other; an exclusive claim acquisition that collides with one
 retries briefly (bounded, at most about 10 ms), so a list probe cannot fail a claim or a recovery
 lease. A probe during a genuinely held claim reports `HELD`/`SYNCING`, and the next call sees the
 settled state. It creates no directory or lock file and never materializes a replica. Each entry is
 `{workspaceId, root, kind:"managed"|"scratch", origin, generation, manifestDigest, state,
-replicas:[{replicaId, root, state, origin, generation, manifestDigest}], retained?, error?}`.
-Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch entry has
+replicas:[{replicaId, root, state, origin, generation, manifestDigest, size?}], retained?, error?,
+size?}`. Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch entry has
 `scratch.json`. `state` is `READY`, `RECOVERY` (a free journal), `SYNCING` (a held claim),
 `RETAINED` (a human cause is also in `retained`), `UNMANAGED` (scratch), or `UNREADABLE` with an
 `error` for a state directory that looks registered but cannot be read. A corrupt entry is one
 `UNREADABLE` row, not a failed list. `includeRetained` defaults to true; false omits entries whose
-state is `RETAINED`. A name that starts with `.` or ends with `.managed-legacy` is Fleet-internal
+state is `RETAINED`. `sizes` defaults to false and performs no walk. With `sizes:true`, each listed
+root (the workspace root and every replica root) carries `size:{bytes, entries, complete}`: `bytes`
+is the sum of non-directory sizes, `entries` counts visited objects, symlinks are never followed and
+mount points are never crossed. One call shares a 1,000,000-entry budget across every root; a walk
+that stops at the budget, an unreadable directory, a mount or a crossing reports
+`complete:false`. No registry lock or claim is held while measuring. A name that starts with `.` or ends with `.managed-legacy` is Fleet-internal
 (a crash tombstone, the registry lock, or the managed-scratch conversion backup); it is never
 listed as a workspace and never blocks a root reservation. An unreadable `scratch.json` is
 reported as one `UNREADABLE` row but is skipped by the root-conflict checks: scratch does not
@@ -474,9 +522,22 @@ heals on the next call. It does not guess a root or collect `<root>.fleet/trash`
 registered root. A second remove is therefore a no-op. A partial deletion reports `remains` rather
 than claiming success for paths that are still present.
 
-Removing a scratch entry deletes only its state directory and keeps the root. A claim-less job
-that is already running keeps running in the surviving root; its next job-record write is dropped
-when the state directory is gone, and a new id may `adopt:true` that root.
+Removing a scratch entry checks its `scratch.lock`: a running job or transfer makes it
+`WORKSPACE_BUSY` with the lock holder, and the entry is never removed underneath it. It deletes the
+root only with the same proof TTL uses (`origin:"created"`, a recorded birth time and a
+`Same`/`Renumbered` identity), staged to `<root>.fleet/trash`; an `adopted` or legacy root is kept
+and only unregistered. A managed `adopt:true` open of an id that still has `scratch.json` writes
+`state.json` beside it and makes the entry managed.
+
+`deletedBytes` is measured from the staged trash after the registry lock is released; the plan
+(type/decision set) is computed under the lock, but no size walk runs there. A dry run measures the
+same plan's targets without the lock because it deletes nothing.
+
+An unknown id succeeds with `removed:false` and `reason:"unknown"`; with `dryRun:false` it also
+collects any crashed `.remove-<id>@*` state tombstone, so a failed delete heals on the next call. It
+does not guess a root or collect `<root>.fleet/trash`; that needs a registered root. A second
+remove is therefore a no-op. A partial deletion reports `remains` rather than claiming success for
+paths that are still present.
 
 A workspace object is bound to its registration. A cached object whose `state.json` is gone or
 names another root is `WORKSPACE_UNMANAGED`; policy, claim, lease and metadata writes recheck that
@@ -770,10 +831,31 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    the foreign digest. A managed path that became a user file or directory is such a transition
    and needs no grant because it is in M_prev. Transitions never bump the generation. Lists are paged (a 200k-file plan would not
    fit in a bounded control frame): `sync.planPage {txnId,
-   kind:"changes"|"needed"|"foreign", offset, limit}` → `{items, more}` with `limit` capped at
+   kind:"changes"|"needed"|"foreign"|"exposed", offset, limit}` → `{items, more}` with `limit` capped at
    5000. `foreign` items are `{path,type,action}` sorted by path bytes. The foreign list is not
    part of `changes`: a pure sweep is not a content change. A `claim` or `lease` transaction has
    same contract as every other transaction; there is no plain or lease transaction.
+
+   `sync.plan` and `sync.previewPlan` also return a response-only `metrics` object (identical
+   shape from both):
+
+   ```json
+   {"bytes":{"desired":0,"changed":0,"needed":0},
+    "topPrefixes":[{"prefix":"target","entries":0,"bytes":0,"neededBytes":0}],
+    "exposed":0}
+   ```
+
+   `bytes` sums file `size`: `desired` over the filtered desired manifest, `changed` over files
+   with an `add`/`update` change, and `needed` over distinct needed digests, one size each.
+   `topPrefixes` has at most 10 entries grouped by the first path segment (a top-level file is its
+   own prefix) over the desired manifest, sorted by `bytes` descending then `prefix` byte order;
+   the set is fixed and has no parameters. `exposed` counts desired entries whose path the
+   committed `state.policy.excludes` excluded and the transaction policy does not, evaluated with
+   the same compiled matcher; disk presence is irrelevant. It is `null` when the replica has no
+   committed policy. The exposed list itself is kept out of the journal and paged through
+   `kind:"exposed"` as `{path,type}` sorted by path bytes; `sync.previewPage` keeps its
+   `{items,total,offset}` shape. `metrics` and the exposed list are not in `planDigest`, the plan
+   token or the journal.
 4. For every needed blob: `blob.put {txnId, digest, size, claimId?}` → `{streamId}`; DATA frames;
    the agent verifies the digest and size and stores it in the workspace's content-addressed store.
    A mismatch is `BLOB_CORRUPT`; the transaction is aborted.
@@ -820,13 +902,34 @@ manifest without opening or creating it. `replicaId` defaults to 0. `adopt:true`
 root read-only and returns its full M0 manifest with `state:"UNMANAGED"`, so the plan shows
 M0 minus M_new; the apply still requires `adopt=true` and a plan token for an unmanaged root stays
 refused. `sync.previewEntries`, `sync.previewPlan` and `sync.previewPage` all compute against that
-replica. `sync.previewPlan` returns the same `foreign`, `ownershipRequired` and `foreignDigest`
-fields, and `sync.previewPage kind:"foreign"` pages the list. A preview that carries the compiled
+replica. `sync.previewPlan` returns the same `foreign`, `ownershipRequired`, `foreignDigest` and
+`metrics` fields, and `sync.previewPage` pages `kind:"foreign"` and `kind:"exposed"`. A preview that
+carries the compiled
 matcher digest reports the ownership set and checks name pairs; a preview without one keeps the
 additive fields empty. `sync.previewEnd` discards the preview. No journal, blob, root, state
 directory or generation is written, and the name probe never writes in a preview: it uses a cached
 result when this process has one, otherwise it treats names as exact. A preview collision is
 therefore a hint; the probe under the claim is authoritative and refuses before `applying`.
+
+#### 7.4.1 Controller scan report
+
+The controller reports what its local scan could not represent. After scanning the source for a
+sync plan or apply it includes an additive `source` object in the sync summary:
+
+```json
+{"entries":0,
+ "specialModeBits":{"count":0,"sample":["…"]},
+ "unrepresentable":{"count":0,"sample":[{"path":"…","kind":"fifo|socket|char-device|block-device|non-utf8"}]}}
+```
+
+`entries` is the final manifest entry count. `specialModeBits` counts scanned paths whose mode
+carries setuid, setgid or sticky bits (those bits are dropped from the replicated identity) and
+samples at most 20 paths sorted by path bytes. `unrepresentable` counts sockets, FIFOs, character
+and block devices and names whose bytes do not round-trip through UTF-8; sockets/FIFOs/devices stay
+out of the manifest, and a non-UTF-8 name is reported by hex (`hex:<raw path bytes>`) and skipped
+instead of failing the scan. The sample holds at most 20 entries sorted by raw path bytes. This is
+report-only: it never refuses a plan, and a valid UTF-8 name that merely contains U+FFFD is an
+ordinary entry.
 
 - Replica 0 keeps the existing preview behavior, including an absent root and refusal of an
   unmanaged root or a stale replica-0 journal (free claim). A held sync on replica 0 does not block
@@ -1198,13 +1301,13 @@ without folding. All of these are non-retryable.
 
 ## 13. Conformance
 
-Conformance is executable. The agent suite is `cargo test --manifest-path agent/Cargo.toml`; the
-controller suite is `npm test` with `FLEET_AGENT_BIN` pointing at the built agent binary. Together
-they cover framing, handshake, workspaces, claims and the replica pool, store publish/GC, sync
-modes, recovery/liveness, ownership classification and grants, the filesystem probe, the sweep and
-type transitions, execution and artifacts against the real agent (see `docs/test-coverage.md`).
-Compatibility is the opposite gate: a 0.12 agent MUST be refused with `UNSUPPORTED_PROTOCOL` after
-one connection, and a 0.12 journal MUST be refused with `STATE_TOO_OLD` without being touched.
+Conformance is executable. The agent suite and the controller suite are run against the built agent;
+together they cover framing, handshake, workspaces, claims and the replica pool, store publish/GC,
+sync modes, recovery/liveness, ownership classification and grants, the filesystem probe, the sweep
+and type transitions, execution and artifacts against the real agent (see
+`docs/test-coverage.md`). Compatibility is the opposite gate: a 0.12 agent MUST be refused with
+`UNSUPPORTED_PROTOCOL` after one connection, and a 0.12 journal MUST be refused with
+`STATE_TOO_OLD` without being touched.
 
 `protocol/fixtures/handshake.json` is a readable example of the frame sequence; it is not yet
 consumed by a data-driven runner. A language-agnostic fixture runner is future work, not a claim.

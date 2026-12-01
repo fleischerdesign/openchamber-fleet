@@ -68,14 +68,15 @@ Protocol 1.3 is a clean break.
 - Derived replicas follow the same rule: a journal from another schema, a blocked mandatory removal,
   unloadable authoritative state, and a root identity that is `Replaced` or `Missing` are errors,
   not damage, and are never wiped; `Unverifiable` is retained and offers consent. A replica with
-  such state keeps its pool slot. Protocol 1.3 has no `replica.evict` RPC
-  (that belongs to a later slice), so the actual removal path is the opportunistic idle sweep at
-  claim time: a free derived replica older than `replicaIdleHours`/`idleMs` is renamed to
-  `<root>.fleet/trash/<id>-<timestamp>` and deleted. The sweep first checks the recorded
-  `rootIdentity` against the object at the root and the retention rules above; a journal,
-  unloadable state, or an `Unverifiable`, `Replaced` or `Missing` root is skipped and nothing is
-  deleted; `Renumbered` is accepted. A root without state may hold a third party's data, and a
-  root without a recorded birth time is never deleted automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
+  such state keeps its pool slot. Protocol 1.3 keeps the opportunistic idle sweep at claim time and
+  adds `replica.evict` for one derived replica: a dry run by default, the same observability and
+  ownership proof, and no force path. A created root is renamed to
+  `<root>.fleet/trash/<id>-<timestamp>` and deleted; an adopted or weak-identity root is retained
+  and reported. The sweep first checks the recorded `rootIdentity` against the object at the root
+  and the retention rules above; a journal, unloadable state, or an `Unverifiable`, `Replaced` or
+  `Missing` root is skipped and nothing is deleted; `Renumbered` is accepted. A root without state
+  may hold a third party's data, and a root without a recorded birth time is never deleted
+  automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
   files aside deliberately: for a derived replica move `<root>.fleet/replicas/<k>` aside and move
   `<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0 move `journal.json`,
   `state.json` and `manifest.json` aside, keep the store, plan, and adopt only if the preview is

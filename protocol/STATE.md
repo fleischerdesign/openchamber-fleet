@@ -25,6 +25,7 @@ owner overwrites or removes them.
 ABSENT ──open unmanaged──▶ UNMANAGED (root + scratch.json; no managed state, journal or manifest)
 UNMANAGED ──open/adopt──▶ READY
 UNMANAGED ──open unmanaged──▶ UNMANAGED
+UNMANAGED ──TTL/remove──▶ ABSENT (root kept unless created and identity-proven)
 ABSENT ──preview──▶ ABSENT (no state, no journal)
 ```
 
@@ -34,25 +35,35 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   `workspace.probe` report replica 0 for compatibility; each replica carries its own generation and
   manifest.
 - `workspace.open {unmanaged:true}` creates the root `0700` if absent and writes
-  `<stateRoot>/<workspaceId>/scratch.json` (`{root, createdAt, installationId?}`). It creates no
-  `state.json`, manifest, claim or journal and returns `UNMANAGED`. A scratch entry reserves its
-  root; another workspace id with the same root is `WORKSPACE_ROOT_CONFLICT`. An id must not end
-  in `.managed-legacy`; that suffix is reserved for the conversion backup. Managed open of an
-  unregistered root is `WORKSPACE_UNMANAGED` unless adopted; `adopt:true` on an id that still has
-  `scratch.json` writes `state.json` beside it and makes the entry managed. A managed scratch id (`scratch-`
-  prefix) with the same root and an idle state is converted once: the state directory is renamed
-  to `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is removed, then the
-  scratch entry is written. Other ids stay `WORKSPACE_MANAGED`.
+  `<stateRoot>/<workspaceId>/scratch.json` (`{root, createdAt, installationId?, origin,
+  rootIdentity?, lastUsedAt}`). `origin` is `created` only when this open created the root; a
+  legacy entry loads as `adopted`. It creates no `state.json`, manifest, claim or journal and
+  returns `UNMANAGED` with additive `space:{freeBytes,totalBytes}` from `statvfs`. A scratch entry
+  reserves its root; another workspace id with the same root is `WORKSPACE_ROOT_CONFLICT`. An id
+  must not end in `.managed-legacy`; that suffix is reserved for the conversion backup. Managed
+  open of an unregistered root is `WORKSPACE_UNMANAGED` unless adopted; `adopt:true` on an id that
+  still has `scratch.json` writes `state.json` beside it and makes the entry managed. A managed
+  scratch id (`scratch-` prefix) with the same root and an idle state is converted once: the state
+  directory is renamed to `<stateRoot>/<workspaceId>.managed-legacy` and its `state.json` marker is
+  removed, then the scratch entry is written. Other ids stay `WORKSPACE_MANAGED`.
 - Scratch (`UNMANAGED`) has no claim: `transfer.put`/`transfer.get` and `exec.start` without a
   claim work against it only while the live registration names the same root as the cached object.
   A claim-less `exec.start` requires `state.json` → `LEASE_UNKNOWN` or a readable `scratch.json`
   naming the cached root; a missing, unreadable or differently rooted entry is
   `WORKSPACE_UNMANAGED`. Transfer additionally accepts a live managed `state.json` naming the same
   root (it takes no claim) and reports `STORE_CORRUPT` for an unreadable managed state. A cached
-  workspace object is never proof. `replica.claim`, `store.*` and sync refuse scratch. `workspace.list` reports it with `kind:"scratch"` and
-  `state:"UNMANAGED"`; `workspace.remove` deletes only its state directory and keeps the root. A
-  running claim-less job continues in the surviving root; its later record write is dropped, and a
-  new id may adopt that root.
+  workspace object is never proof. `replica.claim`, `store.*` and sync refuse scratch.
+  `workspace.list` reports it with `kind:"scratch"` and `state:"UNMANAGED"`.
+- Scratch lifetime is a `scratch.lock`: `exec.start` and every `transfer.*` hold it shared for the
+  operation's lifetime; remove and the TTL sweep take it exclusive non-blocking. A held lock is
+  `WORKSPACE_BUSY` with its holder, so a running job is never expired or removed underneath.
+  `lastUsedAt` is refreshed on unmanaged open, exec and transfer. An unmanaged open sweeps other
+  entries idle longer than 168 h from `lastUsedAt` (falling back to `createdAt`); `idleMs` on that
+  open overrides the age. The sweep and `workspace.remove` use one ownership rule: unregister the
+  entry, stage a `created` root with a recorded birth time and a `Same`/`Renumbered` identity to
+  `<root>.fleet/trash`, and keep an `adopted` or weak-identity root. A claim-less job whose state
+  directory is removed by other means keeps running in the surviving root; its later record write
+  is dropped, and a new id may adopt that root.
 - `workspace.list` is read-only. A managed entry with a free journal is `RECOVERY`, a held journal
   is `SYNCING`, a human-retained cause is `RETAINED`, and a registered-looking directory that
   cannot be read is `UNREADABLE` with an error rather than a failed list. It takes no claim and
@@ -290,7 +301,7 @@ Workspace administration:
 | free journal | `RECOVERY` | refused `RECOVERY_REQUIRED` with the journal cause |
 | held claim (with or without a journal) | `SYNCING` | refused `WORKSPACE_BUSY` with holders |
 | root/state/channel cause from the table above | `RETAINED` with `retained` | removable; an unproven root survives and is reported |
-| `scratch.json` | `UNMANAGED`, kind `scratch` | deletes the state entry only; root kept |
+| `scratch.json` | `UNMANAGED`, kind `scratch` | deletes the state entry; deletes a `created`, identity-proven root, keeps an `adopted`/weak-identity root; a held `scratch.lock` is `WORKSPACE_BUSY` |
 | unreadable `scratch.json` | `UNREADABLE` + `error` | refused `STORE_CORRUPT` for that id; skipped by root-conflict checks |
 | state directory without readable state | `UNREADABLE` + `error` | refused `STORE_CORRUPT` until a human inspects it |
 | `*.managed-legacy` conversion backup | absent (Fleet-internal) | `removed:false, reason:"unknown"`; backup untouched |
@@ -308,6 +319,17 @@ step discards that journal. The sweep deletes an idle derived replica only when 
 empty and the committed `state.json`/`manifest.json` load, `origin` is `created`, a birth time was
 recorded, and the root is a real directory matching that identity; otherwise the root stays and the
 list reports `evictionHold`. A root is never deleted on a weak identity.
+
+`replica.evict` is the explicit counterpart and reuses the sweep's checks without the age filter:
+`replicaId:0` is `INVALID_REQUEST`, an absent slot is `REPLICA_UNKNOWN`, a stored-root mismatch is
+`ROOT_MISMATCH`, a held claim is `WORKSPACE_BUSY`, retained state is `RECOVERY_REQUIRED`, and a
+free replica is staged like the sweep only when `retained()` is empty and the idle-eviction proof
+holds. A free replica that is not owned or has a weak identity reports
+`evicted:false, reason:"not-owned"|"weak-root-identity"`; a root-only slot reports `root-only`; a
+slot a concurrent sweep staged reports `unknown`. A dry run performs the same checks but creates no
+lock file, stages nothing and deletes nothing. The apply takes the claim lock non-blocking, stages
+the root and its state directory under the registry lock, and measures `deletedBytes` from the
+staged trash outside it.
 
 Adopting over a state directory that has `journal.json` but no `state.json` is `STORE_CORRUPT`
 with `data:{statePath,journalPath}`; the journal and root are untouched. Move the journal aside
@@ -406,18 +428,22 @@ Locks are acquired in one order, and the claim lock is never waited on:
 
 ```
 store.lock → .registry.lock → claim lock
+                             → scratch.lock
 ```
 
 - `store.lock` is the store's shared/exclusive lock (§6.3.1). A transaction takes it `LOCK_SH` before
   it can reach the registry or a claim; GC takes `LOCK_EX | LOCK_NB` and yields.
 - `.registry.lock` is the node-wide workspace registry lock. Every state, policy, pool-metadata and
   staging write holds it; it is never taken while a claim lock is held.
-- A replica's claim lock (`lease.lock` for replica 0, `claim.lock` for a derived replica) is taken
-  last. Acquisition is `LOCK_EX | LOCK_NB`: a contended replica is skipped, never waited for. The
-  bounded retry exists only to let a momentary shared list probe pass; an exclusive holder fails
-  immediately. Advisory release metadata (`pool.json`/`meta.json`) is refreshed while the claim is
-  still held and takes the registry lock after it; that cannot deadlock because no registry holder
-  waits for a claim lock.
+- A replica's claim lock (`lease.lock` for replica 0, `claim.lock` for a derived replica) and a
+  scratch entry's `scratch.lock` are leaves. Claim acquisition is `LOCK_EX | LOCK_NB`: a contended
+  replica is skipped, never waited for. The bounded retry exists only to let a momentary shared
+  list probe pass; an exclusive holder fails immediately. Advisory release metadata
+  (`pool.json`/`meta.json`) is refreshed while the claim is still held and takes the registry lock
+  after it; that cannot deadlock because no registry holder waits for a claim lock. The scratch
+  lock is shared for a job/transfer lifetime and exclusive non-blocking for remove and TTL; a
+  shared holder may refresh `lastUsedAt` under the registry lock, which is safe because the
+  exclusive side never waits.
 - An operation that stages paths (removal, eviction) takes the registry lock, renames the doomed
   paths, releases the registry lock, and only then deletes them. Size measurement of staged trees
   also happens outside the registry lock.
@@ -533,6 +559,13 @@ agent crash ──▶ UNKNOWN (recorded, never rewritten)
 
 - `UNKNOWN` is terminal for the agent instance; `exec.status` after restart reports `unknown` with
   the last known timestamp.
+- The supervisor admits a managed queued job only while `starting + active` for its
+  `(host.ssh:port, workspace)` key is below `maxReplicas ?? 4`; scratch jobs are exempt. A blocked
+  key does not block another key, and the process-wide `MAX_ACTIVE_JOBS` stays the upper bound.
+  The agent's `REPLICA_POOL_EXHAUSTED` remains the authoritative fallback. A queued job records
+  `waiting:{reason:"replica-capacity"|"pool-exhausted", since, holders?}`; the exhaustion retry
+  window runs from the first start attempt, and an admission wait is bounded by `pinExpiresAt − 1h`
+  (or the retry window without a pin), after which the job fails clearly and releases its pin.
 - A job record is written before the process is spawned (`STARTING`); a crash after spawn but
   before `RUNNING` yields `UNKNOWN`, which is honest. If the workspace entry is removed while the
   job runs, the record write is dropped rather than recreating the state directory; the job

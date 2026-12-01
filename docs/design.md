@@ -245,8 +245,13 @@ at handshake; there is no fallback to `workspace.lease`.
 - Scratch is registered with `workspace.open {unmanaged:true}`: the root is created private if
   absent but no state directory, manifest or journal exists. `transfer.put`, `transfer.get` and a
   claim-less `exec.start` work there; managed workspaces always require a claim. Scratch upload and
-  download use the same unmanaged registration. Old managed scratch state with the same root and
-  an idle state is migrated once by renaming the state
+  download use the same unmanaged registration. A running job or transfer holds `scratch.lock`
+  shared, so removal and TTL are `WORKSPACE_BUSY` rather than pulling the root away. Entries expire
+  after 168 h idle (`lastUsedAt`, falling back to `createdAt`) on a later unmanaged open; an
+  `origin:created` root with a recorded birth time and a matching identity is staged to
+  `<root>.fleet/trash`, while an adopted or legacy root is only unregistered. The open reports
+  `statvfs` space and the controller refuses below 1 GiB free. Old managed scratch state with the
+  same root and an idle state is migrated once by renaming the state
   directory to `<id>.managed-legacy` and removing its `state.json` marker; non-scratch ids stay
   managed.
 - A read names a replica. `fleet_download`/`fleet_fetch` and the CLI resolve an explicit id, or the
@@ -374,8 +379,10 @@ Phase 1 froze the agent-side store, replica pool, claims and protocol additions.
 controller claim lifecycle, desired-state plan tokens, background pin/materialize/requeue, host pool
 policy, GC/status tooling, scratch transfers and SSH transport diagnostics. The invariant core adds
 ownership state, the durable per-matcher grant, the filesystem probe, the shared establish-invariant
-path and the supported type transitions. Later slices cover store-derived replica removal, metrics,
-replica eviction tooling, per-workspace locks and supervisor admission. The failure-injection suite
-and the live fleet/OpenChamber proof remain the gate. The protocol deliberately makes those
+path and the supported type transitions. The administrative slice adds `workspace.list` and
+`workspace.remove`, explicit `replica.evict`, plan metrics and exposed paths, the controller source
+report, scratch TTL/lock/preflight and optional sizes, advisory growth and capacity, per-workspace
+supervisor admission, and removal plans that measure outside the registry lock. The failure-injection
+suite and the live fleet/OpenChamber proof remain the gate. The protocol deliberately makes those
 tests possible: every phase boundary is observable, every state is reported, and every unknown is
 named.
