@@ -646,6 +646,8 @@ mod tests {
         let plan = remove("ws", root.to_str().unwrap(), true).unwrap();
         assert_eq!(plan["dryRun"], true);
         assert_eq!(plan["removed"], false);
+        assert_eq!(plan["rootKept"], true);
+        assert_eq!(plan["replicas"][0]["state"], "keep");
         assert!(state_dir.exists());
         assert!(root.exists());
         assert!(state_dir.join("replicas/1").exists());
@@ -671,6 +673,7 @@ mod tests {
         let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
         assert_eq!(applied["removed"], true);
         assert_eq!(applied["rootKept"], false);
+        assert_eq!(applied["replicas"][0]["state"], "deleted");
         assert!(!root.exists());
         assert!(!state_dir.exists());
         assert!(!workspace::replica_root(&root, 1).exists());
