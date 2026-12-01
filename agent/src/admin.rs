@@ -721,6 +721,10 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+        // A forked child can inherit the lock description; unlock explicitly like production.
+        unsafe {
+            libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&held), libc::LOCK_UN);
+        }
         drop(held);
 
         fs::write(state_dir.join("journal.json"), "{}").unwrap();
