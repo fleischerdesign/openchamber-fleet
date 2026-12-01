@@ -444,7 +444,11 @@ fn policy_path(workspace: &Workspace) -> PathBuf {
 }
 
 pub fn load_policy(workspace: &Workspace) -> PoolPolicy {
-    let Ok(text) = fs::read_to_string(policy_path(workspace)) else {
+    load_policy_at(&workspace.state)
+}
+
+fn load_policy_at(state: &Path) -> PoolPolicy {
+    let Ok(text) = fs::read_to_string(state.join("pool.json")) else {
         return PoolPolicy::default();
     };
     serde_json::from_str::<PoolPolicy>(&text).unwrap_or_default()
@@ -741,24 +745,32 @@ pub fn meta_path(workspace: &Workspace, id: u64) -> PathBuf {
 }
 
 pub fn read_meta(workspace: &Workspace, id: u64) -> ReplicaMeta {
-    let path = meta_path(workspace, id);
+    read_meta_at(&workspace.state, &workspace.root, id)
+}
+
+fn read_meta_at(state_root: &Path, workspace_root: &Path, id: u64) -> ReplicaMeta {
+    let path = if id == 0 {
+        state_root.join("pool-meta.json")
+    } else {
+        workspace::replica_state(state_root, id).join("meta.json")
+    };
     if let Ok(text) = fs::read_to_string(&path) {
         if let Ok(meta) = serde_json::from_str::<ReplicaMeta>(&text) {
             return meta;
         }
     }
     if id == 0 {
-        let policy = load_policy(workspace);
+        let policy = load_policy_at(state_root);
         return ReplicaMeta {
             replica_id: 0,
-            root: workspace.root.to_string_lossy().to_string(),
+            root: workspace_root.to_string_lossy().to_string(),
             created_at: 0,
             last_owner: policy.replica0.last_owner,
             last_used_at: policy.replica0.last_used_at,
         };
     }
-    let root = workspace::replica_root(&workspace.root, id);
-    let created_at = fs::metadata(workspace::replica_state(&workspace.state, id))
+    let root = workspace::replica_root(workspace_root, id);
+    let created_at = fs::metadata(workspace::replica_state(state_root, id))
         .ok()
         .filter(|_| root.exists())
         .map(|metadata| metadata.modified().ok())
@@ -836,7 +848,10 @@ fn claim_meta_paths(workspace: &Workspace, id: u64) -> Vec<PathBuf> {
 }
 
 fn read_claim_meta(workspace: &Workspace, id: u64) -> Option<ClaimMeta> {
-    let state = workspace::replica_state(&workspace.state, id);
+    read_claim_meta_at(&workspace::replica_state(&workspace.state, id))
+}
+
+fn read_claim_meta_at(state: &Path) -> Option<ClaimMeta> {
     if let Ok(text) = fs::read_to_string(state.join("claim.json")) {
         if let Ok(meta) = serde_json::from_str::<ClaimMeta>(&text) {
             return Some(meta);
@@ -2103,12 +2118,235 @@ fn dir_mtime_ms(path: &Path) -> Option<u64> {
         .map(|value| value.as_millis() as u64)
 }
 
+fn tree_size(path: &Path) -> u64 {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return metadata.len();
+    }
+    fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| tree_size(&entry.path()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn holder_json(state: &Path, id: u64) -> Value {
+    let mut value = json!({
+        "replicaId": id,
+        "lock": state.join(if id == 0 { "lease.lock" } else { "claim.lock" }),
+    });
+    if let Some(claim) = read_claim_meta_at(state) {
+        if let Ok(claim) = serde_json::to_value(claim) {
+            value["claim"] = claim;
+        }
+    }
+    value
+}
+
+/// How an eviction treats age and a held claim. `Idle` is the opportunistic claim-time sweep:
+/// silent skips, age required. `Explicit` is the `replica.evict` request: age ignored, and a held
+/// claim or a retained replica is reported instead of skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictMode {
+    Idle,
+    Explicit,
+}
+
+/// One derived replica addressed by the workspace it belongs to. The state directory may be
+/// missing (root-only slot), which is why the workspace root is carried rather than a loaded
+/// replica object.
+#[derive(Debug, Clone)]
+pub struct EvictTarget {
+    pub id: u64,
+    pub workspace_root: PathBuf,
+    pub state_root: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum EvictOutcome {
+    /// The replica was staged to `<root>.fleet/trash`. `deleted_bytes` and `remains` are filled by
+    /// the public wrapper after the registry lock is released; an idle sweep deletes its own
+    /// collected trash and only counts the variant.
+    Evicted {
+        deleted_bytes: u64,
+        remains: Vec<Value>,
+    },
+    /// The claim lock is held by a job or sync.
+    Busy { holders: Vec<Value> },
+    /// Authoritative state this agent must not destroy (a journal, unloadable state, a root
+    /// identity mismatch). The replica keeps its slot.
+    Retained(Retention),
+    /// Free, but not safe to delete: not Fleet-owned or a weak root identity.
+    Hold(EvictionHold),
+    /// The state directory is gone while the root still exists. Fleet cannot prove the root.
+    RootOnly,
+    /// The replica is gone (staged by a concurrent sweep) or never existed.
+    Unknown,
+    /// Idle-only: the replica is younger than the policy.
+    NotIdle,
+}
+
+/// Stage one derived replica under the registry lock. The caller must hold the registry lock and
+/// must have checked the `.fleet` and replica-state containers. `trash` receives the staged paths
+/// for deletion after the lock is released.
+fn evict_one_locked(
+    target: &EvictTarget,
+    policy: &PoolPolicy,
+    mode: EvictMode,
+    now: u64,
+    trash: &mut Vec<PathBuf>,
+) -> Result<EvictOutcome, String> {
+    let id = target.id;
+    if id == 0 {
+        return Ok(EvictOutcome::Unknown);
+    }
+    let state = workspace::replica_state(&target.state_root, id);
+    let root = workspace::replica_root(&target.workspace_root, id);
+    if !entry_exists(&state) {
+        return Ok(if entry_exists(&root) {
+            EvictOutcome::RootOnly
+        } else {
+            EvictOutcome::Unknown
+        });
+    }
+    // Explicit eviction reports a held claim before any state judgement. Idle skips it silently
+    // and only acquires the non-blocking lock after the cheap age/hold filters.
+    let mut claim = None;
+    if mode == EvictMode::Explicit {
+        match workspace::acquire_claim_lock(&state.join("claim.lock")) {
+            Ok(lock) => claim = Some(lock),
+            Err(_) => {
+                return Ok(EvictOutcome::Busy {
+                    holders: vec![holder_json(&state, id)],
+                })
+            }
+        }
+    }
+    if let Some(cause) = retained(&state, &root) {
+        drop(claim);
+        return Ok(EvictOutcome::Retained(cause));
+    }
+    if mode == EvictMode::Idle {
+        if let Some(hold) = eviction_hold(&state, &root) {
+            return Ok(EvictOutcome::Hold(hold));
+        }
+        let meta = read_meta_at(&target.state_root, &target.workspace_root, id);
+        let last_used = meta
+            .last_used_at
+            .or_else(|| dir_mtime_ms(&state))
+            .unwrap_or(0);
+        if now.saturating_sub(last_used) < policy.effective_idle_ms() {
+            return Ok(EvictOutcome::NotIdle);
+        }
+    } else if let Some(hold) = eviction_hold(&state, &root) {
+        drop(claim);
+        return Ok(EvictOutcome::Hold(hold));
+    }
+    if claim.is_none() {
+        match workspace::acquire_claim_lock(&state.join("claim.lock")) {
+            Ok(lock) => claim = Some(lock),
+            Err(_) => {
+                return Ok(EvictOutcome::Busy {
+                    holders: vec![holder_json(&state, id)],
+                })
+            }
+        }
+    }
+    // Recheck everything under the claim lock: a release may have refreshed idleness, a claim may
+    // have written a journal, and the root or its state may have been replaced while the lock was
+    // being taken.
+    if let Some(cause) = retained(&state, &root) {
+        drop(claim);
+        return Ok(EvictOutcome::Retained(cause));
+    }
+    if let Some(hold) = eviction_hold(&state, &root) {
+        drop(claim);
+        return Ok(EvictOutcome::Hold(hold));
+    }
+    if mode == EvictMode::Idle {
+        let meta = read_meta_at(&target.state_root, &target.workspace_root, id);
+        let last_used = meta
+            .last_used_at
+            .or_else(|| dir_mtime_ms(&state))
+            .unwrap_or(0);
+        if now.saturating_sub(last_used) < policy.effective_idle_ms() {
+            drop(claim);
+            return Ok(EvictOutcome::NotIdle);
+        }
+    }
+    let trash_dir = workspace::fleet_dir(&target.workspace_root).join("trash");
+    mkdir_private(&trash_dir)?;
+    let stamp = unique("trash");
+    let root_trash = entry_exists(&root).then(|| trash_dir.join(format!("{id}-{stamp}")));
+    let state_trash = target
+        .state_root
+        .join(workspace::REPLICA_STATE_DIR)
+        .join(format!(".trash-{id}-{stamp}"));
+    let mut moves = Vec::new();
+    if let Some(destination) = &root_trash {
+        moves.push((root, destination.clone()));
+    }
+    moves.push((state, state_trash.clone()));
+    workspace::rename_all_or_rollback(&moves)?;
+    if let Some(path) = root_trash {
+        trash.push(path);
+    }
+    trash.push(state_trash);
+    drop(claim);
+    Ok(EvictOutcome::Evicted {
+        deleted_bytes: 0,
+        remains: Vec::new(),
+    })
+}
+
+/// Evict one derived replica (`replica.evict`). Takes the registry lock, stages the root and its
+/// state directory to trash, then measures and deletes them outside the lock. Age is ignored; a
+/// held claim is reported. Replica 0 is never a target.
+pub fn evict_one(
+    target: &EvictTarget,
+    policy: &PoolPolicy,
+    mode: EvictMode,
+) -> Result<EvictOutcome, String> {
+    let mut trash = Vec::new();
+    let outcome = {
+        let _lock = workspace::registry_lock()?;
+        workspace::assert_fleet_dir_safe(&target.workspace_root)?;
+        workspace::assert_replica_state_dir_safe(&target.state_root)?;
+        evict_one_locked(target, policy, mode, now_ms(), &mut trash)?
+    };
+    if matches!(outcome, EvictOutcome::Evicted { .. }) {
+        let deleted_bytes = trash.iter().map(|path| tree_size(path)).sum();
+        let remains = delete_staged(trash);
+        return Ok(EvictOutcome::Evicted {
+            deleted_bytes,
+            remains,
+        });
+    }
+    Ok(outcome)
+}
+
+fn delete_staged(paths: Vec<PathBuf>) -> Vec<Value> {
+    let mut remains = Vec::new();
+    for path in paths {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => remains.push(json!({"path": path, "error": error.to_string()})),
+        }
+    }
+    remains
+}
+
 /// Opportunistically evict free derived replicas idle longer than the policy. The caller invokes
 /// this at the start of a claim; each candidate's claim lock is taken non-blocking, held replicas
 /// are skipped, and `lastUsedAt` is re-read under that lock to close the release/evict race.
 /// Replica 0 is never a candidate. Trash trees are deleted after the registry lock is released.
 pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, String> {
-    let idle_ms = policy.effective_idle_ms();
     let now = now_ms();
     let mut trash: Vec<PathBuf> = Vec::new();
     let replicas_dir = workspace.state.join("replicas");
@@ -2144,75 +2382,16 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             let Ok(id) = name.parse::<u64>() else {
                 continue;
             };
-            if id == 0 {
-                continue;
-            }
-            let root = workspace::replica_root(&workspace.root, id);
-            // A journal, unloadable authoritative state or a replaced root is retained. Eviction
-            // would delete the only record of an interrupted transaction, or a third party's tree;
-            // the replica keeps its slot instead.
-            if retained(&entry.path(), &root).is_some() {
-                continue;
-            }
-            // A root is never deleted on a weak identity: eviction requires a loadable committed
-            // state and manifest, a Fleet-created origin, a recorded birth time and a matching
-            // real directory.
-            if eviction_hold(&entry.path(), &root).is_some() {
-                continue;
-            }
-            let meta = read_meta(workspace, id);
-            let last_used = meta
-                .last_used_at
-                .or_else(|| dir_mtime_ms(&entry.path()))
-                .unwrap_or(0);
-            if now.saturating_sub(last_used) < idle_ms {
-                continue;
-            }
-            let lock_path = entry.path().join("claim.lock");
-            let Ok(lock) = workspace::acquire_claim_lock(&lock_path) else {
-                continue;
+            let target = EvictTarget {
+                id,
+                workspace_root: workspace.root.clone(),
+                state_root: workspace.state.clone(),
             };
-            // Re-read after the non-blocking lock: a release may have refreshed idleness, and the
-            // root or its state may have been replaced while the lock was being taken.
-            let root = workspace::replica_root(&workspace.root, id);
-            if retained(&entry.path(), &root).is_some() {
-                release_claim_lock(lock);
-                continue;
-            }
-            if eviction_hold(&entry.path(), &root).is_some() {
-                release_claim_lock(lock);
-                continue;
-            }
-            let meta = read_meta(workspace, id);
-            let last_used = meta
-                .last_used_at
-                .or_else(|| dir_mtime_ms(&entry.path()))
-                .unwrap_or(0);
-            if now.saturating_sub(last_used) < idle_ms {
-                release_claim_lock(lock);
-                continue;
-            }
-            let stamp = unique("trash");
-            let root_trash = root
-                .exists()
-                .then(|| trash_dir.join(format!("{id}-{stamp}")));
-            let state_trash = replicas_dir.join(format!(".trash-{id}-{stamp}"));
-            let mut moves = Vec::new();
-            if let Some(destination) = &root_trash {
-                moves.push((root.clone(), destination.clone()));
-            }
-            moves.push((entry.path(), state_trash.clone()));
-            match workspace::rename_all_or_rollback(&moves) {
-                Ok(()) => {
-                    if let Some(path) = root_trash {
-                        trash.push(path);
-                    }
-                    trash.push(state_trash);
-                    evicted += 1;
-                }
+            match evict_one_locked(&target, policy, EvictMode::Idle, now, &mut trash) {
+                Ok(EvictOutcome::Evicted { .. }) => evicted += 1,
+                Ok(_) => {}
                 Err(error) => eprintln!("fleet-agent: could not evict replica {id}: {error}"),
             }
-            release_claim_lock(lock);
         }
     }
     // Deletion stays outside the registry lock. The list was collected under the lock, so a
