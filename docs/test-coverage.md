@@ -131,7 +131,7 @@ not compatibility.
 | Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
 | Root identity mismatch and unrecorded root retention | INV-13 | `agent/src/sync.rs` tests, `agent/src/pool.rs` tests |
 | `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
-| `workspace.list` managed/scratch/unreadable; `workspace.remove` plan, adopted/created/scratch rules and refusals | WS-18…WS-20 | `agent/src/admin.rs` tests, `session::tests::workspace_list_and_remove_default_to_a_dry_run`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
+| `workspace.list` managed/scratch/unreadable; `workspace.remove` plan, adopted/created/scratch rules, identity guards, retained orphans and rename rollback | WS-18…WS-25 | `agent/src/admin.rs` tests, `session::tests::workspace_list_and_remove_default_to_a_dry_run`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
 | Non-UTF-8, special file and non-preserving rejection | INV-15 | `agent/src/sync.rs` tests |
 | Full NFD and case folding | INV-16 | `agent/src/probe.rs` tests |
 | Legacy lease keeps the file and succeeds without a sweep | INV-17 | `agent/src/session.rs` test, `test/v1/invariant.test.js` |

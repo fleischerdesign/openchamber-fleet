@@ -414,7 +414,8 @@ Entries are sorted by `workspaceId`. A managed entry has `state.json`; a scratch
 state is `RETAINED`.
 
 `workspace.remove {workspaceId, root, dryRun?}` → `{workspaceId, dryRun, removed, rootKept,
-stateDir, replicas:[{replicaId, root, state}], deletedBytes?, reason?, remains?}`. `dryRun`
+stateDir, replicas:[{replicaId, root, state, reason?}], retained?, rootIdentity?, deletedBytes?,
+reason?, remains?}`. `dryRun`
 defaults to **true**; only `dryRun:false` mutates. The request refuses with:
 
 - `ROOT_MISMATCH` when the stored root does not name `root`;
@@ -423,12 +424,24 @@ defaults to **true**; only `dryRun:false` mutates. The request refuses with:
 - `RECOVERY_REQUIRED` with `data:{cause:[{replicaId,state,root}]}` when replica 0 or a derived
   replica has a journal; move the journal and state directory aside deliberately per §7.7.
 
-The plan deletes derived replicas (`stateRoot/<workspaceId>/replicas/<k>` and
-`<root>.fleet/replicas/<k>`), then the workspace state directory. Replica 0's tree is deleted only
-when the committed `origin` is `created`; `adopted` and all scratch replica-0 trees are kept and
-reported with `rootKept:true`. Nothing under the root is deleted except a created replica-0 tree and
-derived replica roots. The guards are rechecked under the registry lock immediately before the state
-directory is renamed to a tombstone; deletions happen outside the lock. An unknown id succeeds with
+Replica 0's tree is deleted only when the committed `origin` is `created` **and** its recorded
+`rootIdentity` still compares `Same`/`Renumbered` with the real root. A missing, unverifiable,
+replaced or absent identity keeps the root and sets `rootKept:true` plus
+`rootIdentity:"unverifiable"|"replaced"|"missing"`; a symlink or non-directory is never followed or
+deleted. A derived replica root is deleted only when its state loads, its recorded root is the
+expected `<root>.fleet/replicas/<k>`, its origin is `created`, and its recorded identity compares
+`Same`/`Renumbered` (an absent identity is accepted only for a created derived root). A root that
+fails these checks, or whose state is missing/unreadable, is retained and listed with its cause; its
+state entry is still removed with the workspace, leaving the root as an explicit orphan. Derived
+replicas and state entries are staged, not deleted by their original paths.
+
+Under the registry lock, after the claim/journal recheck, every doomed path is renamed on the same
+filesystem before the lock is released: a derived root to `<root>.fleet/trash/<k>-<stamp>`, its
+state to `<stateRoot>/<workspaceId>/replicas/.trash-<k>-<stamp>`, a created replica-0 root to
+`<root>.fleet/trash/0-<stamp>` (the `<root>.fleet` directory is a sibling, created before the move),
+and the workspace state directory to `<stateRoot>/.remove-<workspaceId>-<stamp>`. If any rename
+fails, completed renames are rolled back in reverse order and the call fails without deleting
+anything. Existing `.fleet/trash` and `replicas/.trash-*` leftovers are collected and deleted with the plan. Deletion of the tombstones happens outside the lock. An unknown id succeeds with
 `removed:false` and `reason:"unknown"`; a second remove is therefore a no-op. A partial deletion
 reports `remains` rather than claiming success for paths that are still present.
 

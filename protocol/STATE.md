@@ -49,9 +49,17 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   is `SYNCING`, a human-retained cause is `RETAINED`, and a registered-looking directory that
   cannot be read is `UNREADABLE` with an error rather than a failed list.
 - `workspace.remove` defaults to a dry run. It refuses `ROOT_MISMATCH`, `WORKSPACE_BUSY` with
-  holders, and `RECOVERY_REQUIRED` with journal causes. It deletes derived replica state and roots,
-  then the workspace state directory; replica 0's tree survives for `adopted` and scratch, and is
-  deleted only for `created`. An unknown id is a successful `removed:false`.
+  holders, and `RECOVERY_REQUIRED` with journal causes. Replica 0's tree survives for `adopted` and
+  scratch, and is deleted for `created` only when its recorded identity still compares
+  `Same`/`Renumbered`; otherwise it stays and the result names `unverifiable`, `replaced` or
+  `missing`. A derived root is deleted only with loadable state at the expected
+  `<root>.fleet/replicas/<k>`, origin `created`, and a `Same`/`Renumbered` identity (or no recorded
+  identity for a created root); otherwise it is retained, listed with its cause, and left as an
+  orphan while the state entry is removed. All doomed paths are renamed to
+  `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-` tombstones under the registry lock and deleted
+  outside it; earlier trash leftovers are collected with the plan, and a failed rename rolls back the
+  earlier moves. An unknown id is a successful
+  `removed:false`.
 
 ## Ownership
 
@@ -258,9 +266,11 @@ Workspace administration:
 | managed `state.json`, no human cause | `READY` | plan/delete as origin allows |
 | free journal | `RECOVERY` | refused `RECOVERY_REQUIRED` with the journal cause |
 | held claim (with or without a journal) | `SYNCING` | refused `WORKSPACE_BUSY` with holders |
-| root/state/channel cause from the table above | `RETAINED` with `retained` | still removable; the root survives when adopted |
+| root/state/channel cause from the table above | `RETAINED` with `retained` | removable; an unproven root survives and is reported |
 | `scratch.json` | `UNMANAGED`, kind `scratch` | deletes the state entry only; root kept |
 | state directory without readable state | `UNREADABLE` + `error` | refused `STORE_CORRUPT` until a human inspects it |
+| created replica 0 with weak/missing identity | `RETAINED`/`READY` | root kept with `rootIdentity:"unverifiable"|"replaced"|"missing"` |
+| derived root with missing/unreadable state or weak identity | replica retained | root kept as an orphan, listed in `retained`; state entry removed |
 | no state directory | absent | `removed:false`, `reason:"unknown"` |
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
