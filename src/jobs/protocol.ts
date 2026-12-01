@@ -9,6 +9,7 @@ export const HEARTBEAT_STALE_MS = 30_000;
 export const RECONCILE_GRACE_MS = 10_000;
 export const START_TIMEOUT_MS = 20_000;
 export const MAX_ACTIVE_JOBS = 8;
+export const DEFAULT_MAX_REPLICAS = 4;
 export const DEFAULT_POLL_MS = 1_000;
 
 export const TERMINAL_STATES: ReadonlySet<string> = new Set([
@@ -44,6 +45,13 @@ export interface JobSupervisor {
   readonly version: string;
 }
 
+/** Why a queued job has not started yet; additive record data. */
+export interface JobWaiting {
+  readonly reason: 'replica-capacity' | 'pool-exhausted';
+  readonly since: number;
+  readonly holders?: unknown;
+}
+
 export interface JobRecord {
   readonly version: number;
   readonly jobId: string;
@@ -75,6 +83,8 @@ export interface JobRecord {
   /** Exhaustion retries while the job waits for a free replica. */
   requeueCount?: number;
   lastAttemptAt?: number;
+  /** An additive admission/exhaustion wait; cleared when the job starts. */
+  waiting?: JobWaiting;
   readonly supervisor: JobSupervisor;
 }
 
@@ -246,7 +256,14 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && (value.pinId === undefined || isNonEmptyString(value.pinId))
     && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
     && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
-    && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt));
+    && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt))
+    && (value.waiting === undefined || isWaiting(value.waiting));
+}
+
+function isWaiting(value: unknown): value is JobWaiting {
+  if (!isRecord(value)) return false;
+  return (value.reason === 'replica-capacity' || value.reason === 'pool-exhausted')
+    && isInteger(value.since);
 }
 
 export function isStartRequest(value: unknown): value is StartRequest {

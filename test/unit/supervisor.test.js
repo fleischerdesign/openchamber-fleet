@@ -496,6 +496,130 @@ describe('supervisor pool exhaustion retries', () => {
   });
 });
 
+describe('supervisor replica-capacity admission', () => {
+  function capacityExecutor(startBehavior = async () => {}) {
+    const calls = { connect: 0, start: 0, started: [], startedIds: [] };
+    const pendings = [];
+    const client = {
+      request: async (method) => {
+        if (method === 'store.unpin') return { released: true };
+        throw new Error(`unexpected ${method}`);
+      },
+      close() {},
+    };
+    const executor = {
+      connect: async () => { calls.connect += 1; return client; },
+      start: async (_client, options) => {
+        calls.start += 1;
+        calls.started.push(options.workspaceId);
+        await startBehavior(calls.start);
+        const pending = deferred();
+        pendings.push(pending);
+        return {
+          jobId: `remote-${calls.start}`,
+          result: pending.promise,
+          cancel: async () => {},
+          close: () => {},
+        };
+      },
+    };
+    return { calls, pendings, executor };
+  }
+
+  const success = (jobId) => ({
+    jobId,
+    state: 'succeeded',
+    exitCode: 0,
+    signal: null,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+  });
+
+  test('holds jobs above maxReplicas without blocking another workspace key', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const { calls, pendings, executor } = capacityExecutor();
+    const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
+    const ids = Array.from({ length: 4 }, (_, index) => `job-${index.toString(16).padStart(24, '0')}`);
+    for (const jobId of ids) {
+      store.createRequest(request(jobId, { workspace: 'a', maxReplicas: 2 }));
+    }
+    await core.tick();
+    await settle();
+    assert.equal(calls.connect, 2, 'only maxReplicas jobs on one key may start');
+    assert.equal(calls.start, 2);
+    assert.equal(core.activeCount(), 2);
+    const waiting = store.readJob(ids[2]).waiting;
+    assert.equal(waiting.reason, 'replica-capacity');
+    assert.equal(typeof waiting.since, 'number');
+
+    pendings[0].resolve(success('remote-1'));
+    await settle();
+    assert.equal(calls.connect, 3, 'a finished job frees one slot on the same key');
+    for (const pending of pendings.slice(1)) pending.resolve(success('remote-x'));
+    await settle();
+  });
+
+  test('another key starts while one key is at capacity', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const { calls, pendings, executor } = capacityExecutor();
+    const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
+    store.createRequest(request('job-100000000000000000000000', { workspace: 'a', maxReplicas: 1 }));
+    store.createRequest(request('job-200000000000000000000000', { workspace: 'a', maxReplicas: 1 }));
+    store.createRequest(request('job-300000000000000000000000', { workspace: 'b', maxReplicas: 1 }));
+    await core.tick();
+    await settle();
+    assert.equal(calls.connect, 2);
+    assert.deepEqual([...calls.started].sort(), ['a', 'b']);
+    for (const pending of pendings) pending.resolve(success('remote-x'));
+    await settle();
+  });
+
+  test('the retry window starts at the first attempt, not requestedAt', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    let now = 1_000_000;
+    let failing = true;
+    const exhaustion = () => new AgentError('REPLICA_POOL_EXHAUSTED', 'all replicas are claimed', true, {
+      holders: [{ replicaId: 0, owner: 'other' }],
+      maxReplicas: 1,
+    });
+    const { calls, pendings, executor } = capacityExecutor(async () => {
+      if (failing) throw exhaustion();
+    });
+    const core = new SupervisorCore({
+      store,
+      instance: 'inst',
+      startedAt: 1,
+      version: 'test',
+      executor,
+      now: () => now,
+    });
+    const jobId = 'job-400000000000000000000000';
+    // Requested long before the first attempt: a requestedAt-based window would already have expired.
+    store.createRequest(request(jobId, { requestedAt: 100, maxReplicas: 1 }));
+    await core.tick();
+    await settle();
+    assert.equal(calls.start, 1);
+    assert.equal(store.readJob(jobId).state, 'queued');
+    assert.equal(store.readJob(jobId).waiting.reason, 'pool-exhausted');
+
+    now += 2_000;
+    await core.tick();
+    await settle();
+    assert.equal(calls.start, 2, 'the retry window runs from the first attempt');
+
+    failing = false;
+    now += 4_000;
+    await core.tick();
+    await settle();
+    assert.equal(store.readJob(jobId).state, 'running');
+    pendings[pendings.length - 1].resolve(success('remote-final'));
+    await settle();
+  });
+});
+
 describe('supervisor protocol coexistence', () => {
   function lock(protocol, pid) {
     return {
