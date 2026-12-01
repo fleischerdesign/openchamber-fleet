@@ -279,11 +279,12 @@ never created as an empty fallback. When every existing replica is held the erro
   returns `RECOVERY_REQUIRED` while replica 0 is stale. Manual `fleet_recover` remains the
   resolution for replica 0. Derived replicas heal on claim: a current-schema journal before
   `applying` is discarded (nothing was applied), an `applying` journal resumes forward, and a
-  materialization that never committed is wiped and starts empty. A journal from another schema or
-  one this agent cannot read, `state.json`/`manifest.json` that does not load, a state that records
-  another root path, and a root that is missing, unreadable or no longer carries the recorded
-  `(dev, ino, birthNs)` are retained (§7.7); they are never wiped, claimed or evicted, and a claim
-  that cannot heal the replica moves to the next candidate.
+  never-committed materialization is wiped only when its root is absent or Fleet temporary-only; a
+  root with any other content is retained. A journal from another schema or one this agent cannot
+  read, `state.json`/`manifest.json` that does not load, a state that records another root path,
+  and a root identity that is `Unverifiable` (consent offered), `Replaced` or `Missing` are
+  retained (§7.7); they are never wiped, claimed or evicted, and a claim that cannot heal the
+  replica moves to the next candidate.
 - `verify:true` runs the drift verification of §7.7 during the claim and returns `verified:true` on
   success. `exec.start` and the no-op `sync.begin` path verify at the point of use, so a sync that
   follows a claim does not pay twice.
@@ -298,8 +299,8 @@ when a human must resolve the cause: a journal from another schema or one this a
 a root identity that is `Unverifiable` (with `reaccept:true`/`consentDigest`), `Replaced` or
 `Missing`, or a root with no journal and no committed state that is not Fleet temporary-only. The
 root cause is reported ahead of a journal's generic unfinished-transaction cause. A readable
-current-schema journal
-is described by `state`: a held journal is a live `SYNCING` transaction and a free one is `STALE`
+current-schema journal is described by `state`: a held journal is a live `SYNCING` transaction and
+a free one is `STALE`
 and heals under its next claim; neither is `recovery`. `evictionHold` is present only on an
 otherwise healthy derived replica that the idle sweep would refuse: `not-owned` when the committed
 state's origin is not `created`, `weak-root-identity` when the state or manifest does not load, no
