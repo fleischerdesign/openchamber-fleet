@@ -1,10 +1,11 @@
 //! Transactional one-way synchronization: begin → entries → plan → blobs → commit.
 //!
 //! The journal pins intent and identities; the disk supplies the evidence. A free journal is
-//! `STALE` (`RECOVERY` for replica 0), a held one is `SYNCING`; a claim discards a journal that
-//! never reached `applying` and resumes an `applying` one forward from the steps the disk shows
-//! completed. Resume never wipes the tree. Protocol 1.3 has one managed sync contract: every
-//! transaction classifies ownership, enforces the grant and sweeps.
+//! `STALE` (`RECOVERY` for replica 0), a held one is `SYNCING`. A claim settles a journal only
+//! where that is safe: replica 0 refuses with `RECOVERY_REQUIRED`, a derived replica discards one
+//! that never reached `applying` and resumes an `applying` one forward from the steps the disk
+//! shows completed. Resume never wipes the tree. Protocol 1.3 has one managed sync contract:
+//! every transaction classifies ownership, enforces the grant and sweeps.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
