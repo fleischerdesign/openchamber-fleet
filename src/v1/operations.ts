@@ -514,6 +514,9 @@ export async function syncWorkspace(
   if (options.mode === 'plan' && options.grantOwnership === true) {
     throw new AgentError('INVALID_REQUEST', 'grantOwnership is only valid with mode=apply');
   }
+  if (options.acceptRoot !== undefined && options.mode !== 'apply') {
+    throw new AgentError('INVALID_REQUEST', 'acceptRoot is only valid for sync apply');
+  }
   if (
     options.acceptRoot !== undefined
     && options.preferReplica !== undefined
