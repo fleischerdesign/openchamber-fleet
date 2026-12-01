@@ -11,6 +11,8 @@ import { spawnTransport, sshTransport } from './transport.js';
 const PAGE = 5000;
 const CHANGE_PAGE = 50;
 const MAX_ENTRY_BYTES = 700 * 1024;
+/** Admin calls measure and delete trees synchronously; keep their request timeout above the default. */
+const ADMIN_REQUEST_TIMEOUT_MS = 1_800_000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DEFAULT_EXEC_WAIT_MS = 24 * 60 * 60 * 1000;
 /** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
@@ -147,7 +149,7 @@ export async function removeWorkspace(client, workspaceId, root, dryRun = true, 
         ...(root === undefined ? {} : { root }),
         dryRun,
         ...(expectUnknown ? { expectUnknown: true } : {}),
-    }));
+    }, ADMIN_REQUEST_TIMEOUT_MS));
 }
 export async function evictReplica(client, workspaceId, root, replicaId, dryRun = true) {
     return (await client.request('replica.evict', {
@@ -155,7 +157,7 @@ export async function evictReplica(client, workspaceId, root, replicaId, dryRun 
         root,
         replicaId,
         dryRun,
-    }));
+    }, ADMIN_REQUEST_TIMEOUT_MS));
 }
 export async function probeWorkspace(client, workspaceId, root, signal) {
     throwIfAborted(signal);

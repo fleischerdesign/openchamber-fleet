@@ -3,11 +3,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/v1/operations.js';
 import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+describe('admin request timeouts', () => {
+  test('remove and evict allow long synchronous measurements', async () => {
+    const calls = [];
+    const client = {
+      request: async (method, params, timeoutMs) => {
+        calls.push([method, params, timeoutMs]);
+        if (method === 'workspace.remove') return { workspaceId: 'w', dryRun: true, removed: false };
+        if (method === 'replica.evict') {
+          return { workspaceId: 'w', replicaId: 1, dryRun: true, evicted: false, wouldEvict: true, root: '/r' };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    await removeWorkspace(client, 'w', '/replica', true, false);
+    await evictReplica(client, 'w', '/replica', 1, true);
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.remove', 'replica.evict']);
+    assert.deepEqual(calls.map(([, , timeout]) => timeout), [1_800_000, 1_800_000]);
+  });
+});
 
 describe('scratch space preflight', () => {
   test('refuses below 1 GiB and accepts a healthy filesystem', () => {
