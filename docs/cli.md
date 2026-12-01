@@ -219,9 +219,12 @@ replica is not `READY`; when replica 0 has no journal there is nothing for `flee
 resume, but the blocked lines and the non-READY status remain. `--json` carries the same list as
 `blocked:[{replicaId,root,code,message}]`.
 
-An `Unverifiable` root reports a `consentDigest` in `fleet recover` and `fleet status --json`. Accept it explicitly with
-`fleet sync --host <alias> --apply --accept-root <replicaId>:<digest>` for a derived replica, or
-`fleet recover --host <alias> --accept-root <digest>` for replica 0. `--accept-root` sets the
-preferred replica; a conflicting `--replica` is a usage error. A wrong digest is `PLAN_STALE` and
-writes nothing. `Replaced` and `Missing` roots carry no digest and are never accepted; move the
-authoritative files aside deliberately per `SPEC` §7.7 instead.
+An `Unverifiable` root reports a `consentDigest` in `fleet recover` and `fleet status --json`.
+Accept a derived replica with
+`fleet sync --host <alias> --apply --accept-root <replicaId>:<digest>`. For replica 0 with a
+journal, use `fleet recover --host <alias> --accept-root <digest>`; for replica 0 without a
+journal, use `fleet sync --host <alias> --apply --accept-root 0:<digest>`. `fleet recover
+--accept-root` without a journal is an `INVALID_REQUEST` that names the sync form. `--accept-root`
+sets the preferred replica; a conflicting `--replica` is a usage error. A wrong digest is
+`PLAN_STALE` and writes nothing. `Replaced` and `Missing` roots carry no digest and are never
+accepted; move the authoritative files aside deliberately per `SPEC` §7.7 instead.

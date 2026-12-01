@@ -144,6 +144,10 @@ not compatibility.
 | Directory birth-time identity, post-commit adoption and a recreated desired directory | SYNC-28, SYNC-29, INV-19, INV-20 | `agent/src/sync.rs`, `agent/src/stat.rs` tests, `test/v1/recovery-safety.test.js` |
 | Root identity classes, consent digest, journal/schema-3 remap and list preference | INV-13, INV-21, INV-22, INV-23 | `agent/src/workspace.rs`, `agent/src/sync.rs`, `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
 | Replica-0 consent through workspace.lease and `--accept-root` CLI parsing | INV-22 | `test/v1/recovery-safety.test.js`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
+| Consent drops the journal ownership grant before resume (claim and lease paths) | INV-22 | `pool::tests::reaccept_root_clears_the_journal_grant`, `pool::tests::claim_consent_clears_the_journal_grant_before_resume`, `session::tests::workspace_lease_consent_clears_the_journal_grant` |
+| Recover with acceptRoot and no journal names the sync form | INV-21 | `test/unit/operations.test.js` |
+| Unresumable journal wins over root consent in replica.list; first materialization with a mismatched journal root is reported | INV-23 | `pool::tests::an_unresumable_journal_wins_over_root_consent_in_the_list`, `pool::tests::a_first_materialization_with_a_replaced_journal_root_is_reported` |
+| acceptRoot rejected with plan/planToken | — | `test/unit/operations.test.js`, `test/unit/cli.test.js` |
 | Root identity includes birth time; a reused inode is retained | INV-13 | `agent/src/pool.rs` test |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
 | Stale c0 skipped by pool; explicit/no-alternative recovery; recovery lock | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |

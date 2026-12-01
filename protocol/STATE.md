@@ -312,16 +312,17 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   when `createDerived` is true, the default) → `REPLICA_POOL_EXHAUSTED`. Before selection one
   best-effort idle sweep runs; it never waits, skips replica 0 and held replicas, and refreshes
   `lastUsedAt` at release. The sweep also skips a replica retained by the healing table: a journal,
-  unloadable authoritative state or a root that no longer matches the recorded `rootIdentity` is
-  never renamed to trash or deleted. Eviction additionally requires loadable state and manifest,
+  unloadable authoritative state or a root identity that is `Unverifiable`, `Replaced` or
+  `Missing` is never renamed to trash or deleted; `Renumbered` is accepted. Eviction additionally requires loadable state and manifest,
   `origin:created`, a recorded birth time and a real root matching that identity (`Same` or
   `Renumbered`); otherwise the replica is held
   (`evictionHold:"not-owned"|"weak-root-identity"`) and a root is never deleted on a weak identity.
   `createDerived:false` never creates an empty derived fallback.
 - Replica 0 is removed from the candidate list while STALE. An explicit `prefer:0`, a pool limited
   to replica 0, or no usable alternative after selection/creation/eviction returns
-  `RECOVERY_REQUIRED` with `data:{replicaId:0}`. `workspace.lease` still claims replica 0 and
-  returns the same error while it is stale.
+  `RECOVERY_REQUIRED` with `data:{replicaId:0}`. `workspace.lease` requires `recovery:true` and a
+  `txnId`, claims replica 0 only as the admin/recovery lock, returns `WORKSPACE_BUSY` while held,
+  and is refused when there is no journal.
 - Replica 0 uses `lease.lock`, so the recovery lock and `replica.claim` contend on the same
   primitive. The recovery lock maps to replica 0.
 - A claim covers sync and exec. Release is refused while the claim owns a transaction or a running

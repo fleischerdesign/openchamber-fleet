@@ -173,7 +173,7 @@
     {
       "code": "ROOT_MISMATCH",
       "retryable": false,
-      "meaning": "the root's current (dev, ino, birthNs) does not match the identity recorded in state; Unverifiable offers an opaque consentDigest, Replaced or Missing is never re-accepted"
+      "meaning": "the root's current (dev, ino, birthNs) does not match the identity recorded in state, the state records another root path, or a root has no journal or committed state (reason unrecorded); Unverifiable offers an opaque consentDigest, Replaced or Missing is never re-accepted"
     }
   ]
 }

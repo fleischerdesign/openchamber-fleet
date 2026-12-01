@@ -275,9 +275,9 @@ never created as an empty fallback. When every existing replica is held the erro
   replica 0 is stale it returns `RECOVERY_REQUIRED` with `data:{replicaId:0}`. A pool that can only
   resolve to replica 0 (for example `maxReplicas:1`) and a selection that leaves no usable replica
   after creation and eviction return the same error rather than `REPLICA_POOL_EXHAUSTED`. A held
-  replica-0 journal is a live sync. `workspace.lease` is unchanged: it always claims replica 0 and
-  returns `RECOVERY_REQUIRED` while replica 0 is stale. Manual `fleet_recover` remains the
-  resolution for replica 0. Derived replicas heal on claim: a current-schema journal before
+  replica-0 journal is a live sync. `workspace.lease` requires `recovery:true` and a `txnId`, claims
+  replica 0 only as the admin/recovery lock, returns `WORKSPACE_BUSY` while held, and is refused
+  when there is no journal (§6.3.2). `fleet recover` remains the resolution for replica 0. Derived replicas heal on claim: a current-schema journal before
   `applying` is discarded (nothing was applied), an `applying` journal resumes forward, and a
   never-committed materialization is wiped only when its root is absent or Fleet temporary-only; a
   root with any other content is retained. A journal from another schema or one this agent cannot
@@ -391,8 +391,8 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 `sync.abort` on an orphan journal. It is not a sync or execution credential.
 
 - `recovery` must be `true` and `txnId` must name the journal; otherwise `INVALID_REQUEST`.
-- It claims replica 0 on `lease.lock`, returns `WORKSPACE_BUSY` while another process holds it, and
-  `RECOVERY_REQUIRED` when replica 0 has no journal.
+- It claims replica 0 on `lease.lock` only as the admin/recovery lock, returns `WORKSPACE_BUSY`
+  while another process holds it, and is refused with `INVALID_REQUEST` when there is no journal.
 - `workspace.release` releases it. A 1.3 controller never uses it for a sync: `sync.begin` and
   `exec.start` require a `replica.claim` claim id and refuse `leaseId`.
 
@@ -842,8 +842,14 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   journal and no committed state and is not an absent or Fleet temporary-only real directory
   (`ROOT_MISMATCH`, `data:{root,reason:"unrecorded"}`). The list reports the root cause ahead of a
   journal's generic `RECOVERY_REQUIRED`: a journaled derived replica with an unverifiable root is
-  `ROOT_MISMATCH` with `reaccept:true` and the digest. Healing and the idle sweep never delete
-  retained state; a current-schema journal that never reached `applying` may still be discarded
+  `ROOT_MISMATCH` with `reaccept:true` and the digest. An unresumable journal (another schema,
+  unreadable, or `applying` without `rootIdentity`) is reported by `candidate_retention` ahead of
+  any root cause, because consent cannot succeed. A first materialization with no `state.json` but
+  a schema-3 `applying` journal whose `rootIdentity` is `Unverifiable` or `Replaced` against the
+  real root is also `ROOT_MISMATCH` with `reaccept:false`; no consent path exists without state,
+  and the root and state directory are moved aside deliberately per the procedure below. Healing
+  and the idle sweep never delete retained state; a current-schema journal that never reached
+  `applying` may still be discarded
   because nothing was applied. Selection
   skips a retained replica without wiping it, keeps its slot against `maxReplicas`, and reports
   `RECOVERY_REQUIRED` with
@@ -861,9 +867,10 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   stat cache is derived data and is kept for verification to rebuild. A root with no journal and
   no committed state that holds anything else is retained, never wiped. A journal from another schema
   or one this agent cannot read, `state.json`/`manifest.json` that exists but does not load, a
-  stored root that differs from the replica root, and a root whose identity is missing, unreadable
-  or different from the recorded `rootIdentity` retain the replica with `STORE_CORRUPT`,
-  `ROOT_MISMATCH`, `STATE_TOO_OLD`, `STATE_TOO_NEW` or `RECOVERY_REQUIRED`: it is never wiped by
+  stored root that differs from the replica root, and a root identity that is `Unverifiable`,
+  `Replaced` or `Missing` retain the replica with `STORE_CORRUPT`, `ROOT_MISMATCH`,
+  `STATE_TOO_OLD`, `STATE_TOO_NEW` or `RECOVERY_REQUIRED`; `Renumbered` is different but
+  accepted. The replica is never wiped by
   healing or evicted, and its slot counts against `maxReplicas`. If nothing usable or creatable
   remains the claim returns `RECOVERY_REQUIRED` with
   `data:{replicaId,cause:{code,message,data},statePath,rootPath}`. A root identity mismatch, a
@@ -871,13 +878,15 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   or the journal.
 
 For an `Unverifiable` root, resolve consent first: use the digest reported by `replica.list` or
-`fleet recover` with `fleet sync --accept-root <k>:<digest>` for a derived replica, or
-`fleet recover --accept-root <digest>` for replica 0. A wrong digest is `PLAN_STALE` and writes
-nothing. `Replaced` and `Missing` roots are never re-accepted.
+`fleet recover` with `fleet sync --accept-root <k>:<digest>` for a derived replica, or for replica
+0 with a journal with `fleet recover --accept-root <digest>`. Replica 0 without a journal has no
+lease application; use `fleet sync --apply --accept-root 0:<digest>`, and `fleet recover
+--accept-root` is refused with that instruction. A wrong digest is `PLAN_STALE` and writes nothing.
+`Replaced` and `Missing` roots are never re-accepted.
 
 To resolve a retained replica deliberately, move the authoritative files aside instead of deleting
-them in place. For a derived replica, move `<root>.fleet/replicas/<k>` aside, then remove
-`<stateRoot>/<ws>/replicas/<k>/`. For replica 0, move `journal.json`, `state.json` and
+them in place. For a derived replica, move `<root>.fleet/replicas/<k>` aside and move
+`<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0, move `journal.json`, `state.json` and
 `manifest.json` aside and keep the shared store; plan the root, then apply only if the adoption
 preview is acceptable. Adopting over a state directory that has `journal.json` but no `state.json`
 is `STORE_CORRUPT` with `data:{statePath,journalPath}`: the journal is the only record of that

@@ -86,7 +86,7 @@ no listener, no credential store, no upgrade daemon.
 - `v1/frame` and `v1/client`: framing, JSON-RPC, streams, credits, structured error details.
 - `v1/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly like
   the agent.
-- `v1/claim`: `replica.claim` / legacy `workspace.lease` ownership, affinity keys and release.
+- `v1/claim`: `replica.claim` and the admin/recovery `workspace.lease`, affinity keys and release.
 - `v1/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
 - `run`: one-claim lifecycle across sync and execution, plan-only previews, scratch, and the
   background prepare/pin path.
@@ -341,8 +341,10 @@ replaced root; all are non-retryable. The controller's `sync` wraps a transactio
 failure. The agent skips a stale replica 0 for pool claims, so derived replicas remain
 usable; an explicit `prefer:0`, a pool limited to replica 0, or no usable alternative returns
 `RECOVERY_REQUIRED`, while a live journal on a held replica is `SYNCING`, never a recovery
-instruction. The recovery lock still claims replica 0 and reports recovery; derived replicas heal
-under a new claim, and manual `fleet_recover` keeps working on replica 0. A pre-0.13 journal is
+instruction. The admin/recovery lock (`workspace.lease` with `recovery:true` and a `txnId`) claims
+replica 0 only for an orphan journal, returns `WORKSPACE_BUSY` while held and is refused when
+there is no journal; derived replicas heal under a new claim, and `fleet recover` keeps working on
+replica 0. A pre-0.13 journal is
 `STATE_TOO_OLD` and is never resumed or wiped. A corrupt or stale stat
 cache never wipes a derived replica or its untracked files; verification rebuilds it. A damaged but
 existing replica stays selectable but retained: an unresumable journal, unloadable authoritative

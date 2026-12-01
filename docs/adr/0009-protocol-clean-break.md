@@ -4,7 +4,7 @@
 
 ## Context
 
-0.12 carried several sync behaviors behind one wire minor: the legacy `workspace.lease`, a
+0.12 carried several sync behaviors behind one wire minor: the 0.12 `workspace.lease` sync path, a
 `claim` contract that verified but never classified, and an `invariant` contract that swept. The
 controller chose among them by probing capabilities and reconnecting. That compatibility surface
 caused two classes of failure:
@@ -72,8 +72,8 @@ Protocol 1.3 is a clean break.
   unloadable state, a different or unreadable root is skipped and nothing is deleted. A root without
   state may hold a third party's data, and a root without a recorded birth time is never deleted
   automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
-  files aside deliberately: for a derived replica move `<root>.fleet/replicas/<k>` aside and then
-  remove `<stateRoot>/<ws>/replicas/<k>/`; for replica 0 move `journal.json`, `state.json` and
+  files aside deliberately: for a derived replica move `<root>.fleet/replicas/<k>` aside and move
+  `<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0 move `journal.json`, `state.json` and
   `manifest.json` aside, keep the store, plan, and adopt only if the preview is acceptable.
 
 ## One-way upgrade

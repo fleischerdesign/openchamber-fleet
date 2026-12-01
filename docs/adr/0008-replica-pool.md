@@ -91,8 +91,9 @@ agent". A contended replica is skipped, not queued.
 - Replica 0 with a stale journal is skipped by pool selection, so derived replicas remain usable and
   can be created normally. An explicit `prefer:0`, a pool limited to replica 0, or no usable
   alternative after selection/creation/eviction returns `RECOVERY_REQUIRED` with
-  `data:{replicaId:0}`. The legacy `workspace.lease` is unchanged and still claims replica 0,
-  returning the same error while stale. Derived replicas heal under the new claim: discard a journal
+  `data:{replicaId:0}`. `workspace.lease` requires `recovery:true` and a `txnId`, claims replica 0
+  only as the admin/recovery lock, returns `WORKSPACE_BUSY` while held, and is refused when there
+  is no journal. Derived replicas heal under the new claim: discard a journal
   before `applying`, resume an `applying` journal forward, and wipe a never-committed
   materialization only when its root is absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`;
   any other root is retained `ROOT_MISMATCH` `reason:"unrecorded"`.
@@ -403,9 +404,10 @@ the migration suite, which proves the refusals rather than compatibility.
   eviction; derived replicas contain managed files only.
 - A stale replica 0 does not block derived replicas: pool selection skips it, and a new claim can
   create or reuse a derived replica. Only an explicit `prefer:0`, a pool limited to replica 0, or a
-  selection with no usable alternative returns `RECOVERY_REQUIRED`; the legacy `workspace.lease`
-  only as the admin/recovery lock and reports recovery. A mixed-version pair is refused at
-  handshake under ADR-0009.
+  selection with no usable alternative returns `RECOVERY_REQUIRED`. The admin/recovery lock is
+  `workspace.lease` with `recovery:true` and a `txnId`, only for an orphan journal; it returns
+  `WORKSPACE_BUSY` while held and is refused when there is no journal. A mixed-version pair is
+  refused at handshake under ADR-0009.
 - New replicas pay a first materialization: the store manifest is read locally, its blobs are
   applied to the new root, and a commit publishes the generation. Each file is reflinked with
   `FICLONE` when the filesystem supports it and byte-copied otherwise; both paths keep the same
