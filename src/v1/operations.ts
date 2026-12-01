@@ -511,6 +511,19 @@ export interface ReplicaInfo {
   /** Why idle eviction would refuse this derived replica. */
   readonly evictionHold?: 'weak-root-identity' | 'not-owned';
   readonly entries: number;
+  /** Advisory store growth from the last 20 workspace commits, per replica. */
+  readonly growth?: {
+    readonly runs: number;
+    readonly medianStoreBytes: number;
+    readonly maxStoreBytes: number;
+    readonly lastDesiredBytes: number;
+  };
+  /** Advisory free-space capacity; never a replica counter. */
+  readonly capacity?: {
+    readonly storeFreeBytes: number;
+    readonly rootFreeBytes: number;
+    readonly estimatedRuns?: number;
+  };
 }
 
 export interface ReplicaPoolInfo {

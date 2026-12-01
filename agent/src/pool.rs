@@ -2490,6 +2490,116 @@ pub(crate) fn eviction_hold(state: &Path, root: &Path) -> Option<EvictionHold> {
     None
 }
 
+/// One successful commit's store growth, advisory history only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrowthRun {
+    pub at: u64,
+    #[serde(rename = "replicaId")]
+    pub replica_id: u64,
+    pub generation: u64,
+    #[serde(rename = "storeBytesAdded")]
+    pub store_bytes_added: u64,
+    #[serde(rename = "blobsAdded")]
+    pub blobs_added: u64,
+    #[serde(rename = "desiredBytes")]
+    pub desired_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GrowthFile {
+    #[serde(default)]
+    pub runs: Vec<GrowthRun>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrowthSummary {
+    pub runs: usize,
+    #[serde(rename = "medianStoreBytes")]
+    pub median_store_bytes: u64,
+    #[serde(rename = "maxStoreBytes")]
+    pub max_store_bytes: u64,
+    #[serde(rename = "lastDesiredBytes")]
+    pub last_desired_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CapacitySummary {
+    #[serde(rename = "storeFreeBytes")]
+    pub store_free_bytes: u64,
+    #[serde(rename = "rootFreeBytes")]
+    pub root_free_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "estimatedRuns")]
+    pub estimated_runs: Option<u64>,
+}
+
+pub fn growth_path(state: &Path) -> PathBuf {
+    state.join("growth.json")
+}
+
+pub fn read_growth(state: &Path) -> GrowthFile {
+    fs::read_to_string(growth_path(state))
+        .ok()
+        .and_then(|text| serde_json::from_str::<GrowthFile>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Append one run to the advisory `growth.json` ring while holding the registry lock. A failure
+/// is ignored: growth is derived data, and a removed workspace is never recreated by it.
+pub fn record_growth(state: &Path, run: GrowthRun) {
+    let Ok(_lock) = workspace::registry_lock() else {
+        return;
+    };
+    if !state.join("state.json").exists() {
+        return;
+    }
+    let mut growth = read_growth(state);
+    growth.runs.push(run);
+    if growth.runs.len() > 20 {
+        let excess = growth.runs.len() - 20;
+        growth.runs.drain(0..excess);
+    }
+    let _ = workspace::write_json_atomic(&growth_path(state), &growth);
+}
+
+fn growth_summary(growth: &GrowthFile, id: u64) -> GrowthSummary {
+    let runs: Vec<&GrowthRun> = growth
+        .runs
+        .iter()
+        .filter(|run| run.replica_id == id)
+        .collect();
+    let mut sizes: Vec<u64> = runs.iter().map(|run| run.store_bytes_added).collect();
+    sizes.sort_unstable();
+    let median = if sizes.is_empty() {
+        0
+    } else if sizes.len() % 2 == 1 {
+        sizes[sizes.len() / 2]
+    } else {
+        let middle = sizes.len() / 2;
+        sizes[middle - 1].saturating_add(sizes[middle]) / 2
+    };
+    GrowthSummary {
+        runs: runs.len(),
+        median_store_bytes: median,
+        max_store_bytes: sizes.last().copied().unwrap_or(0),
+        last_desired_bytes: runs.last().map(|run| run.desired_bytes).unwrap_or(0),
+    }
+}
+
+fn capacity_summary(replica: &Replica, median_store_bytes: u64) -> CapacitySummary {
+    let store_root = workspace::store_root_for(replica.id, &replica.state);
+    let store_free = workspace::free_space(&store_root)
+        .map(|(free, _)| free)
+        .unwrap_or(0);
+    let root_free = workspace::free_space(&replica.root)
+        .map(|(free, _)| free)
+        .unwrap_or(0);
+    CapacitySummary {
+        store_free_bytes: store_free,
+        root_free_bytes: root_free,
+        estimated_runs: (median_store_bytes > 0).then(|| root_free / median_store_bytes),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplicaInfo {
     #[serde(rename = "replicaId")]
@@ -2517,6 +2627,10 @@ pub struct ReplicaInfo {
     #[serde(skip_serializing_if = "Option::is_none", rename = "evictionHold")]
     pub eviction_hold: Option<EvictionHold>,
     pub entries: usize,
+    /// Advisory store-growth history for this replica (last 20 workspace commits).
+    pub growth: GrowthSummary,
+    /// Advisory free-space capacity; never a second replica counter.
+    pub capacity: CapacitySummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2622,6 +2736,24 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
     } else {
         None
     };
+    let growth = growth_summary(&read_growth(&workspace.state), id);
+    let capacity = match &replica {
+        Some(replica) => capacity_summary(replica, growth.median_store_bytes),
+        None => {
+            let store_free = workspace::free_space(&workspace::store_root_for(id, &state))
+                .map(|(free, _)| free)
+                .unwrap_or(0);
+            let root_free = workspace::free_space(&root)
+                .map(|(free, _)| free)
+                .unwrap_or(0);
+            CapacitySummary {
+                store_free_bytes: store_free,
+                root_free_bytes: root_free,
+                estimated_runs: (growth.median_store_bytes > 0)
+                    .then(|| root_free / growth.median_store_bytes),
+            }
+        }
+    };
     Some(ReplicaInfo {
         replica_id: id,
         root: root.to_string_lossy().to_string(),
@@ -2640,6 +2772,8 @@ fn replica_info(workspace: &Workspace, id: u64) -> Option<ReplicaInfo> {
         recovery,
         eviction_hold: hold,
         entries: 0,
+        growth,
+        capacity,
     })
     .map(|mut info| {
         if let Ok(replica) = Replica::load(
@@ -5120,6 +5254,28 @@ mod tests {
             loaded.replica0.last_used_at,
             Some(released_at),
             "the stale caller copy erased a concurrent release"
+        );
+    }
+
+    #[test]
+    fn growth_does_not_recreate_a_removed_workspace() {
+        let (base, _guard) = temp("growth-removed");
+        let ws = workspace(&base);
+        fs::remove_dir_all(&ws.state).unwrap();
+        record_growth(
+            &ws.state,
+            GrowthRun {
+                at: 1,
+                replica_id: 0,
+                generation: 1,
+                store_bytes_added: 10,
+                blobs_added: 1,
+                desired_bytes: 10,
+            },
+        );
+        assert!(
+            !ws.state.exists(),
+            "advisory growth recreated the state directory"
         );
     }
 

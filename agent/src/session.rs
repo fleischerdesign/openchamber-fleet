@@ -1708,6 +1708,8 @@ impl Session {
             pre: Vec::new(),
             metrics: None,
             exposed: Vec::new(),
+            store_bytes_added: 0,
+            blobs_added: 0,
             started_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_millis() as u64)
@@ -2343,6 +2345,7 @@ impl Session {
         drop(upload.file);
         match upload.kind {
             UploadKind::SyncBlob { txn_id } => {
+                let created = !upload.target.exists();
                 if let Err(error) = fs::rename(&upload.temporary, &upload.target) {
                     return Action::Reply(rpc::error(
                         &request.id,
@@ -2354,6 +2357,13 @@ impl Session {
                 if let Some(parent) = upload.target.parent() {
                     if let Ok(directory) = File::open(parent) {
                         let _ = directory.sync_all();
+                    }
+                }
+                if created {
+                    if let Some(txn) = self.transactions.get_mut(&txn_id) {
+                        txn.record.store_bytes_added =
+                            txn.record.store_bytes_added.saturating_add(upload.size);
+                        txn.record.blobs_added = txn.record.blobs_added.saturating_add(1);
                     }
                 }
                 Action::Reply(rpc::response(
@@ -2462,6 +2472,24 @@ impl Session {
             grant.as_ref(),
         ) {
             Ok((generation, manifest_digest, sweep_skipped)) => {
+                let desired_bytes: u64 = txn
+                    .record
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind == "file")
+                    .map(|entry| entry.size)
+                    .sum();
+                pool::record_growth(
+                    &workspace::workspace_state_dir(&txn.replica.state),
+                    pool::GrowthRun {
+                        at: unix_ms(),
+                        replica_id: txn.replica.id,
+                        generation,
+                        store_bytes_added: txn.record.store_bytes_added,
+                        blobs_added: txn.record.blobs_added,
+                        desired_bytes,
+                    },
+                );
                 if let Some(binding) = self.claims.get_mut(claim) {
                     binding.replica = txn.replica.clone();
                     binding.synced = true;
@@ -3764,6 +3792,70 @@ mod tests {
                 .unwrap()
                 .to_string(),
         )
+    }
+
+    #[test]
+    fn a_commit_records_advisory_growth_and_capacity() {
+        let (root, state, _guard) = pool_workspace("growth");
+        let workspace_id = "growth";
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"open","method":"workspace.open","params":{
+                "workspaceId":workspace_id,"root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let claim = claim_replica_zero(&mut session, workspace_id);
+        commit_file(
+            &mut session,
+            workspace_id,
+            &claim,
+            0,
+            "one.txt",
+            b"1234567890",
+        );
+        commit_file(
+            &mut session,
+            workspace_id,
+            &claim,
+            1,
+            "two.txt",
+            b"abcdefghijklmnopqrstuvwxyz0123456789",
+        );
+        let listed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"replica.list","params":{
+                "workspaceId":workspace_id}}),
+        );
+        let replica = listed["result"]["replicas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["replicaId"] == 0)
+            .unwrap();
+        assert_eq!(replica["growth"]["runs"], 2, "{listed}");
+        assert_eq!(replica["growth"]["medianStoreBytes"], 23, "{listed}");
+        assert_eq!(replica["growth"]["maxStoreBytes"], 36, "{listed}");
+        assert_eq!(replica["growth"]["lastDesiredBytes"], 36, "{listed}");
+        assert!(
+            replica["capacity"]["storeFreeBytes"].as_u64().unwrap() > 0,
+            "{listed}"
+        );
+        assert!(
+            replica["capacity"]["rootFreeBytes"].as_u64().unwrap() > 0,
+            "{listed}"
+        );
+
+        // A failed growth write is advisory: the commit still succeeds.
+        let growth = state.join(workspace_id).join("growth.json");
+        fs::remove_file(&growth).unwrap();
+        fs::create_dir_all(&growth).unwrap();
+        let (generation, _) =
+            commit_file(&mut session, workspace_id, &claim, 2, "three.txt", b"third");
+        assert_eq!(generation, 3);
+        assert!(growth.is_dir(), "a failed growth write was replaced");
+        fs::remove_dir_all(&growth).unwrap();
     }
 
     #[test]

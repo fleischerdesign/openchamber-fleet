@@ -219,6 +219,12 @@ pub struct TxnRecord {
     /// paged through `kind:"exposed"` and never part of `planDigest` or the journal.
     #[serde(skip)]
     pub exposed: Vec<ExposedEntry>,
+    /// Actual bytes this transaction's `blob.put` added to the store, and how many new blobs.
+    /// Advisory growth accounting; `#[serde(skip)]` keeps it out of the journal.
+    #[serde(skip)]
+    pub store_bytes_added: u64,
+    #[serde(skip)]
+    pub blobs_added: u64,
     #[serde(rename = "startedAt")]
     pub started_at: u64,
 }
@@ -326,6 +332,8 @@ pub fn begin_with_entries(
         pre: Vec::new(),
         metrics: None,
         exposed: Vec::new(),
+        store_bytes_added: 0,
+        blobs_added: 0,
         started_at: now,
     };
     {
@@ -808,7 +816,7 @@ pub fn blob_path(replica: &Replica, digest: &str) -> PathBuf {
 
 #[cfg(test)]
 pub fn put_blob(replica: &Replica, digest: &str, bytes: &[u8]) -> Result<(), String> {
-    store::put_blob(&replica.state, digest, bytes)
+    store::put_blob(&replica.state, digest, bytes).map(|_| ())
 }
 
 fn now_ms() -> u64 {
@@ -2682,6 +2690,8 @@ mod tests {
             pre: Vec::new(),
             metrics: None,
             exposed: Vec::new(),
+            store_bytes_added: 0,
+            blobs_added: 0,
             started_at: 0,
         }
     }
@@ -4990,6 +5000,8 @@ mod tests {
             pre: Vec::new(),
             metrics: None,
             exposed: Vec::new(),
+            store_bytes_added: 0,
+            blobs_added: 0,
             started_at: 0,
         };
         record.entries = Vec::new();

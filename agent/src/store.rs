@@ -52,8 +52,10 @@ pub fn pin_dir(state: &Path) -> PathBuf {
 
 /// Write a blob through a temporary file in the same directory, fsync, then rename. The digest is
 /// verified again on the way in; a blob name can therefore be trusted as its content.
+/// Store one blob. Returns `true` when this call created the blob; an already-present immutable
+/// blob is a no-op. Callers use the flag for advisory growth accounting.
 #[allow(dead_code)]
-pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> {
+pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<bool, String> {
     if !is_digest(digest) {
         return Err(format!("BLOB_CORRUPT invalid digest {digest}"));
     }
@@ -67,7 +69,7 @@ pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> 
     fs::create_dir_all(&directory).map_err(io_message)?;
     let target = blob_path(state, digest);
     if target.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let temporary = directory.join(format!(
         ".tmp-{}-{}",
@@ -80,7 +82,7 @@ pub fn put_blob(state: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> 
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).map_err(io_message)?;
     fs::rename(&temporary, &target).map_err(io_message)?;
     sync_parent(&target);
-    Ok(())
+    Ok(true)
 }
 
 /// Publish a manifest. The caller has already ensured that every referenced blob exists; the
