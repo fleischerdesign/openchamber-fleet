@@ -1459,18 +1459,23 @@ impl Session {
             {
                 // A no-op is only allowed when no foreign path is waiting for a sweep. Otherwise
                 // the transaction path plans and commits the sweep (and can ask for a grant).
-                let ownership_clean = match sync::ownership_scan(&replica, &policy) {
-                    Ok(scan) => scan.entries.is_empty(),
+                let scan = match sync::ownership_scan(&replica, &policy) {
+                    Ok(scan) => scan,
                     Err(error) => return Action::Reply(sync_error_response(&request.id, error)),
                 };
-                if ownership_clean {
+                if scan.entries.is_empty() {
                     let filtered = match sync::filtered_manifest(&replica, &policy) {
                         Ok(manifest) => manifest,
                         Err(error) => return Action::Reply(error_response(&request.id, &error)),
                     };
-                    if let Err(error) =
-                        sync::establish_verify_only(&mut replica, &policy, &[], &[], &filtered)
-                    {
+                    if let Err(error) = sync::establish_verify_only(
+                        &mut replica,
+                        &policy,
+                        &[],
+                        &[],
+                        &filtered,
+                        &scan.cleanup,
+                    ) {
                         if verify_only && error.code == "BLOB_MISSING" {
                             return Action::Reply(rpc::error(
                                 &request.id,
@@ -1707,6 +1712,7 @@ impl Session {
             ownership_required: false,
             ownership_grant: None,
             retained: Vec::new(),
+            cleanup: Vec::new(),
             transitions: Vec::new(),
             pre: Vec::new(),
             metrics: None,
@@ -5945,13 +5951,22 @@ mod tests {
             json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
                 "workspaceId":"exec-sweep","root":root.to_string_lossy()}}),
         );
+        let matcher = crate::model::matcher_digest_for(&["keep/".to_string()]).unwrap();
         let claim = call(
             &mut session,
-            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{"excludes":[],"matcherDigest":empty_matcher(),
+            json!({"jsonrpc":"2.0","id":"c1","method":"replica.claim","params":{"excludes":["keep/"],"matcherDigest":matcher,
                 "workspaceId":"exec-sweep","operationId":"one","prefer":0,"createDerived":false}}),
         );
         let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
         fs::write(root.join("foreign.txt"), b"foreign").unwrap();
+        fs::create_dir_all(root.join("keep")).unwrap();
+        fs::write(root.join("keep/target.txt"), b"target").unwrap();
+        fs::write(root.join("keep/.fleet-tmp-excluded"), b"keep").unwrap();
+        fs::write(root.join(".fleet-tmp-root"), b"temporary").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/.fleet-tmp-nested"), b"temporary").unwrap();
+        std::os::unix::fs::symlink(root.join("keep/target.txt"), root.join(".fleet-tmp-link"))
+            .unwrap();
         let job = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
@@ -5963,6 +5978,17 @@ mod tests {
         assert!(
             !root.join("foreign.txt").exists(),
             "every claim establishes the invariant before exec"
+        );
+        assert!(!root.join(".fleet-tmp-root").exists());
+        assert!(!root.join("sub/.fleet-tmp-nested").exists());
+        assert!(
+            !root.join(".fleet-tmp-link").exists(),
+            "a temporary symlink was followed instead of unlinked"
+        );
+        assert_eq!(fs::read(root.join("keep/target.txt")).unwrap(), b"target");
+        assert!(
+            root.join("keep/.fleet-tmp-excluded").exists(),
+            "the sweep entered an excluded directory"
         );
         let released = call(
             &mut session,

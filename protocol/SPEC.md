@@ -627,7 +627,8 @@ Policy per transaction (protocol 1.3, excludes only):
 - `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
   repair and publication. An excluded desired entry is never written; a local file at that path is
   left untouched and is never repaired or captured at a point of use. The sweep never enters an
-  excluded directory.
+  excluded directory. Fleet's own `.fleet-tmp-*` write leftovers are swept from non-excluded
+  directories (§7.3); `.fleet-probe-*` is left alone because a live probe may own it.
 - `preserve` and `deleteManaged` were removed with the clean break. A request that carries them, or
   the removed `leaseId`/`contract` on a method that used to take it, is `INVALID_REQUEST`; a
   pre-0.13 state file that still contains them is ignored when it loads.
@@ -705,6 +706,13 @@ over (`overwrite`), sorted by the byte order of path. Its canonical digest is SH
 it is recorded in the journal's `pre` and is not part of the digest or sent to the controller;
 `foreign` list items are `{path,type,action}`. The replica root identity is separate: it is
 recorded in `state.json` as `rootIdentity` and appears in `ROOT_MISMATCH` diagnostics.
+
+A direct child of a non-excluded directory whose name starts with `.fleet-tmp-` is not foreign. It
+is Fleet's own write leftover: the apply unlinks a file or symlink and removes an empty directory,
+deepest-first, never following a symlink and never entering an excluded subtree. These cleanup
+paths need no grant, are journaled with the plan, and never change the generation or the manifest;
+a failed removal is reported in `sweepSkipped` (`changed`, `enotempty`, `eacces`) and never aborts
+the apply. `.fleet-probe-*` is never collected.
 
 Only a path the apply can actually remove is scheduled. A non-excluded foreign directory is
 deletable exactly when it is not in M_new and no excluded, aliased, mounted or still managed path
@@ -832,7 +840,8 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    last committed manifest. `needed` includes every file entry in the desired manifest whose blob
    is absent from the store, including unchanged entries: this is how an adopted or legacy tree
    completes its store. A controller MUST upload `needed` even when `changes` is zero. The
-   `planDigest` covers `changes` and the ownership set. The scan also derives `transitions`: a
+   `planDigest` covers `changes` and the ownership set; Fleet's `.fleet-tmp-*` cleanup is neither
+   and is re-read at commit. The scan also derives `transitions`: a
    desired path whose disk type differs. They are reported as `transitions` (count); they are
    planned work applied by the same delete pass, not a refusal, and are not part of `changes` or
    the foreign digest. A managed path that became a user file or directory is such a transition
@@ -874,7 +883,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    writing the `applying` record; any difference is `PLAN_MISMATCH` while the journal is still
    `planned` and abortable. The `applying` record also
    carries `pre`: the object identity of every path a change, transition or ownership entry names,
-   sorted by path bytes. Ownership paths copy the plan entry; other paths take one commit-time
+   sorted by path bytes, and the plan's Fleet-owned `.fleet-tmp-*` cleanup list. Ownership paths copy the plan entry; other paths take one commit-time
    `lstat`; a path with no entry was absent at commit. A missing or stale grant is `OWNERSHIP_REQUIRED` before `applying`; the
    transaction stays `planned` and the full list is available through
    `sync.planPage kind:"foreign"`. A replaced overwrite target is refused, never overwritten.
@@ -1163,7 +1172,9 @@ manifest (missing paths, types, sizes, modes and link targets) and every regular
 against its entry digest; real drift is repaired from the store, and only then is a new baseline
 written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
 A corrupt stat cache is derived-data corruption and rebuilds exactly like a missing one; corrupt
-`state.json`, `manifest.json` or `journal.json` remains `STORE_CORRUPT`. `claim`
+`state.json`, `manifest.json` or `journal.json` remains `STORE_CORRUPT`. The same point-of-use
+establish pass removes Fleet's `.fleet-tmp-*` leftovers from non-excluded directories without
+changing the generation or the manifest. `claim`
 verifies only when `verify:true`; the point of use always verifies so a sync that follows does not
 pay twice.
 

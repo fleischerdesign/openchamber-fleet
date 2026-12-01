@@ -104,6 +104,11 @@ pub struct OwnershipScan {
     pub retained: Vec<RetainedEntry>,
     /// Desired paths whose disk type differs, sorted by path bytes.
     pub transitions: Vec<Transition>,
+    /// Direct `.fleet-tmp-*` children of non-excluded directories, sorted by path bytes. They are
+    /// Fleet's own write leftovers, never foreign: the apply removes them deepest-first without a
+    /// grant and without changing the generation or the manifest. `.fleet-probe-*` is left alone
+    /// because a live probe may own it.
+    pub cleanup: Vec<String>,
 }
 
 /// Canonical digest: SHA-256 over `action\0type\0path\n`, sorted by path bytes.
@@ -203,6 +208,7 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, ScanError> {
     let mut required = false;
     let mut retained = Vec::new();
     let mut retains_content: HashSet<String> = HashSet::new();
+    let mut cleanup = Vec::new();
 
     walk(
         input,
@@ -218,9 +224,11 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, ScanError> {
         &mut required,
         &mut retained,
         &mut retains_content,
+        &mut cleanup,
     )?;
 
     entries.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    cleanup.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
 
     // Allowed removals before the preflight: transitions, acquired ownership entries and managed
     // deletes. A non-directory ancestor in this set is scheduled to disappear first.
@@ -267,6 +275,7 @@ pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, ScanError> {
         required,
         retained,
         transitions,
+        cleanup,
     })
 }
 
@@ -398,6 +407,7 @@ fn walk(
     required: &mut bool,
     retained: &mut Vec<RetainedEntry>,
     retains_content: &mut HashSet<String>,
+    cleanup: &mut Vec<String>,
 ) -> Result<bool, ScanError> {
     #[cfg(test)]
     SWEEP_READ_DIRS.with(|count| count.set(count.get() + 1));
@@ -445,6 +455,17 @@ fn walk(
             retained_below = true;
             continue;
         }
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(".fleet-tmp-"))
+        {
+            // A direct child of a walked, non-excluded directory with Fleet's temporary write
+            // name. It is Fleet-owned cleanup, not a foreign path: the apply unlinks it
+            // deepest-first without a grant. A symlink is collected here and unlinked as a link
+            // later; a directory is never entered.
+            cleanup.push(relative);
+            continue;
+        }
         if kind == "other" {
             // A FIFO, socket, device or similar cannot be represented in a manifest. Refuse
             // loudly rather than deleting it as foreign.
@@ -465,6 +486,7 @@ fn walk(
                 required,
                 retained,
                 retains_content,
+                cleanup,
                 &metadata,
                 is_dir,
             )?
@@ -485,6 +507,7 @@ fn walk(
                 required,
                 retained,
                 retains_content,
+                cleanup,
                 &metadata,
                 is_dir,
                 &disk_names,
@@ -515,6 +538,7 @@ fn walk_managed(
     required: &mut bool,
     retained: &mut Vec<RetainedEntry>,
     retains_content: &mut HashSet<String>,
+    cleanup: &mut Vec<String>,
     metadata: &fs::Metadata,
     is_dir: bool,
 ) -> Result<bool, ScanError> {
@@ -561,6 +585,7 @@ fn walk_managed(
                 required,
                 retained,
                 retains_content,
+                cleanup,
             )?;
         }
         // The path is in M_new and stays.
@@ -590,6 +615,7 @@ fn walk_managed(
             required,
             retained,
             retains_content,
+            cleanup,
         );
     }
     Ok(false)
@@ -620,6 +646,7 @@ fn walk_foreign(
     required: &mut bool,
     retained: &mut Vec<RetainedEntry>,
     retains_content: &mut HashSet<String>,
+    cleanup: &mut Vec<String>,
     metadata: &fs::Metadata,
     is_dir: bool,
     disk_names: &HashSet<std::ffi::OsString>,
@@ -666,6 +693,7 @@ fn walk_foreign(
                 required,
                 retained,
                 retains_content,
+                cleanup,
             )?;
         }
         return Ok(true);
@@ -693,6 +721,7 @@ fn walk_foreign(
             required,
             retained,
             retains_content,
+            cleanup,
         )?;
         if retains {
             // A parent whose content stays would fail rmdir; the plan must not claim it.

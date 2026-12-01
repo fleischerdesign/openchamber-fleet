@@ -125,14 +125,19 @@ in-memory preview for `mode=plan`.
 - The controller claims a replica, then sends its desired manifest. The agent diffs it against the
   replica's last committed manifest. A different replica runs the same flow in parallel.
 - `begin` has three modes: `noop` when the replica already carries the desired digest and policy,
-  verifies clean and the ownership set is empty; `known` when the store has the desired manifest
-  (seeded, no entries streamed); `entries` otherwise. Protocol 1.3 has one claim contract; there is
-  no old-controller shape.
+  verifies clean and the ownership set is empty; Fleet `.fleet-tmp-*` cleanup does not block it,
+  because the establish pass removes it; `known` when the store has the desired manifest (seeded,
+  no entries streamed); `entries` otherwise. Protocol 1.3 has one claim contract; there is no
+  old-controller shape.
 - Missing blobs are content-addressed, verified on receipt and published by rename. A transaction
   holds the store shared lock from begin through commit so GC cannot remove what it references.
 - Commit applies a journal in place under the claim, publishes the manifest, records the stat cache
   and only then writes generation + manifest. A crash during apply leaves `applying`; completing
   forward is the recovery. `sync.inspect` classifies by journal + claim, not by journal alone.
+- A direct `.fleet-tmp-*` child of a non-excluded directory is Fleet's own write leftover. The
+  establish pass removes it deepest-first without a grant and without changing the generation or
+  manifest; a symlink is unlinked as a link and an excluded subtree is never entered.
+  `.fleet-probe-*` is left alone.
 - Replica 0 uses its original state paths and `lease.lock`; derived replicas use
   `<root>.fleet/replicas/<id>` and `<state>/<ws>/replicas/<id>`. New replicas start empty and
   materialize from the store. `workspace.lease` is only the admin/recovery lock.
