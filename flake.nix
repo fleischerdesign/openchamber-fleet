@@ -17,7 +17,7 @@
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "fleet-agent";
-          version = "0.12.0";
+          version = "0.13.0";
           # The agent tests read protocol/fixtures via CARGO_MANIFEST_DIR/../protocol/fixtures.
           # Keep the repository-relative layout instead of copying fixtures into agent/.
           src = pkgs.lib.fileset.toSource {
@@ -49,7 +49,7 @@
           pname = "openchamber-fleet";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-/9HiMhLJBQVWfrnSR91pYaTJwGCehTFEFjxPsEAbZZo=";
+          npmDepsHash = "sha256-6uqs3ySNKaBMH5dbQldgaIEHLO8HMsYU8awzBE9uhJA=";
           buildPhase = ''
             npm run build
           '';
@@ -97,7 +97,7 @@
           version = packageVersion;
           src = self;
           doCheck = true;
-          npmDepsHash = "sha256-/9HiMhLJBQVWfrnSR91pYaTJwGCehTFEFjxPsEAbZZo=";
+          npmDepsHash = "sha256-6uqs3ySNKaBMH5dbQldgaIEHLO8HMsYU8awzBE9uhJA=";
           nativeBuildInputs = with pkgs; [
             openssh
             git

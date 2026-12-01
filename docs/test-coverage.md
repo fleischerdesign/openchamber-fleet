@@ -196,9 +196,9 @@ not compatibility.
 ## Current counts
 
 - `cd agent && nix develop .. -c cargo test`: 265 passed.
-- `NODE_ENV=development npm test`: 384 tests, 382 passed, 2 skipped (the migration suite without a
+- `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
   v0.12 binary).
-- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 384 tests, 384 passed, 0 skipped.
+- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.
 
 ## Rule
 
