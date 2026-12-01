@@ -2104,20 +2104,16 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                 continue;
             }
             let stamp = unique("trash");
-            let mut root_trash: Option<PathBuf> = None;
-            if root.exists() {
-                let destination = trash_dir.join(format!("{id}-{stamp}"));
-                match fs::rename(&root, &destination) {
-                    Ok(()) => root_trash = Some(destination),
-                    Err(error) => {
-                        eprintln!("fleet-agent: could not evict replica {id} root: {error}");
-                        release_claim_lock(lock);
-                        continue;
-                    }
-                }
-            }
+            let root_trash = root
+                .exists()
+                .then(|| trash_dir.join(format!("{id}-{stamp}")));
             let state_trash = replicas_dir.join(format!(".trash-{id}-{stamp}"));
-            match fs::rename(&entry.path(), &state_trash) {
+            let mut moves = Vec::new();
+            if let Some(destination) = &root_trash {
+                moves.push((root.clone(), destination.clone()));
+            }
+            moves.push((entry.path(), state_trash.clone()));
+            match workspace::rename_all_or_rollback(&moves) {
                 Ok(()) => {
                     if let Some(path) = root_trash {
                         trash.push(path);
@@ -2125,16 +2121,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                     trash.push(state_trash);
                     evicted += 1;
                 }
-                Err(error) => {
-                    eprintln!("fleet-agent: could not evict replica {id} state: {error}");
-                    if let Some(path) = root_trash {
-                        if let Err(undo) = fs::rename(&path, &root) {
-                            eprintln!(
-                                "fleet-agent: could not undo replica {id} root rename: {undo}"
-                            );
-                        }
-                    }
-                }
+                Err(error) => eprintln!("fleet-agent: could not evict replica {id}: {error}"),
             }
             release_claim_lock(lock);
         }

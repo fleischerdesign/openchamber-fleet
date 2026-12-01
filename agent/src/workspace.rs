@@ -615,6 +615,39 @@ fn same_root(value: &str, root: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Rename every pair in order. If one fails, move the completed renames back in reverse order so
+/// the caller never observes a half-applied removal or eviction. The caller holds the registry
+/// lock, so the sources cannot be recreated between the renames.
+pub fn rename_all_or_rollback(moves: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in moves {
+        if let Err(error) = fs::rename(from, to) {
+            let mut rolled_back = Vec::new();
+            for (done_from, done_to) in done.iter().rev() {
+                if let Err(undo) = fs::rename(done_to, done_from) {
+                    rolled_back.push(format!(
+                        "{} -> {}: {undo}",
+                        done_to.display(),
+                        done_from.display()
+                    ));
+                }
+            }
+            let rollback = if rolled_back.is_empty() {
+                String::new()
+            } else {
+                format!("; rollback failed: {}", rolled_back.join(", "))
+            };
+            return Err(format!(
+                "could not move {} to {}: {error}{rollback}",
+                from.display(),
+                to.display()
+            ));
+        }
+        done.push((from.clone(), to.clone()));
+    }
+    Ok(())
+}
+
 /// Serializes root reservation across agent processes. The flock is released
 /// when the handle drops or the process dies.
 pub fn registry_lock() -> Result<File, String> {
