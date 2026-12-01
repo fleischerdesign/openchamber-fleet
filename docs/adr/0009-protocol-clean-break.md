@@ -42,8 +42,10 @@ Protocol 1.3 is a clean break.
   or `Replaced` (different recorded births; never re-accepted). A missing/symlinked root is
   `Missing` and also never re-accepted. Consent is explicit through `replica.claim acceptRoot`
   (with `prefer` naming the replica) or `workspace.lease acceptRoot` for replica 0; it rewrites a
-  schema-3 journal's root identity and `pre[].dev` first, then writes `rootIdentity`=current,
-  `origin:"adopted"`, `ownership:null`. A wrong digest is `PLAN_STALE`.
+  schema-3 journal's root identity, sets its `ownershipGrant` to null in the same write, and remaps
+  `pre[].dev` first, then writes `rootIdentity`=current, `origin:"adopted"`, `ownership:null`. A
+  resumed transaction cannot restore the previous root's grant, and the next commit starts from
+  `ownership:null` and needs a fresh grant. A wrong digest is `PLAN_STALE`.
 - Journal compatibility is refused. A journal below `schema:3`, without `matcherDigest`, or above
   `schema:3` is `STATE_TOO_OLD`/`STATE_TOO_NEW` on open/recover. It is never resumed, wiped or
   deleted. Finish it with the agent that wrote it or move it aside deliberately per SPEC 7.7. A
@@ -70,9 +72,9 @@ Protocol 1.3 is a clean break.
   claim time: a free derived replica older than `replicaIdleHours`/`idleMs` is renamed to
   `<root>.fleet/trash/<id>-<timestamp>` and deleted. The sweep first checks the recorded
   `rootIdentity` against the object at the root and the retention rules above; a journal,
-  unloadable state, a different or unreadable root is skipped and nothing is deleted. A root without
-  state may hold a third party's data, and a root without a recorded birth time is never deleted
-  automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
+  unloadable state, or an `Unverifiable`, `Replaced` or `Missing` root is skipped and nothing is
+  deleted; `Renumbered` is accepted. A root without state may hold a third party's data, and a
+  root without a recorded birth time is never deleted automatically. A human's 1.3 removal path is to resolve the cause, or to move the authoritative
   files aside deliberately: for a derived replica move `<root>.fleet/replicas/<k>` aside and move
   `<stateRoot>/<ws>/replicas/<k>/` aside too; never delete either. For replica 0 move `journal.json`,
   `state.json` and `manifest.json` aside, keep the store, plan, and adopt only if the preview is

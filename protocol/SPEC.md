@@ -304,7 +304,8 @@ a free one is `STALE`
 and heals under its next claim; neither is `recovery`. `evictionHold` is present only on an
 otherwise healthy derived replica that the idle sweep would refuse: `not-owned` when the committed
 state's origin is not `created`, `weak-root-identity` when the state or manifest does not load, no
-birth time was recorded, or the recorded identity no longer matches the real directory. Replica 0
+birth time was recorded, or the recorded identity compares `Unverifiable`, `Replaced` or
+`Missing`. Replica 0
 never carries it. The call is read-only: it never creates a root, state directory or manifest. `maxReplicas` is the current creation/eviction
 policy, not a visibility filter: every existing replica is listed even when the policy cap was
 lowered below its id.
@@ -313,9 +314,9 @@ Eviction is opportunistic at claim time, not a background timer. It removes only
 replicas (`id >= 1`) that are idle longer than the policy; idle is measured from `lastUsedAt`,
 refreshed at release while the claim lock is still held. Held replicas are skipped; replica 0 is
 never an eviction candidate. Before either an idle eviction or a healing wipe deletes anything, the
-agent compares the object at the replica root with the recorded `rootIdentity`; a missing,
-unreadable or different root, unloadable state or any journal retains the replica and nothing is
-deleted.
+agent compares the object at the replica root with the recorded `rootIdentity`; an
+`Unverifiable`, `Replaced` or `Missing` root, unloadable state or any journal retains the replica
+and nothing is deleted. `Renumbered` is accepted.
 
 A derived replica is evicted only when, in addition to `retained() == None`, a free claim and the
 idle age: `state.json` and `manifest.json` exist and parse; `origin` is `created`; `rootIdentity`
@@ -517,10 +518,13 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
     (a caller case, not a `compare` result) and is also never accepted.
 - Consent writes `rootIdentity` = the current identity, `origin:"adopted"` and `ownership:null`,
   keeping `root`, `generation`, `manifestDigest`, `policyDigest` and `policy`. If a schema-3
-  journal exists, its `rootIdentity` is rewritten to the current identity first and every
-  `pre[].dev` equal to the journal's old root `dev` is remapped; the state is written after the
-  journal so a crash between them retries with the same digest. A replaced or missing root is never
-  re-accepted. Fleet never treats a root mismatch as permission to wipe a root.
+  journal exists, its `rootIdentity` is rewritten to the current identity first, its
+  `ownershipGrant` is set to null in the same journal write, and every `pre[].dev` equal to the
+  journal's old root `dev` is remapped; the state is written after the journal so a crash between
+  them retries with the same digest. A resumed transaction therefore cannot restore a grant shown
+  for the previous root, and the next commit starts from `ownership:null` and needs a fresh grant.
+  A replaced or missing root is never re-accepted. Fleet never treats a root mismatch as permission
+  to wipe a root.
 
 Ownership semantics:
 
@@ -878,10 +882,10 @@ A journal alone never means RECOVERY. The agent classifies a replica by journal 
   or the journal.
 
 For an `Unverifiable` root, resolve consent first: use the digest reported by `replica.list` or
-`fleet recover` with `fleet sync --accept-root <k>:<digest>` for a derived replica, or for replica
-0 with a journal with `fleet recover --accept-root <digest>`. Replica 0 without a journal has no
-lease application; use `fleet sync --apply --accept-root 0:<digest>`, and `fleet recover
---accept-root` is refused with that instruction. A wrong digest is `PLAN_STALE` and writes nothing.
+`fleet recover` with `fleet sync --apply --accept-root <k>:<digest>` for a derived replica, or
+with `fleet recover --accept-root <digest>` for replica 0 with a journal. Replica 0 without a
+journal has no lease application; use `fleet sync --apply --accept-root 0:<digest>`, and
+`fleet recover --accept-root` is refused with that instruction. A wrong digest is `PLAN_STALE` and writes nothing.
 `Replaced` and `Missing` roots are never re-accepted.
 
 To resolve a retained replica deliberately, move the authoritative files aside instead of deleting

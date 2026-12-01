@@ -145,6 +145,7 @@ not compatibility.
 | Root identity classes, consent digest, journal/schema-3 remap and list preference | INV-13, INV-21, INV-22, INV-23 | `agent/src/workspace.rs`, `agent/src/sync.rs`, `agent/src/pool.rs` tests, `test/v1/recovery-safety.test.js` |
 | Replica-0 consent through workspace.lease and `--accept-root` CLI parsing | INV-22 | `test/v1/recovery-safety.test.js`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
 | Consent drops the journal ownership grant before resume (claim and lease paths) | INV-22 | `pool::tests::reaccept_root_clears_the_journal_grant`, `pool::tests::claim_consent_clears_the_journal_grant_before_resume`, `session::tests::workspace_lease_consent_clears_the_journal_grant` |
+| Consent clears a state grant with no journal; workspace.lease txnId must name the journal | INV-24 | `pool::tests::no_journal_consent_clears_a_state_grant`, `session::tests::workspace_lease_requires_the_journal_txn_id` |
 | Recover with acceptRoot and no journal names the sync form | INV-21 | `test/unit/operations.test.js` |
 | Unresumable journal wins over root consent in replica.list; first materialization with a mismatched journal root is reported | INV-23 | `pool::tests::an_unresumable_journal_wins_over_root_consent_in_the_list`, `pool::tests::a_first_materialization_with_a_replaced_journal_root_is_reported` |
 | acceptRoot rejected with plan/planToken | — | `test/unit/operations.test.js`, `test/unit/cli.test.js` |

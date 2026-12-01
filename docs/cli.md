@@ -225,6 +225,7 @@ Accept a derived replica with
 journal, use `fleet recover --host <alias> --accept-root <digest>`; for replica 0 without a
 journal, use `fleet sync --host <alias> --apply --accept-root 0:<digest>`. `fleet recover
 --accept-root` without a journal is an `INVALID_REQUEST` that names the sync form. `--accept-root`
-sets the preferred replica; a conflicting `--replica` is a usage error. A wrong digest is
+sets the preferred replica; a conflicting `--replica` is a usage error, and `--accept-root`
+cannot be combined with `--plan` or `--plan-token`. A wrong digest is
 `PLAN_STALE` and writes nothing. `Replaced` and `Missing` roots carry no digest and are never
 accepted; move the authoritative files aside deliberately per `SPEC` §7.7 instead.

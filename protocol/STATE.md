@@ -61,8 +61,11 @@ desired path        page type differs from disk -> transition (delete pass), nev
   records the new dev), `Unverifiable` (retained with `reaccept:true` and a `consentDigest`) and
   `Replaced` (different recorded births; `reaccept:false`). A missing, unreadable or symlinked root
   is `Missing`, also `reaccept:false`. Consent writes `rootIdentity`=current, `origin:"adopted"` and
-  `ownership:null`; for a schema-3 journal it first rewrites the journal's root identity and remaps
-  `pre[].dev` from the old root dev. `birthNs` is a nanosecond epoch value above JavaScript's safe
+  `ownership:null`; for a schema-3 journal it first rewrites the journal's root identity, sets its
+  `ownershipGrant` to null in the same write, and remaps `pre[].dev` from the old root dev. A
+  resumed transaction cannot restore a grant shown for the previous root, and the next commit
+  starts from `ownership:null` and needs a fresh grant. `birthNs` is a nanosecond epoch value above
+  JavaScript's safe
   integer range; a tool that reads `state.json` must not round-trip it through a JS number.
 - A grant is durable per compiled matcher digest and valid only while the root identity compares
   `Same` or `Renumbered`. It is written with the generation in one state write.
@@ -211,8 +214,8 @@ FREE ─────────────────────────
   heals on its next claim.
 - `replica.list` reports a human cause in `recovery` only: a journal from another schema or one
   the agent cannot read, unloadable authoritative state, a stored-root mismatch, a root that is
-  missing, unreadable or no longer carries the recorded identity, or a root with no journal and no
-  committed state that is not absent or Fleet temporary-only (`ROOT_MISMATCH`,
+  `Unverifiable`, `Replaced` or `Missing`, or a root with no journal and no committed state that
+  is not absent or Fleet temporary-only (`ROOT_MISMATCH`,
   `data:{root,reason:"unrecorded"}`). A readable current-schema journal is described by `state`;
   `SYNCING` and the self-healing `STALE` are not blocked. An otherwise healthy derived replica
   that the idle sweep would refuse carries `evictionHold:"not-owned"|"weak-root-identity"`; replica
@@ -231,9 +234,10 @@ Derived healing under a fresh claim:
 | committed state, no journal | use the replica as-is |
 | `state.json`/`manifest.json` exists but does not load | retained: `STORE_CORRUPT`; never wiped |
 | `state.json` loads but records another root path | retained: `ROOT_MISMATCH`; never wiped |
-| root identity `Unverifiable` | retained: `ROOT_MISMATCH` with `reaccept:true` and `consentDigest`; consent rewrites the schema-3 journal root and `pre[].dev`, then the state |
+| root identity `Unverifiable` | retained: `ROOT_MISMATCH` with `reaccept:true` and `consentDigest`; consent rewrites the schema-3 journal root, clears `ownershipGrant` and remaps `pre[].dev`, then the state |
 | root identity `Renumbered` | accepted; a journal's `pre[].dev` is remapped and the next commit records the new dev |
 | root identity `Replaced`, or root missing/unreadable/symlinked | retained: `ROOT_MISMATCH` with `reaccept:false`; never resumed, accepted or wiped |
+| first materialization (no `state.json`) with an `applying` journal whose `rootIdentity` compares `Unverifiable`/`Replaced` (or is missing) | retained: `ROOT_MISMATCH` with `reaccept:false`; move the root and state directory aside deliberately |
 | corrupt/stale stat cache | keep committed state and untracked files; rebuild by verification |
 
 The idle sweep is not a heal: it skips every replica with a journal, unloadable state or a
@@ -294,8 +298,8 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 - A swept or recreated replica is therefore skipped, never claimed empty. A slot that still exists
   remains a candidate when it fails to load, but a load failure does not by itself make it damage:
   a derived replica that fails to load and has a journal, unloadable authoritative state, a stored
-  root that differs from the replica root or a missing/replaced root is retained (see the healing
-  table) and selection moves past it. A readable replica with a current-schema journal is not
+  root that differs from the replica root or an `Unverifiable`, `Replaced` or `Missing` root is
+  retained (see the healing table) and selection moves past it. A readable replica with a current-schema journal is not
   skipped here; its claim heals it. A never-committed materialization (no journal, no state) is
   wiped and claimed only when its root is absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`;
   any other root is retained `ROOT_MISMATCH` `reason:"unrecorded"`. A derived slot exists when its
