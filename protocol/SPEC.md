@@ -121,7 +121,7 @@ The result:
 
 ```json
 {"protocol":{"major":1,"minor":3},
- "agent":{"version":"0.13.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
+ "agent":{"version":"0.14.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
                  "workspace.replicas":1,"workspace.policy":1,"workspace.invariant@1":1,
                  "exec":1,"artifact":1,"transfer":1},
