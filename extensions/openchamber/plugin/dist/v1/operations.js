@@ -676,7 +676,7 @@ export async function unpinManifest(client, options) {
     throwIfAborted(options.signal);
     return result.released === true;
 }
-/** Read the pool's retained replicas. A pool read is advisory here and never fails recovery. */
+/** Read the pool's human-blocked replicas. A pool read is advisory here and never fails recovery. */
 async function blockedReplicas(client, workspaceId, root, signal) {
     try {
         const pool = await poolStatus(client, workspaceId, root, signal);
