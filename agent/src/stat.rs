@@ -385,6 +385,15 @@ pub fn manifest_mismatches(
     Ok(drift)
 }
 
+/// Serialize tests that force inode reuse. Tests run in parallel, and another thread can take the
+/// freed inode between the remove and the create; the fixture then fails although the filesystem
+/// does reuse inodes. Test-only.
+#[cfg(test)]
+pub(crate) fn inode_reuse_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

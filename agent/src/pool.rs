@@ -2455,27 +2455,36 @@ mod tests {
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
+        let _guard = crate::stat::inode_reuse_guard();
         let recorded = fs::symlink_metadata(&root1).unwrap();
-        if recorded.created().is_err() {
-            eprintln!("skipping birth-time assertion: the filesystem reports no birth time");
-            return;
-        }
+        let recorded_birth = recorded
+            .created()
+            .expect("the inode-reuse test needs a filesystem that reports a directory birth time");
         // Replace the root with a different directory that reuses the recorded inode number.
         fs::remove_dir(&root1).unwrap();
-        let mut reused = false;
-        for _ in 0..256 {
+        let mut reused = None;
+        for _ in 0..4096 {
             fs::create_dir(&root1).unwrap();
-            if fs::symlink_metadata(&root1).unwrap().ino() == recorded.ino() {
-                reused = true;
+            let metadata = fs::symlink_metadata(&root1).unwrap();
+            if metadata.ino() == recorded.ino() {
+                reused = Some(metadata);
                 break;
             }
             fs::remove_dir(&root1).unwrap();
         }
-        if !reused {
-            fs::create_dir(&root1).unwrap();
-            eprintln!("skipping inode-reuse assertion: the filesystem did not reuse the inode");
-            return;
-        }
+        let reused = reused.unwrap_or_else(|| {
+            panic!(
+                "the filesystem did not reuse inode {} in 4096 attempts; the inode-reuse test cannot run here",
+                recorded.ino()
+            )
+        });
+        let reused_birth = reused
+            .created()
+            .expect("the replacement root must report a birth time");
+        assert_ne!(
+            reused_birth, recorded_birth,
+            "the replacement root must have a new birth time"
+        );
         assert_eq!(
             workspace::current_root_identity(&root1).unwrap().ino,
             recorded.ino(),

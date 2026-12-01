@@ -3439,28 +3439,46 @@ mod tests {
     }
 
     /// Remove a directory and recreate it until the filesystem hands back the same inode number,
-    /// optionally with a child. Returns false when no reuse happened or the filesystem reports no
-    /// birth time, in which case the identity tests are meaningless on that filesystem.
-    fn replace_directory_with_a_reused_inode(path: &Path, mode: u32, child: Option<&str>) -> bool {
+    /// optionally with a child. The fixture must prove the reuse happened: a replacement with a
+    /// new birth time is what makes the identity test meaningful. Fail with a clear message when
+    /// the filesystem cannot force reuse in a bounded number of attempts.
+    fn replace_directory_with_a_reused_inode(path: &Path, mode: u32, child: Option<&str>) {
         use std::os::unix::fs::MetadataExt;
+        let _guard = crate::stat::inode_reuse_guard();
         let original = fs::symlink_metadata(path).unwrap();
-        if original.created().is_err() {
-            return false;
-        }
+        let original_birth = original
+            .created()
+            .expect("the inode-reuse test needs a filesystem that reports a directory birth time");
         fs::remove_dir(path).unwrap();
-        for _ in 0..256 {
+        for _ in 0..4096 {
             fs::create_dir(path).unwrap();
-            if fs::symlink_metadata(path).unwrap().ino() == original.ino() {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            if metadata.ino() == original.ino() {
+                let birth = metadata
+                    .created()
+                    .expect("the recreated directory must report a birth time");
+                assert_ne!(
+                    birth, original_birth,
+                    "the recreated directory must have a new birth time"
+                );
+                assert!(
+                    !stat::ObjectIdentity::of(&original)
+                        .matches(&stat::ObjectIdentity::of(&metadata)),
+                    "the recreated directory must not match the replaced identity"
+                );
                 fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
                 if let Some(child) = child {
                     fs::write(path.join(child), b"third party\n").unwrap();
                 }
-                return true;
+                return;
             }
             fs::remove_dir(path).unwrap();
         }
-        fs::create_dir(path).unwrap();
-        false
+        panic!(
+            "the filesystem did not reuse inode {} at {} in 4096 attempts; the inode-reuse test cannot run here",
+            original.ino(),
+            path.display()
+        );
     }
 
     fn managed_policy() -> Policy {
@@ -3906,10 +3924,7 @@ mod tests {
                 vec![("d", "overwrite")]
             );
             persist_applying(&mut txn, &replica);
-            if !replace_directory_with_a_reused_inode(&root.join("d"), 0o700, None) {
-                eprintln!("skipping inode-reuse assertions: no reuse or no birth time");
-                return;
-            }
+            replace_directory_with_a_reused_inode(&root.join("d"), 0o700, None);
             let mut loaded = applied_journal(&replica);
             let error = resume(&mut loaded, &mut replica).unwrap_err();
             assert_eq!(
@@ -3941,10 +3956,7 @@ mod tests {
             let planned = plan(&mut txn, &replica).unwrap();
             assert_eq!(planned.changes.len(), 1);
             persist_applying(&mut txn, &replica);
-            if !replace_directory_with_a_reused_inode(&root.join("gone"), 0o700, None) {
-                eprintln!("skipping inode-reuse assertions: no reuse or no birth time");
-                return;
-            }
+            replace_directory_with_a_reused_inode(&root.join("gone"), 0o700, None);
             let mut loaded = applied_journal(&replica);
             let (_, _, skipped) = resume(&mut loaded, &mut replica).unwrap();
             assert_eq!(
