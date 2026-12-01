@@ -418,7 +418,17 @@ mod tests {
         }
         assert_eq!(String::from_utf8_lossy(&out), "hello");
         let record = job.status();
-        persist(&std::env::temp_dir().join("fleet-agent-jobs"), &record).unwrap();
+        let state = std::env::temp_dir().join(format!(
+            "fleet-agent-jobs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        persist(&state, &record).unwrap();
+        assert!(state.join("jobs/job1.json").exists());
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]

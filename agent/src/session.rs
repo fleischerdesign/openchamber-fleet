@@ -174,7 +174,7 @@ struct ActiveTxn {
     replica: Replica,
     /// Shared store lock held from begin through commit/abort. GC skips while any transaction
     /// holds it.
-    _store_guard: Option<File>,
+    _store_guard: Option<store::StoreLock>,
 }
 
 struct PreviewTxn {
@@ -3283,9 +3283,22 @@ mod tests {
         assert!(value.get("result").is_some(), "{value}");
     }
 
+    fn test_session(name: &str) -> (Session, workspace::TestStateRootGuard) {
+        let base = std::env::temp_dir().join(format!(
+            "fleet-agent-session-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Session::new creates the installation identity; keep it out of HOME and the real state.
+        let guard = workspace::set_test_state_root(base);
+        (Session::new().unwrap(), guard)
+    }
+
     #[test]
     fn handshake_returns_identity_and_limits() {
-        let mut session = Session::new().unwrap();
+        let (mut session, _guard) = test_session("handshake");
         let response = reply(
             &mut session,
             r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#,
@@ -3303,7 +3316,7 @@ mod tests {
 
     #[test]
     fn method_before_handshake_is_refused() {
-        let mut session = Session::new().unwrap();
+        let (mut session, _guard) = test_session("method-before-handshake");
         let response = reply(
             &mut session,
             r#"{"jsonrpc":"2.0","id":3,"method":"workspace.status","params":{}}"#,
@@ -3313,7 +3326,7 @@ mod tests {
 
     #[test]
     fn policy_rpc_compiles_and_classifies_with_the_same_ast() {
-        let mut session = Session::new().unwrap();
+        let (mut session, _guard) = test_session("policy-rpc");
         init(&mut session);
         let compiled = call(
             &mut session,
@@ -3362,7 +3375,7 @@ mod tests {
 
     #[test]
     fn protocol_minor_mismatch_closes_before_mutation() {
-        let mut session = Session::new().unwrap();
+        let (mut session, _guard) = test_session("protocol-minor");
         match session.handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"session.initialize","params":{"protocol":{"major":1,"minor":0}}}"#,
         ) {
@@ -3376,7 +3389,7 @@ mod tests {
 
     #[test]
     fn version_mismatch_closes() {
-        let mut session = Session::new().unwrap();
+        let (mut session, _guard) = test_session("version-mismatch");
         match session.handle(r#"{"jsonrpc":"2.0","id":2,"method":"session.initialize","params":{"protocol":{"major":2}}}"#) {
             Action::Close(Some(response)) => {
                 let value: Value = serde_json::from_str(&response).unwrap();
@@ -3599,24 +3612,58 @@ mod tests {
                 "workspaceId":workspace_id,"root":root.to_string_lossy(),"adopt":true}}),
         );
         assert!(opened.get("result").is_some(), "{opened}");
+        let state_dir = state.join(workspace_id);
+        let current = workspace::current_root_identity(&root).unwrap();
+        let recorded = workspace::RootIdentity {
+            dev: current.dev + 1,
+            ino: current.ino,
+            birth_ns: None,
+        };
+        let state_file = state_dir.join("state.json");
+        let mut state_value: Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        state_value["rootIdentity"] = serde_json::to_value(recorded).unwrap();
+        fs::write(&state_file, state_value.to_string()).unwrap();
+        let digest = workspace::root_consent_digest(&state_dir, &root, Some(&recorded), &current);
         workspace::write_journal(
-            &state.join(workspace_id),
+            &state_dir,
             &json!({
                 "schema": 3,
                 "txnId": "the-journal",
                 "matcherDigest": empty_matcher(),
-                "phase": "planned"
+                "phase": "planned",
+                "rootIdentity": serde_json::to_value(recorded).unwrap()
             }),
         )
         .unwrap();
+        let state_before = fs::read(&state_file).unwrap();
+        let journal_before = fs::read(state_dir.join("journal.json")).unwrap();
 
+        // A valid consent digest is present so a moved comparison would rewrite state and journal
+        // before refusing; the wrong txnId must still be refused first.
         let wrong = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"wrong","method":"workspace.lease","params":{
                 "workspaceId":workspace_id,"operationId":"wrong","ttlMs":60000,
-                "recovery":true,"txnId":"not-the-journal"}}),
+                "recovery":true,"txnId":"not-the-journal",
+                "acceptRoot":{"consentDigest":digest}}}),
         );
         assert_eq!(wrong["error"]["code"], "INVALID_REQUEST", "{wrong}");
+        assert!(
+            workspace::claim_is_free(&state_dir.join("lease.lock")),
+            "a refused lease left the claim lock held"
+        );
+        assert_eq!(
+            fs::read(&state_file).unwrap(),
+            state_before,
+            "a refused lease rewrote state"
+        );
+        assert_eq!(
+            fs::read(state_dir.join("journal.json")).unwrap(),
+            journal_before,
+            "a refused lease rewrote the journal"
+        );
+
         let right = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"right","method":"workspace.lease","params":{
@@ -5032,7 +5079,7 @@ mod tests {
         )
         .unwrap();
         let mut output = Vec::new();
-        let mut session = Session::new().unwrap();
+        let (mut session, _guard) = test_session("run-loop");
         session.run(Cursor::new(request), &mut output).unwrap();
         let mut reader = Cursor::new(output);
         let first = frame::read_frame(&mut reader).unwrap().unwrap();

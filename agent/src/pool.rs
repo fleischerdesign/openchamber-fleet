@@ -581,6 +581,17 @@ impl PoolError {
 
 type PoolResult<T> = Result<T, PoolError>;
 
+/// Release a claim `flock` explicitly before its file description is closed. A forked child can
+/// inherit the same open file description, and `flock` locks belong to that description: closing
+/// only the parent's descriptor leaves the lock held until the child execs or exits.
+fn unlock_claim_lock(lock: &File) {
+    let _ = unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(lock), libc::LOCK_UN) };
+}
+
+fn release_claim_lock(lock: File) {
+    unlock_claim_lock(&lock);
+}
+
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct ClaimHandle {
@@ -606,9 +617,10 @@ impl Drop for ClaimHandle {
         for path in &self.meta_paths {
             let _ = fs::remove_file(path);
         }
-        // `lock` drops after this body: the lock is still held while metadata is removed, so the
-        // next owner cannot have its metadata deleted by us.
-        let _ = &self.lock;
+        // The lock is still held while metadata is removed, so the next owner cannot have its
+        // metadata deleted by us. Release it explicitly: a forked child may hold the same open
+        // file description, and closing only our descriptor would not release the `flock`.
+        unlock_claim_lock(&self.lock);
     }
 }
 
@@ -1025,7 +1037,7 @@ fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<Ca
         return Ok(CandidateLock::Skipped);
     };
     if !candidate_identity_matches(workspace, candidate) {
-        drop(file);
+        release_claim_lock(file);
         return Ok(CandidateLock::Skipped);
     }
     drop(registry);
@@ -1050,7 +1062,7 @@ fn lock_candidate(workspace: &Workspace, candidate: &Candidate) -> PoolResult<Ca
             false,
         )),
         Err(error) => {
-            drop(file);
+            release_claim_lock(file);
             Err(PoolError::from_message(error))
         }
     }
@@ -1665,7 +1677,7 @@ pub fn claim(
         }
         let (file, mut replica) = lock_for_consent(workspace, accept.replica_id)?;
         let result = reaccept_root(workspace, &mut replica, &accept.consent_digest);
-        drop(file);
+        release_claim_lock(file);
         result?;
     }
     if c0_stale && explicit_zero {
@@ -1738,7 +1750,7 @@ pub fn claim(
         };
         if id == 0 {
             if workspace::journal_exists(&replica.state) {
-                drop(file);
+                release_claim_lock(file);
                 if explicit_zero {
                     return Err(recovery_required_zero());
                 }
@@ -1751,7 +1763,7 @@ pub fn claim(
             // A candidate that failed to load may still hold a journal or unloadable authoritative
             // state. Retain it; only a never-committed materialization is wiped.
             if let Some(cause) = retained(&replica.state, &replica.root) {
-                drop(file);
+                release_claim_lock(file);
                 if request.prefer == Some(id) {
                     return Err(recovery_required_retained(workspace, id, &cause));
                 }
@@ -1762,11 +1774,11 @@ pub fn claim(
                 continue;
             }
             if let Err(error) = wipe_replica(workspace, &mut replica) {
-                drop(file);
+                release_claim_lock(file);
                 return Err(PoolError::from_message(error));
             }
         } else if let Err(error) = heal_derived(workspace, &mut replica) {
-            drop(file);
+            release_claim_lock(file);
             match error {
                 HealFailure::Retained(cause) => {
                     if request.prefer == Some(id) {
@@ -1791,7 +1803,7 @@ pub fn claim(
         }
         if let Some(target) = request.accept_root.as_ref().map(|accept| accept.replica_id) {
             if id != target {
-                drop(file);
+                release_claim_lock(file);
                 return Err(consent_target_busy(workspace, target));
             }
         }
@@ -1870,7 +1882,7 @@ pub fn claim(
         }
         if let Some(target) = request.accept_root.as_ref().map(|accept| accept.replica_id) {
             if id != target {
-                drop(file);
+                release_claim_lock(file);
                 return Err(consent_target_busy(workspace, target));
             }
         }
@@ -1944,7 +1956,7 @@ pub fn claim_replica_zero(
     let file = workspace::acquire_claim_lock(&lock_path).map_err(|_| busy_error(workspace))?;
     let journal = workspace::journal_exists(state);
     if journal && !allow_journal {
-        drop(file);
+        release_claim_lock(file);
         return Err(PoolError::new(
             "RECOVERY_REQUIRED",
             "workspace has an unfinished transaction",
@@ -1952,7 +1964,7 @@ pub fn claim_replica_zero(
         ));
     }
     if allow_journal && !journal {
-        drop(file);
+        release_claim_lock(file);
         return Err(PoolError::new(
             "RECOVERY_REQUIRED",
             "workspace is not in recovery",
@@ -2075,11 +2087,11 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             // root or its state may have been replaced while the lock was being taken.
             let root = workspace::replica_root(&workspace.root, id);
             if retained(&entry.path(), &root).is_some() {
-                drop(lock);
+                release_claim_lock(lock);
                 continue;
             }
             if eviction_hold(&entry.path(), &root).is_some() {
-                drop(lock);
+                release_claim_lock(lock);
                 continue;
             }
             let meta = read_meta(workspace, id);
@@ -2088,7 +2100,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                 .or_else(|| dir_mtime_ms(&entry.path()))
                 .unwrap_or(0);
             if now.saturating_sub(last_used) < idle_ms {
-                drop(lock);
+                release_claim_lock(lock);
                 continue;
             }
             let stamp = unique("trash");
@@ -2099,7 +2111,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                     Ok(()) => root_trash = Some(destination),
                     Err(error) => {
                         eprintln!("fleet-agent: could not evict replica {id} root: {error}");
-                        drop(lock);
+                        release_claim_lock(lock);
                         continue;
                     }
                 }
@@ -2124,7 +2136,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
                     }
                 }
             }
-            drop(lock);
+            release_claim_lock(lock);
         }
     }
     // Deletion stays outside the registry lock. The list was collected under the lock, so a

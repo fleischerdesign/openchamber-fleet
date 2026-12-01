@@ -469,8 +469,17 @@ mod tests {
         for mode in [0o4755, 0o2755, 0o1755] {
             match fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(mode)) {
                 Ok(()) => {
-                    special_mode = Some(mode);
-                    break;
+                    // Linux may accept the chmod but silently drop the requested bit. Only a bit
+                    // that survives on the object exercises the mask.
+                    let actual = fs::metadata(root.join("a.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o7000;
+                    if actual != 0 {
+                        special_mode = Some(actual);
+                        break;
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
                 Err(error) => panic!("setting mode {mode:o} failed: {error}"),

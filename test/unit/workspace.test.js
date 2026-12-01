@@ -50,15 +50,20 @@ describe('identity mode', () => {
     fs.chmodSync(path.join(source, 'private'), 0o700);
     fs.chmodSync(path.join(source, 'private', 'key'), 0o600);
     fs.chmodSync(path.join(source, 'plain'), 0o644);
-    // A sandbox may refuse setuid and setgid; sticky is enough to exercise the mask.
+    // A sandbox may refuse setuid and setgid, or accept the chmod and silently drop the bit.
+    // Sticky is enough to exercise the mask; only a bit that survives on disk counts.
     let specialMode = null;
     for (const mode of [0o4755, 0o2755, 0o1755]) {
       try {
         fs.chmodSync(path.join(source, 'exec'), mode);
-        specialMode = mode;
-        break;
       } catch (error) {
         if (error.code !== 'EPERM') throw error;
+        continue;
+      }
+      const actual = fs.statSync(path.join(source, 'exec')).mode & 0o7000;
+      if (actual !== 0) {
+        specialMode = actual;
+        break;
       }
     }
     assert.notEqual(specialMode, null, 'no special permission bit can be set here');

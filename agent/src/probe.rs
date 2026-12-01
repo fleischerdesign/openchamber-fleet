@@ -60,6 +60,9 @@ impl FsProbe {
     }
 }
 
+/// Keyed by `(dev, ino)`, not path: the answer belongs to the filesystem object, so a temporary
+/// root whose inode is reused later still gets the same answer. Tests that need folding semantics
+/// inject them through the thread-local override and never populate this process-wide cache.
 fn cache() -> &'static Mutex<HashMap<(u64, u64), FsProbe>> {
     static CACHE: OnceLock<Mutex<HashMap<(u64, u64), FsProbe>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
