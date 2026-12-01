@@ -142,6 +142,9 @@ struct Upload {
     result_path: String,
     /// Shared scratch lock held for the lifetime of a scratch transfer.
     _scratch_lock: Option<File>,
+    /// Shared claim lock held by a managed transfer until `stream.end` or failure. It keeps an
+    /// exclusive claim (sync, exec, recovery) out while the stream owns the replica path.
+    _claim_lock: Option<File>,
 }
 
 /// What a connection-held lock can do. A replica claim is the one sync/exec credential; a
@@ -2068,6 +2071,7 @@ impl Session {
                 overwrite: true,
                 result_path: String::new(),
                 _scratch_lock: None,
+                _claim_lock: None,
             },
         );
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
@@ -2108,6 +2112,7 @@ impl Session {
             Ok(registration) => registration == LiveRegistration::Scratch,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
+        let mut claim_lock = None;
         let scratch_lock = if scratch {
             match workspace::acquire_scratch_shared(&workspace.state) {
                 Ok(lock) => {
@@ -2117,7 +2122,17 @@ impl Session {
                 Err(error) => return Action::Reply(error_response(&request.id, &error)),
             }
         } else {
-            None
+            // A managed upload writes replica 0's root. A shared claim keeps a sync, exec or
+            // recovery out and is refused while one of them holds the replica.
+            match workspace::acquire_claim_shared(&workspace::claim_lock_path(&workspace.state, 0))
+            {
+                Ok(Some(lock)) => {
+                    claim_lock = Some(lock);
+                    None
+                }
+                Ok(None) => return replica_claimed(request, 0),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
         };
         let target = match workspace::safe_join(&workspace.root, path, true) {
             Ok(path) => path,
@@ -2166,6 +2181,7 @@ impl Session {
                 overwrite,
                 result_path: path.to_string(),
                 _scratch_lock: scratch_lock,
+                _claim_lock: claim_lock,
             },
         );
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
@@ -2209,6 +2225,20 @@ impl Session {
         let root = match self.replica_root(workspace, replica_id) {
             Ok(root) => root,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let claim_guard = if scratch {
+            None
+        } else {
+            // Hold the replica's shared claim until the producer has spooled the file. A sync or
+            // exec that holds the exclusive claim makes this read `WORKSPACE_BUSY`.
+            match workspace::acquire_claim_shared(&workspace::claim_lock_path(
+                &workspace.state,
+                replica_id,
+            )) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return replica_claimed(request, replica_id),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
         };
         let target = match workspace::safe_join(&root, path, false) {
             Ok(path) => path,
@@ -2290,10 +2320,11 @@ impl Session {
             },
         );
         thread::spawn(move || {
-            // Hold the shared scratch lock until the file is fully spooled; the reply has already
-            // been sent, but the producer is still reading from the root. The lock ends with
-            // spooling, not when the consumer drains the stream.
+            // Hold the shared scratch/claim lock until the file is fully spooled; the reply has
+            // already been sent, but the producer is still reading from the root. The lock ends
+            // with spooling, not when the consumer drains the stream.
             let _scratch_guard = scratch_guard;
+            let _claim_guard = claim_guard;
             let mut reader = BufReader::new(file);
             let mut chunk = [0u8; 65536];
             loop {
@@ -3048,6 +3079,8 @@ impl Session {
                 true,
             ));
         }
+        let mut repaired = 0usize;
+        let mut sweep_skipped: Vec<sync::SweepSkip> = Vec::new();
         if !claim_id.is_empty() {
             let held_journal = {
                 let _lock = match workspace::registry_lock() {
@@ -3098,8 +3131,14 @@ impl Session {
                 .unwrap_or((false, false, Policy::default()));
             if !synced {
                 if !ever_synced {
-                    if let Err(error) = sync::establish_for_exec(&mut replica, &claim_policy) {
-                        return Action::Reply(sync_error_response(&request.id, error));
+                    match sync::establish_for_exec(&mut replica, &claim_policy) {
+                        Ok(outcome) => {
+                            repaired = outcome.repaired;
+                            sweep_skipped = outcome.skipped;
+                        }
+                        Err(error) => {
+                            return Action::Reply(sync_error_response(&request.id, error))
+                        }
                     }
                     if let Some(binding) = self.claims.get_mut(&claim_id) {
                         // The invariant now holds; a later exec must verify only.
@@ -3113,9 +3152,12 @@ impl Session {
                         Ok(manifest) => manifest,
                         Err(error) => return Action::Reply(error_response(&request.id, &error)),
                     };
-                    if let Err(error) = sync::verify_and_repair_filtered(&mut replica, &filtered) {
-                        return Action::Reply(sync_error_response(&request.id, error));
-                    }
+                    repaired = match sync::verify_and_repair_filtered(&mut replica, &filtered) {
+                        Ok(repaired) => repaired,
+                        Err(error) => {
+                            return Action::Reply(sync_error_response(&request.id, error))
+                        }
+                    };
                 }
             }
         }
@@ -3170,16 +3212,18 @@ impl Session {
                         binding.synced = false;
                     }
                 }
-                Action::Reply(rpc::response(
-                    &request.id,
-                    json!({
-                        "jobId": job_id,
-                        "state": record.state,
-                        "stdoutStream": stdout_stream,
-                        "stderrStream": stderr_stream,
-                        "replicaId": replica.id,
-                    }),
-                ))
+                let mut response = json!({
+                    "jobId": job_id,
+                    "state": record.state,
+                    "stdoutStream": stdout_stream,
+                    "stderrStream": stderr_stream,
+                    "replicaId": replica.id,
+                    "repaired": repaired,
+                });
+                if !sweep_skipped.is_empty() {
+                    response["sweepSkipped"] = json!(sweep_skipped);
+                }
+                Action::Reply(rpc::response(&request.id, response))
             }
             Err(error) => Action::Reply(error_response(&request.id, &error)),
         }
@@ -3256,9 +3300,35 @@ impl Session {
             .get("replicaId")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let scratch = match self.live_registration(workspace) {
+            Ok(registration) => registration == LiveRegistration::Scratch,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let _scratch_guard = if scratch {
+            match workspace::acquire_scratch_shared(&workspace.state) {
+                Ok(lock) => Some(lock),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
+        } else {
+            None
+        };
         let root = match self.replica_root(workspace, replica_id) {
             Ok(root) => root,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let _claim_guard = if scratch {
+            None
+        } else {
+            // An artifact read is a read of the replica root: it holds the same shared claim as a
+            // transfer, so an exclusive claim refuses it instead of racing the tree.
+            match workspace::acquire_claim_shared(&workspace::claim_lock_path(
+                &workspace.state,
+                replica_id,
+            )) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return replica_claimed(request, replica_id),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
         };
         let target = match workspace::safe_join(&root, path, false) {
             Ok(path) => path,
@@ -3369,6 +3439,18 @@ fn unix_ms() -> u64 {
 
 fn usage_error(request: &Request, message: &str) -> Action {
     Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", message, false))
+}
+
+/// A transfer or artifact read found an exclusive claim on the replica. The controller may retry
+/// once the claim is released; the replica id is structured so it can pick or report the right one.
+fn replica_claimed(request: &Request, replica_id: u64) -> Action {
+    Action::Reply(rpc::error_data(
+        &request.id,
+        "WORKSPACE_BUSY",
+        &format!("replica {replica_id} is claimed"),
+        true,
+        json!({"replicaId": replica_id}),
+    ))
 }
 
 /// Refuse every field protocol 1.3 removed, including one nested under `policy`, and every key
@@ -3798,6 +3880,66 @@ mod tests {
         )
     }
 
+    fn commit_entries(
+        session: &mut Session,
+        workspace_id: &str,
+        claim_id: &str,
+        base_generation: u64,
+        entries: Value,
+        blobs: &[(String, Vec<u8>)],
+    ) -> (u64, String) {
+        let begin = call(
+            session,
+            json!({"jsonrpc":"2.0","id":"be","method":"sync.begin","params":{
+                "workspaceId":workspace_id,"claimId":claim_id,
+                "baseGeneration":base_generation,"policy":{"excludes":[]},
+                "matcherDigest":empty_matcher()}}),
+        );
+        let txn = begin["result"]["txnId"].as_str().unwrap().to_string();
+        assert_eq!(begin["result"]["mode"], "entries", "{begin}");
+        call(
+            session,
+            json!({"jsonrpc":"2.0","id":"ee","method":"sync.entries","params":{
+                "txnId":txn,"entries":entries}}),
+        );
+        let plan = call(
+            session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"sync.plan","params":{"txnId":txn}}),
+        );
+        let plan_digest = plan["result"]["planDigest"].as_str().unwrap().to_string();
+        for (digest, content) in blobs {
+            let put = call(
+                session,
+                json!({"jsonrpc":"2.0","id":"bu","method":"blob.put","params":{
+                    "txnId":txn,"digest":digest,"size":content.len()}}),
+            );
+            let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+            let mut frame_bytes = Vec::new();
+            frame_bytes.extend_from_slice(&stream.to_be_bytes());
+            frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+            frame_bytes.extend_from_slice(content);
+            assert!(session.handle_data(&frame_bytes).is_none());
+            call(
+                session,
+                json!({"jsonrpc":"2.0","id":"bs","method":"stream.end","params":{
+                    "streamId":stream}}),
+            );
+        }
+        let commit = call(
+            session,
+            json!({"jsonrpc":"2.0","id":"ce","method":"sync.commit","params":{
+                "txnId":txn,"claimId":claim_id,"planDigest":plan_digest}}),
+        );
+        assert!(commit.get("result").is_some(), "{commit}");
+        (
+            commit["result"]["generation"].as_u64().unwrap(),
+            commit["result"]["manifestDigest"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    }
+
     #[test]
     fn a_commit_records_advisory_growth_and_capacity() {
         let (root, state, _guard) = pool_workspace("growth");
@@ -4196,34 +4338,14 @@ mod tests {
             b"pool payload"
         );
 
-        // artifact.open resolves an optional replicaId in the derived replica.
+        // A derived replica's exclusive claim also refuses an artifact read.
         let artifact = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"art","method":"artifact.open","params":{
                 "workspaceId":"pool-wire","path":"src/app.txt","replicaId":1}}),
         );
-        assert_eq!(artifact["result"]["size"], 12, "{artifact}");
-        let artifact_stream = artifact["result"]["streamId"].as_u64().unwrap() as u32;
-        call(
-            &mut session,
-            json!({"jsonrpc":"2.0","id":"ac","method":"stream.credit","params":{
-                "streamId":artifact_stream,"bytes":4096}}),
-        );
-        let mut artifact_output = Vec::new();
-        for _ in 0..50 {
-            session.pump(&mut artifact_output).unwrap();
-            if session.out_streams.is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let artifact_frames = read_data_frames(&artifact_output);
-        assert_eq!(
-            artifact_frames
-                .get(&artifact_stream)
-                .map(|value| value.as_slice()),
-            Some(&b"pool payload"[..])
-        );
+        assert_eq!(artifact["error"]["code"], "WORKSPACE_BUSY", "{artifact}");
+        assert_eq!(artifact["error"]["data"]["replicaId"], 1, "{artifact}");
 
         // A claim-covered exec rejects a manifest that is not the replica's.
         let mismatch = call(
@@ -4269,6 +4391,35 @@ mod tests {
                 "claimId":second_id}}),
         );
         assert_eq!(released["result"]["released"], true, "{released}");
+
+        // With the claim released, the same artifact read resolves the replica and streams.
+        let artifact = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"art2","method":"artifact.open","params":{
+                "workspaceId":"pool-wire","path":"src/app.txt","replicaId":1}}),
+        );
+        assert_eq!(artifact["result"]["size"], 12, "{artifact}");
+        let artifact_stream = artifact["result"]["streamId"].as_u64().unwrap() as u32;
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ac","method":"stream.credit","params":{
+                "streamId":artifact_stream,"bytes":4096}}),
+        );
+        let mut artifact_output = Vec::new();
+        for _ in 0..50 {
+            session.pump(&mut artifact_output).unwrap();
+            if session.out_streams.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let artifact_frames = read_data_frames(&artifact_output);
+        assert_eq!(
+            artifact_frames
+                .get(&artifact_stream)
+                .map(|value| value.as_slice()),
+            Some(&b"pool payload"[..])
+        );
 
         // Entries mode for a digest the store does not have.
         let missing = format!("sha256:{}", "a".repeat(64));
@@ -5056,6 +5207,286 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_claim_refuses_transfers_and_artifact_reads() {
+        let (root, _state, _env) = pool_workspace("transfer-claim");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"transfer-claim","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        fs::write(root.join("data.txt"), b"payload").unwrap();
+        let claim_id = claim_replica_zero(&mut session, "transfer-claim");
+        let empty = format!("sha256:{}", sha256_hex(b""));
+
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"transfer-claim","path":"upload.txt","size":0,
+                "digest":empty,"overwrite":true}}),
+        );
+        assert_eq!(put["error"]["code"], "WORKSPACE_BUSY", "{put}");
+        assert_eq!(put["error"]["data"]["replicaId"], 0, "{put}");
+        let get = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":"transfer-claim","path":"data.txt"}}),
+        );
+        assert_eq!(get["error"]["code"], "WORKSPACE_BUSY", "{get}");
+        assert_eq!(get["error"]["data"]["replicaId"], 0, "{get}");
+        let artifact = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"artifact.open","params":{
+                "workspaceId":"transfer-claim","path":"data.txt"}}),
+        );
+        assert_eq!(artifact["error"]["code"], "WORKSPACE_BUSY", "{artifact}");
+        assert_eq!(artifact["error"]["data"]["replicaId"], 0, "{artifact}");
+        assert!(
+            fs::read_dir(&root).unwrap().flatten().all(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".fleet-upload-")
+            }),
+            "a refused upload created a temporary"
+        );
+
+        let released = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+        assert_eq!(released["result"]["released"], true, "{released}");
+
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p2","method":"transfer.put","params":{
+                "workspaceId":"transfer-claim","path":"upload.txt","size":0,
+                "digest":empty,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+        let end = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p3","method":"stream.end","params":{"streamId":stream}}),
+        );
+        assert!(end.get("result").is_some(), "{end}");
+        assert_eq!(fs::read(root.join("upload.txt")).unwrap(), b"");
+
+        for method in ["transfer.get", "artifact.open"] {
+            let opened = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"g2","method":method,"params":{
+                    "workspaceId":"transfer-claim","path":"data.txt"}}),
+            );
+            let stream = opened["result"]["streamId"].as_u64().unwrap() as u32;
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"gc","method":"stream.credit","params":{
+                    "streamId":stream,"bytes":4096}}),
+            );
+            let mut output = Vec::new();
+            for _ in 0..50 {
+                session.pump(&mut output).unwrap();
+                if session.out_streams.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let frames = read_data_frames(&output);
+            assert_eq!(
+                frames.get(&stream).map(|value| value.as_slice()),
+                Some(&b"payload"[..]),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_managed_transfer_get_holds_the_shared_claim_until_spooled() {
+        let (root, _state, _env) = pool_workspace("transfer-claim-hold");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"transfer-claim-hold","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        // Larger than the stream spool so the producer blocks and keeps the shared claim.
+        fs::write(root.join("large.bin"), vec![b'x'; exec::SPOOL_LIMIT + 1]).unwrap();
+        let get = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":"transfer-claim-hold","path":"large.bin"}}),
+        );
+        let stream = get["result"]["streamId"].as_u64().unwrap() as u32;
+
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"transfer-claim-hold","operationId":"racer","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                "maxReplicas":1}}),
+        );
+        assert_eq!(
+            claim["error"]["code"], "REPLICA_POOL_EXHAUSTED",
+            "a transfer's shared claim must make replica.claim fail: {claim}"
+        );
+
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"gc","method":"stream.credit","params":{
+                "streamId":stream,"bytes":64 * 1024 * 1024}}),
+        );
+        let mut output = Vec::new();
+        for _ in 0..4000 {
+            session.pump(&mut output).unwrap();
+            if session.out_streams.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(session.out_streams.is_empty(), "the stream did not drain");
+
+        let mut claimed = None;
+        for _ in 0..200 {
+            let attempt = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                    "workspaceId":"transfer-claim-hold","operationId":"after","excludes":[],
+                    "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                    "maxReplicas":1}}),
+            );
+            if attempt.get("result").is_some() {
+                claimed = Some(attempt);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let claimed = claimed.expect("the shared claim was not released after spooling");
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap();
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+    }
+
+    #[test]
+    fn a_managed_upload_holds_the_shared_claim_until_stream_end() {
+        let (root, _state, _env) = pool_workspace("upload-claim-hold");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"upload-claim-hold","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let content = b"payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"upload-claim-hold","path":"upload.txt","size":content.len(),
+                "digest":digest,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+        let mut frame_bytes = Vec::new();
+        frame_bytes.extend_from_slice(&stream.to_be_bytes());
+        frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+        frame_bytes.extend_from_slice(content);
+        assert!(session.handle_data(&frame_bytes).is_none());
+
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"upload-claim-hold","operationId":"racer","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                "maxReplicas":1}}),
+        );
+        assert_eq!(
+            claim["error"]["code"], "REPLICA_POOL_EXHAUSTED",
+            "an open upload's shared claim must make replica.claim fail: {claim}"
+        );
+
+        let end = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"stream.end","params":{"streamId":stream}}),
+        );
+        assert!(end.get("result").is_some(), "{end}");
+        let claimed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                "workspaceId":"upload-claim-hold","operationId":"after","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                "maxReplicas":1}}),
+        );
+        assert!(
+            claimed.get("result").is_some(),
+            "the shared claim was not released at stream.end: {claimed}"
+        );
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap().to_string();
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+    }
+
+    #[test]
+    fn workspace_remove_refuses_an_open_managed_upload() {
+        let (root, _state, _env) = pool_workspace("remove-upload");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"remove-upload","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let content = b"payload";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"remove-upload","path":"upload.txt","size":content.len(),
+                "digest":digest,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+
+        let busy = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"remove-upload","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(busy["error"]["code"], "WORKSPACE_BUSY", "{busy}");
+        assert!(
+            busy["error"]["data"]["holders"]
+                .as_array()
+                .is_some_and(|holders| !holders.is_empty()),
+            "{busy}"
+        );
+
+        let mut frame_bytes = Vec::new();
+        frame_bytes.extend_from_slice(&stream.to_be_bytes());
+        frame_bytes.extend_from_slice(&0u64.to_be_bytes());
+        frame_bytes.extend_from_slice(content);
+        assert!(session.handle_data(&frame_bytes).is_none());
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"pe","method":"stream.end","params":{"streamId":stream}}),
+        );
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"workspace.remove","params":{
+                "workspaceId":"remove-upload","root":root.to_string_lossy(),"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn exec_start_rejects_a_cached_scratch_object_registered_to_another_root() {
         let (root, state, _env) = pool_workspace("exec-reregister");
         let elsewhere = root.with_file_name("elsewhere");
@@ -5725,6 +6156,257 @@ mod tests {
             json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
         );
         assert_eq!(released["result"]["released"], true, "{released}");
+    }
+
+    #[test]
+    fn exec_start_reports_repair_and_sweep_skips() {
+        let (root, _state, _env) = pool_workspace("exec-report");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-report","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        let first_claim = claim_replica_zero(&mut session, "exec-report");
+        let (generation, manifest) = commit_file(
+            &mut session,
+            "exec-report",
+            &first_claim,
+            0,
+            "src/app.txt",
+            b"payload",
+        );
+        assert_eq!(generation, 1);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r1","method":"replica.release","params":{"claimId":first_claim}}),
+        );
+
+        // A fresh claim establishes the invariant at exec.start. Drift is repaired and counted.
+        fs::write(root.join("src/app.txt"), b"drifted").unwrap();
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                "workspaceId":"exec-report","operationId":"report","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+        let job = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x1","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,
+                "expectedManifestDigest":manifest,"argv":["true"]}}),
+        );
+        assert_eq!(job["result"]["repaired"], 1, "{job}");
+        let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &job_id);
+        assert_eq!(fs::read(root.join("src/app.txt")).unwrap(), b"payload");
+
+        // A later start under the same claim takes the verify-only branch and still reports
+        // repaired drift.
+        fs::write(root.join("src/app.txt"), b"drifted again").unwrap();
+        let repair = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x2","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,"argv":["true"]}}),
+        );
+        assert_eq!(repair["result"]["repaired"], 1, "{repair}");
+        let repair_id = repair["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &repair_id);
+
+        // A clean start under the same claim verifies without repairing.
+        let clean = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x3","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,"argv":["true"]}}),
+        );
+        assert_eq!(clean["result"]["repaired"], 0, "{clean}");
+        let clean_id = clean["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &clean_id);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+
+        // A retained path is passed through as sweepSkipped, and the establish branch still
+        // reports its repair count.
+        fs::write(root.join("src/app.txt"), b"drifted again").unwrap();
+        fs::create_dir_all(root.join("keep")).unwrap();
+        fs::write(root.join("keep/local.txt"), b"local").unwrap();
+        let matcher = crate::model::matcher_digest_for(&["keep/local.txt".to_string()]).unwrap();
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c3","method":"replica.claim","params":{
+                "workspaceId":"exec-report","operationId":"retained","excludes":["keep/local.txt"],
+                "matcherDigest":matcher,"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+        let job = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x3","method":"exec.start","params":{
+                "workspaceId":"exec-report","claimId":claim_id,
+                "expectedManifestDigest":manifest,"argv":["true"]}}),
+        );
+        assert_eq!(job["result"]["repaired"], 1, "{job}");
+        let skipped = job["result"]["sweepSkipped"].as_array().unwrap_or_else(|| {
+            panic!("sweepSkipped was not passed through: {job}");
+        });
+        assert!(
+            skipped
+                .iter()
+                .any(|entry| entry["path"] == "keep" && entry["reason"] == "content"),
+            "{job}"
+        );
+        let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &job_id);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r3","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+    }
+
+    #[test]
+    fn exec_start_counts_a_restored_empty_directory() {
+        let (root, _state, _env) = pool_workspace("exec-dir-report");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-dir-report","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+
+        let first_claim = claim_replica_zero(&mut session, "exec-dir-report");
+        let content = b"keep";
+        let digest = format!("sha256:{}", sha256_hex(content));
+        let entries = json!([
+            {"path":"empty","type":"dir","mode":"0755","size":0,"mtimeMs":0},
+            {"path":"keep.txt","type":"file","mode":"0644",
+             "size":content.len(),"mtimeMs":0,"digest":digest}
+        ]);
+        let (generation, manifest) = commit_entries(
+            &mut session,
+            "exec-dir-report",
+            &first_claim,
+            0,
+            entries,
+            &[(digest, content.to_vec())],
+        );
+        assert_eq!(generation, 1);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r1","method":"replica.release","params":{"claimId":first_claim}}),
+        );
+
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"exec-dir-report","operationId":"dir","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false}}),
+        );
+        let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+
+        // First start: the establish engine recreates the missing committed directory and counts
+        // it. A later start under the same claim takes the verify-only fast path and counts it
+        // there too.
+        for expected in [1, 1] {
+            fs::remove_dir(root.join("empty")).unwrap();
+            let job = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                    "workspaceId":"exec-dir-report","claimId":claim_id,
+                    "expectedManifestDigest":manifest,"argv":["true"]}}),
+            );
+            assert_eq!(job["result"]["repaired"], expected, "{job}");
+            let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+            wait_terminal(&mut session, &job_id);
+            assert!(
+                root.join("empty").is_dir(),
+                "the directory was not restored"
+            );
+        }
+
+        let clean = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x2","method":"exec.start","params":{
+                "workspaceId":"exec-dir-report","claimId":claim_id,"argv":["true"]}}),
+        );
+        assert_eq!(clean["result"]["repaired"], 0, "{clean}");
+        let clean_id = clean["result"]["jobId"].as_str().unwrap().to_string();
+        wait_terminal(&mut session, &clean_id);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r2","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+    }
+
+    #[test]
+    fn exec_start_counts_a_restored_transition_once() {
+        let (root, _state, _env) = pool_workspace("exec-transition-report");
+        fs::remove_dir_all(&root).unwrap();
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"exec-transition-report","root":root.to_string_lossy()}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        let first_claim = claim_replica_zero(&mut session, "exec-transition-report");
+        let (generation, manifest) = commit_file(
+            &mut session,
+            "exec-transition-report",
+            &first_claim,
+            0,
+            "target.txt",
+            b"payload",
+        );
+        assert_eq!(generation, 1);
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r1","method":"replica.release","params":{"claimId":first_claim}}),
+        );
+
+        // A trusted baseline plus an engine transition must count one restored path, not both the
+        // engine event and the drift repair that follows it.
+        for replacement in ["symlink", "directory"] {
+            if replacement == "symlink" {
+                fs::remove_file(root.join("target.txt")).unwrap();
+                std::os::unix::fs::symlink("elsewhere", root.join("target.txt")).unwrap();
+            } else {
+                fs::remove_file(root.join("target.txt")).unwrap();
+                fs::create_dir(root.join("target.txt")).unwrap();
+            }
+            let claim = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                    "workspaceId":"exec-transition-report","operationId":"transition","excludes":[],
+                    "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false}}),
+            );
+            let claim_id = claim["result"]["claimId"].as_str().unwrap().to_string();
+            let job = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                    "workspaceId":"exec-transition-report","claimId":claim_id,
+                    "expectedManifestDigest":manifest,"argv":["true"]}}),
+            );
+            assert_eq!(job["result"]["repaired"], 1, "{replacement}: {job}");
+            let job_id = job["result"]["jobId"].as_str().unwrap().to_string();
+            wait_terminal(&mut session, &job_id);
+            let metadata = fs::symlink_metadata(root.join("target.txt")).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"payload");
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"r2","method":"replica.release","params":{"claimId":claim_id}}),
+            );
+        }
     }
 
     #[test]

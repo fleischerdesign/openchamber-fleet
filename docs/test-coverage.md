@@ -128,6 +128,7 @@ not compatibility.
 | Name probe, `NAME_COLLISION`, exact `Foo`/`foo`, preview hint vs claim probe | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/v1/protocol.test.js` |
 | File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
 | Pure sweep deepest-first, replaced delete vs overwrite, retained directory, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
+| `.fleet-tmp-*` stays an ordinary name: foreign sweep in a created root, managed path survives, non-empty temp dir entered for a transition, adopted root needs the grant | INV-27 | `sync::tests::a_created_root_sweeps_a_stray_fleet_temporary_as_foreign`, `sync::tests::managed_fleet_temporary_names_are_ordinary_manifest_paths`, `sync::tests::a_temporary_directory_is_entered_for_a_directory_to_file_transition`, `sync::tests::an_adopted_root_needs_a_grant_for_a_foreign_fleet_temporary` |
 | Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/v1/invariant.test.js` |
 | Root identity mismatch and unrecorded root retention | INV-13 | `agent/src/sync.rs` tests, `agent/src/pool.rs` tests |
 | `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
@@ -166,7 +167,9 @@ not compatibility.
 | Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
 | Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
+| `exec.start` reports `repaired` as distinct paths (including a recreated empty directory and a transient engine+verify rewrite) and passes `sweepSkipped` through; later execs repair only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips`, `session::tests::exec_start_counts_a_restored_empty_directory`, `session::tests::exec_start_counts_a_restored_transition_once` |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
+| Managed transfers/artifacts hold the shared claim; an open upload blocks a claim until `stream.end` | XFR-09 | `session::tests::a_managed_claim_refuses_transfers_and_artifact_reads`, `session::tests::a_managed_transfer_get_holds_the_shared_claim_until_spooled`, `session::tests::a_managed_upload_holds_the_shared_claim_until_stream_end` |
 | Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/v1/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
 | Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/v1/clean-break.test.js` |
 | Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-20 | `test/v1/strategy-d.test.js`, `agent/src/sync.rs` tests |
@@ -176,6 +179,7 @@ not compatibility.
 | A transfer.get holds its shared scratch lock until the file is spooled | WS-27 | `session::tests::a_transfer_get_holds_the_scratch_lock_until_the_file_is_spooled` |
 | Optional workspace sizes with a shared walk budget | WS-28 | `admin::tests::size_walks_respect_the_entry_budget_and_do_not_follow_symlinks`, `test/unit/cli.test.js` |
 | Removal plan under the lock, size walk outside it | WS-29 | `admin::tests::remove_measures_deleted_bytes_outside_the_registry_lock` |
+| Removal guard treats a shared transfer/artifact holder as busy | WS-30 | `session::tests::workspace_remove_refuses_an_open_managed_upload` |
 | Plan metrics, exposed paths and byte-order top prefixes | SYNC-30 | `agent/src/sync.rs` `plan_metrics_*` tests |
 | Controller source report: special bits, special files, non-UTF-8 names, U+FFFD | SYNC-31 | `test/unit/workspace.test.js` |
 | Explicit replica eviction and CLI plan/apply | CTL-48, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
@@ -195,7 +199,7 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 265 passed.
+- `cd agent && nix develop .. -c cargo test`: 276 passed.
 - `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
   v0.12 binary).
 - With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.

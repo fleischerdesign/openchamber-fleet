@@ -196,7 +196,9 @@ workspace.open ──▶ replica.claim ──▶ sync.begin ──▶ plan/blob.
 ```
 
 The claim is held across sync and execution, so no second agent can enter the same replica. Another
-agent claims a different replica and runs the same flow concurrently.
+agent claims a different replica and runs the same flow concurrently. A managed transfer or
+artifact read takes the same claim file shared for its lifetime: an exclusive claim refuses it with
+`WORKSPACE_BUSY`, and a claim cannot start while the read holds it.
 
 ### Controller flow
 
@@ -228,7 +230,9 @@ agent claims a different replica and runs the same flow concurrently.
    `SYNC_REQUIRED` because the controller has no source at that point. The agent establishes the invariant (verify, repair, sweep) before an exec only while no invariant
    was established under that claim yet (`ever_synced`); after a commit, no-op or first exec, a
    later exec verifies/repairs without sweeping and keeps the previous command's output. Verify,
-   repair and capture filter the committed manifest by the claim's excludes. The `sync.begin` is
+   repair and capture filter the committed manifest by the claim's excludes. `exec.start` returns
+   the number of restored paths as `repaired` and any retained sweep paths as `sweepSkipped`. The
+   `sync.begin` is
    `verifyOnly:true` for the no-source
    path: a clean adopted tree may noop without a complete store, drift with a missing blob is
    `STORE_CORRUPT`, and a filtered manifest that was never published needs one full sync.
@@ -257,9 +261,11 @@ at handshake; there is no fallback to `workspace.lease`.
 - A read names a replica. `fleet_download`/`fleet_fetch` and the CLI resolve an explicit id, or the
   only replica; more than one is `REPLICA_REQUIRED` with the list. Job and run results carry
   `replicaId`. A pool read never gates on replica 0 being `READY`. The agent serves the replica's
-  live tree: one file is opened once and its transferred bytes are digest-verified, so a concurrent
-  apply or command can yield an old or new file (atomic rename, never torn) with no multi-file
-  snapshot across calls.
+  live tree under that replica's shared claim lock: one file is opened once and its transferred
+  bytes are digest-verified, while a concurrent exclusive claim is `WORKSPACE_BUSY` instead of
+  mutating the tree underneath the read. The read has no multi-file snapshot across calls.
+  `workspace.remove` probes the claim file exclusively, so an open managed transfer or read makes
+  removal `WORKSPACE_BUSY`.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob. Deletes are deepest-first, so an empty managed directory is removed;

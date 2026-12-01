@@ -78,7 +78,9 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 - `workspace.remove` defaults to a dry run and accepts an omitted root: a registered workspace
   supplies its stored root. It refuses `WORKSPACE_ROOT_CONFLICT` when `<root>.fleet`, its
   `replicas`/`trash` children, or `<state>/replicas` is a symlink or not a real directory;
-  `ROOT_MISMATCH`, `WORKSPACE_BUSY` with holders, and `RECOVERY_REQUIRED` with journal causes. Replica 0's tree survives for `adopted` and
+  `ROOT_MISMATCH`, `WORKSPACE_BUSY` with holders, and `RECOVERY_REQUIRED` with journal causes. The
+  busy guard probes each claim file exclusively, so a running managed transfer or artifact read
+  (shared holder) blocks removal too. Replica 0's tree survives for `adopted` and
   scratch, and is deleted for `created` only when its recorded identity still compares
   `Same`/`Renumbered`; otherwise it stays and the result names `unverifiable`, `replaced` or
   `missing`. A derived root is deleted only with loadable state and manifest at the expected
@@ -441,13 +443,16 @@ store.lock → .registry.lock → claim lock
 - A replica's claim lock (`lease.lock` for replica 0, `claim.lock` for a derived replica) and a
   scratch entry's `scratch.lock` never wait for a holder. Claim acquisition is `LOCK_EX | LOCK_NB`:
   a contended replica is skipped, never waited for. The bounded retry exists only to let a
-  momentary shared list probe pass; an exclusive holder fails immediately. Advisory release
-  metadata (`pool.json`/`meta.json`) is refreshed while the claim is still held and takes the
-  registry lock after it; a shared scratch holder likewise refreshes `lastUsedAt` under the
-  registry lock. Neither lock is a strict leaf: the registry lock may be held while a claim or
-  scratch lock is held. That cannot deadlock because no registry holder waits for either lock and
-  an exclusive claim acquisition never waits for a registry holder. The scratch lock is shared for
-  a job/transfer lifetime and exclusive non-blocking for remove and TTL.
+  momentary shared list probe pass; an exclusive holder fails immediately. A managed transfer or
+  artifact read holds that same claim file `LOCK_SH | LOCK_NB` for its lifetime: an exclusive claim
+  refuses it with `WORKSPACE_BUSY` and `data:{replicaId}`, and its shared lock makes a claim skip
+  the replica. Advisory release metadata (`pool.json`/`meta.json`) is refreshed while the claim is
+  still held and takes the registry lock after it; a shared scratch holder likewise refreshes
+  `lastUsedAt` under the registry lock. Neither lock is a strict leaf: the registry lock may be
+  held while a claim or scratch lock is held. That cannot deadlock because no registry holder
+  waits for either lock and an exclusive claim acquisition never waits for a registry holder. The
+  scratch lock is shared for a job/transfer lifetime and exclusive non-blocking for remove and
+  TTL.
 - An operation that stages paths (removal, eviction) takes the registry lock, renames the doomed
   paths, releases the registry lock, and only then deletes them. Size measurement of staged trees
   also happens outside the registry lock.

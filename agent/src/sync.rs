@@ -1,10 +1,13 @@
 //! Transactional one-way synchronization: begin → entries → plan → blobs → commit.
 //!
-//! The journal is the truth across crashes. A workspace with a journal is in `RECOVERY` and
-//! refuses claims until the transaction is completed or aborted. Protocol 1.3 has one managed
-//! sync contract: every transaction classifies ownership, enforces the grant and sweeps.
+//! The journal pins intent and identities; the disk supplies the evidence. A free journal is
+//! `STALE` (`RECOVERY` for replica 0), a held one is `SYNCING`. A claim settles a journal only
+//! where that is safe: replica 0 refuses with `RECOVERY_REQUIRED`, a derived replica discards one
+//! that never reached `applying` and resumes an `applying` one forward from the steps the disk
+//! shows completed. Resume never wipes the tree. Protocol 1.3 has one managed sync contract:
+//! every transaction classifies ownership, enforces the grant and sweeps.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -1293,15 +1296,24 @@ pub struct InvariantInput<'a> {
     pub mode: InvariantMode,
 }
 
+/// What one establish pass did. `repaired` counts drifted managed paths the engine restored plus
+/// the drift verification repaired; `skipped` reports retained or blocked sweep paths. A commit
+/// ignores the count; `exec.start` returns both to the controller.
+#[derive(Debug, Default)]
+pub struct InvariantOutcome {
+    pub repaired: usize,
+    pub skipped: Vec<SweepSkip>,
+}
+
 /// The one establish-invariant path: sweep, transitions, directories, writes, then verify.
 pub fn establish_invariant(
     replica: &mut Replica,
     input: InvariantInput<'_>,
-) -> Result<Vec<SweepSkip>, SyncError> {
+) -> Result<InvariantOutcome, SyncError> {
     match input.mode {
         InvariantMode::VerifyOnly => {
             let pre = capture_pre(replica, &[], input.transitions, input.ownership);
-            let skipped = run_engine(
+            let engine = run_engine(
                 replica,
                 input.desired,
                 &[],
@@ -1312,11 +1324,18 @@ pub fn establish_invariant(
                 &pre,
                 input.mtime_watermark,
             )?;
-            verify_and_repair_manifest(replica, input.desired)?;
-            Ok(skipped)
+            // A transition or a missing desired directory is applied by the engine before the
+            // drift pass sees it, and the trusted baseline can report the same path again after
+            // the engine rewrote it. Count restored paths, not engine events plus repairs.
+            let mut repaired = engine.applied;
+            repaired.extend(verify_and_repair_manifest(replica, input.desired)?);
+            Ok(InvariantOutcome {
+                repaired: repaired.len(),
+                skipped: engine.skipped,
+            })
         }
         InvariantMode::Commit => {
-            let skipped = run_engine(
+            let engine = run_engine(
                 replica,
                 input.desired,
                 input.changes,
@@ -1341,7 +1360,10 @@ pub fn establish_invariant(
                 input.mtime_watermark,
             )
             .map_err(SyncError::from)?;
-            Ok(skipped)
+            Ok(InvariantOutcome {
+                repaired: 0,
+                skipped: engine.skipped,
+            })
         }
     }
 }
@@ -1366,7 +1388,7 @@ fn finish(
         record.base_generation.saturating_add(1)
     };
     let mut mtime_watermark = mtime_watermark(replica);
-    let skipped = establish_invariant(
+    let outcome = establish_invariant(
         replica,
         InvariantInput {
             desired: &desired,
@@ -1411,7 +1433,11 @@ fn finish(
     replica.ownership = state.ownership;
     replica.policy = state.policy;
     replica.root_identity = state.root_identity;
-    Ok((generation, digest_of(&replica.manifest.entries), skipped))
+    Ok((
+        generation,
+        digest_of(&replica.manifest.entries),
+        outcome.skipped,
+    ))
 }
 
 /// Highest managed-file mtime the replica has published. A new write must stay above it so a
@@ -1499,7 +1525,7 @@ fn repair_drift(
 #[allow(dead_code)]
 pub fn verify_and_repair(replica: &mut Replica) -> Result<usize, SyncError> {
     let manifest = replica.manifest.clone();
-    verify_and_repair_manifest(replica, &manifest)
+    Ok(verify_and_repair_manifest(replica, &manifest)?.len())
 }
 
 /// Verify and repair a policy-filtered manifest. `exec.start` uses this so an excluded local file
@@ -1508,13 +1534,13 @@ pub fn verify_and_repair_filtered(
     replica: &mut Replica,
     manifest: &Manifest,
 ) -> Result<usize, SyncError> {
-    verify_and_repair_manifest(replica, manifest)
+    Ok(verify_and_repair_manifest(replica, manifest)?.len())
 }
 
 fn verify_and_repair_manifest(
     replica: &mut Replica,
     manifest: &Manifest,
-) -> Result<usize, SyncError> {
+) -> Result<BTreeSet<String>, SyncError> {
     check_root_identity(replica)?;
     let cache_path = replica.stat_file();
     let cache = stat::read(&cache_path);
@@ -1536,7 +1562,7 @@ fn verify_and_repair_manifest(
     };
     if drift.is_empty() {
         if trusted {
-            return Ok(0);
+            return Ok(BTreeSet::new());
         }
         let fresh = stat::capture(
             &replica.root,
@@ -1546,7 +1572,7 @@ fn verify_and_repair_manifest(
         )?;
         let _lock = workspace::registry_lock()?;
         stat::write(&cache_path, &fresh)?;
-        return Ok(0);
+        return Ok(BTreeSet::new());
     }
     let mut mtime_watermark = cache
         .as_ref()
@@ -1570,7 +1596,7 @@ fn verify_and_repair_manifest(
         let _lock = workspace::registry_lock()?;
         stat::write(&cache_path, &fresh)?;
     }
-    Ok(drift.len())
+    Ok(drift.into_iter().collect())
 }
 
 /// Verify, repair and sweep at a point of use with no planned manifest change.
@@ -1580,7 +1606,7 @@ pub fn establish_verify_only(
     ownership: &[OwnershipEntry],
     retained: &[RetainedEntry],
     desired: &Manifest,
-) -> Result<Vec<SweepSkip>, SyncError> {
+) -> Result<InvariantOutcome, SyncError> {
     let compiled = policy.compile()?;
     let transitions = derive_transitions(&replica.root, desired)?;
     let mut mtime_watermark = mtime_watermark(replica);
@@ -1628,7 +1654,7 @@ pub fn filtered_manifest(replica: &Replica, policy: &Policy) -> Result<Manifest,
 pub fn establish_for_exec(
     replica: &mut Replica,
     policy: &Policy,
-) -> Result<Vec<SweepSkip>, SyncError> {
+) -> Result<InvariantOutcome, SyncError> {
     let manifest = filtered_manifest(replica, policy)?;
     let compiled = policy.compile()?;
     let probe = probe::probe_root(&replica.root);
@@ -1934,6 +1960,15 @@ fn directory_check(
     Ok(())
 }
 
+/// What the apply engine changed. `applied` holds the desired directories it created and the
+/// transition paths it wrote, each path once; a commit ignores it, and verify-only unions it with
+/// the drift repair paths.
+#[derive(Debug, Default)]
+struct EngineOutcome {
+    applied: BTreeSet<String>,
+    skipped: Vec<SweepSkip>,
+}
+
 /// One engine for a commit apply, a verify-only repair and a finish repair.
 ///
 /// Order: the delete set (deepest first, children before parents), directories parents-first,
@@ -1951,7 +1986,7 @@ fn run_engine(
     retained: &[RetainedEntry],
     pre: &[PreState],
     mtime_watermark: &mut i64,
-) -> Result<Vec<SweepSkip>, SyncError> {
+) -> Result<EngineOutcome, SyncError> {
     let desired_map: BTreeMap<&str, &Entry> = desired
         .entries
         .iter()
@@ -2022,6 +2057,11 @@ fn run_engine(
             reason: entry.reason.clone(),
         })
         .collect();
+    let transition_paths: HashSet<&str> = transitions
+        .iter()
+        .map(|transition| transition.path.as_str())
+        .collect();
+    let mut applied: BTreeSet<String> = BTreeSet::new();
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(&replica.root).map_err(io_message)?.dev()
@@ -2192,6 +2232,7 @@ fn run_engine(
         match fs::symlink_metadata(&absolute) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 apply_directory(replica, entry).map_err(WriteFailure::into_sync_error)?;
+                applied.insert(entry.path.clone());
                 continue;
             }
             Err(error) => return Err(SyncError::from(io_message(error))),
@@ -2331,6 +2372,9 @@ fn run_engine(
         }
         if entry.is_symlink() {
             write_symlink(replica, entry).map_err(WriteFailure::into_sync_error)?;
+            if transition_paths.contains(path) {
+                applied.insert(path.to_string());
+            }
             continue;
         }
         let digest = entry
@@ -2345,13 +2389,16 @@ fn run_engine(
             mtime_watermark,
         )
         .map_err(WriteFailure::into_sync_error)?;
+        if transition_paths.contains(path) {
+            applied.insert(path.to_string());
+        }
         if !wrote {
             wrote = true;
             fault("mid-writes")?;
         }
     }
     skipped.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    Ok(skipped)
+    Ok(EngineOutcome { applied, skipped })
 }
 
 fn clone_or_copy(blob: &Path, destination: &mut File) -> Result<(), String> {
@@ -2978,6 +3025,212 @@ mod tests {
         let result2 = plan(&mut txn2, &replica).unwrap();
         assert!(result2.changes.is_empty());
         abort(&replica.state).unwrap();
+    }
+
+    #[test]
+    fn a_created_root_sweeps_a_stray_fleet_temporary_as_foreign() {
+        let (root, state, _guard) = temp_workspace("temps-created");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let dir = dir_entry("d", "0755");
+        let (app, app_digest) = file_entry("d/app.txt", "hello\n");
+        put_blob(&replica, &app_digest, b"hello\n").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "temps-1", "lease").unwrap();
+        add_entries(&mut txn, vec![dir.clone(), app.clone()], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+
+        fs::write(root.join("d/.fleet-tmp-stray"), b"stray").unwrap();
+        fs::write(root.join(".fleet-tmp-root"), b"stray").unwrap();
+        let outcome = establish_for_exec(&mut replica, &policy).unwrap();
+        assert_eq!(outcome.repaired, 0);
+        assert_eq!(outcome.skipped, Vec::<SweepSkip>::new());
+        assert!(!root.join("d/.fleet-tmp-stray").exists());
+        assert!(!root.join(".fleet-tmp-root").exists());
+
+        // The next commit with a change sweeps a fresh stray the same ordinary way.
+        fs::write(root.join("d/.fleet-tmp-stray"), b"stray").unwrap();
+        let (second, second_digest) = file_entry("d/second.txt", "two\n");
+        put_blob(&replica, &second_digest, b"two\n").unwrap();
+        let mut txn = begin_sweep(&replica, policy.clone(), 1, "temps-2", "lease").unwrap();
+        add_entries(&mut txn, vec![dir, app, second], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let (generation, _, skipped) =
+            commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(skipped, Vec::<SweepSkip>::new());
+        assert!(!root.join("d/.fleet-tmp-stray").exists());
+    }
+
+    #[test]
+    fn managed_fleet_temporary_names_are_ordinary_manifest_paths() {
+        let (root, state, _guard) = temp_workspace("temps-managed");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let dir = dir_entry("d", "0755");
+        let (app, app_digest) = file_entry("d/app.txt", "hello\n");
+        let (notes, notes_digest) = file_entry(".fleet-tmp-notes", "managed notes\n");
+        let temp_dir = dir_entry(".fleet-tmp-dir", "0755");
+        let (kept, kept_digest) = file_entry(".fleet-tmp-dir/keep.txt", "keep\n");
+        for (digest, content) in [
+            (&app_digest, &b"hello\n"[..]),
+            (&notes_digest, &b"managed notes\n"[..]),
+            (&kept_digest, &b"keep\n"[..]),
+        ] {
+            put_blob(&replica, digest, content).unwrap();
+        }
+        let entries = vec![
+            dir.clone(),
+            app.clone(),
+            notes.clone(),
+            temp_dir.clone(),
+            kept,
+        ];
+        let mut txn = begin_sweep(&replica, policy.clone(), 0, "temps-managed-1", "lease").unwrap();
+        add_entries(&mut txn, entries.clone(), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+
+        let outcome = establish_for_exec(&mut replica, &policy).unwrap();
+        assert_eq!(outcome.repaired, 0);
+        assert_eq!(outcome.skipped, Vec::<SweepSkip>::new());
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-notes")).unwrap(),
+            b"managed notes\n"
+        );
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-dir/keep.txt")).unwrap(),
+            b"keep\n"
+        );
+
+        let (second, second_digest) = file_entry("d/second.txt", "two\n");
+        put_blob(&replica, &second_digest, b"two\n").unwrap();
+        let mut txn = begin_sweep(&replica, policy, 1, "temps-managed-2", "lease").unwrap();
+        add_entries(
+            &mut txn,
+            entries.into_iter().chain(std::iter::once(second)).collect(),
+            &replica,
+        )
+        .unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let (generation, _, skipped) =
+            commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(skipped, Vec::<SweepSkip>::new());
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-notes")).unwrap(),
+            b"managed notes\n"
+        );
+        assert_eq!(
+            fs::read(root.join(".fleet-tmp-dir/keep.txt")).unwrap(),
+            b"keep\n"
+        );
+    }
+
+    #[test]
+    fn a_temporary_directory_is_entered_for_a_directory_to_file_transition() {
+        let (root, state, _guard) = temp_workspace("temps-transition");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+        let dir = dir_entry("x", "0755");
+        let (app, app_digest) = file_entry("x/app.txt", "old\n");
+        put_blob(&replica, &app_digest, b"old\n").unwrap();
+        let mut txn =
+            begin_sweep(&replica, policy.clone(), 0, "temps-transition-1", "lease").unwrap();
+        add_entries(&mut txn, vec![dir, app], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+
+        fs::create_dir_all(root.join("x/.fleet-tmp-d")).unwrap();
+        fs::write(root.join("x/.fleet-tmp-d/f"), b"foreign\n").unwrap();
+        let (replacement, replacement_digest) = file_entry("x", "now a file\n");
+        put_blob(&replica, &replacement_digest, b"now a file\n").unwrap();
+        let mut txn =
+            begin_sweep(&replica, policy.clone(), 1, "temps-transition-2", "lease").unwrap();
+        add_entries(&mut txn, vec![replacement], &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        let (generation, _, skipped) =
+            commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(skipped, Vec::<SweepSkip>::new());
+        assert_eq!(
+            fs::read(root.join("x")).unwrap(),
+            b"now a file\n",
+            "the directory-to-file transition did not complete"
+        );
+        assert!(!root.join("x/.fleet-tmp-d").exists());
+    }
+
+    #[test]
+    fn an_adopted_root_needs_a_grant_for_a_foreign_fleet_temporary() {
+        let (root, state, _guard) = temp_workspace("adopted-tmp");
+        let mut replica = adopted_replica(&root, &state, &[("dir/app.txt", "keep\n")]);
+        let (_, digest) = file_entry("dir/app.txt", "keep\n");
+        put_blob(&replica, &digest, b"keep\n").unwrap();
+        let policy = managed_policy();
+        let leftover = root.join("dir/.fleet-tmp-user");
+        fs::write(&leftover, b"user").unwrap();
+
+        let desired = replica.manifest.clone();
+        let scan = scan_now(&replica, &desired, &policy);
+        let entry = scan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "dir/.fleet-tmp-user")
+            .expect("the temporary is an ordinary foreign delete");
+        assert_eq!(entry.action, "delete");
+        assert!(scan.required);
+
+        // The point-of-use establish path must not delete a foreign path without a grant.
+        let error = establish_for_exec(&mut replica, &policy).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+        assert!(leftover.exists(), "the foreign temporary was deleted");
+
+        // A commit without the grant is refused and leaves the file.
+        let mut txn = begin_sweep(
+            &replica,
+            policy.clone(),
+            replica.generation,
+            "adopted-tmp-1",
+            "claim",
+        )
+        .unwrap();
+        add_entries(&mut txn, replica.manifest.entries.clone(), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        assert!(planned.ownership_required);
+        let error = commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap_err();
+        assert_eq!(error.code, "OWNERSHIP_REQUIRED");
+        assert!(leftover.exists(), "the refused commit deleted the file");
+        abort(&replica.state).unwrap();
+
+        // With the grant the delete is applied and does not change the generation or manifest.
+        let before_generation = replica.generation;
+        let before_digest = replica.manifest.digest.clone();
+        let scan = scan_now(&replica, &replica.manifest.clone(), &policy);
+        let grant = grant_for(&scan, &policy);
+        let mut txn = begin_sweep(
+            &replica,
+            policy.clone(),
+            before_generation,
+            "adopted-tmp-2",
+            "claim",
+        )
+        .unwrap();
+        add_entries(&mut txn, replica.manifest.entries.clone(), &replica).unwrap();
+        let planned = plan(&mut txn, &replica).unwrap();
+        commit(&mut txn, &mut replica, &planned.plan_digest, Some(&grant)).unwrap();
+        assert!(!leftover.exists(), "the granted delete was not applied");
+        assert_eq!(replica.generation, before_generation);
+        assert_eq!(replica.manifest.digest, before_digest);
+
+        // The durable grant also covers the point-of-use establish path.
+        fs::write(&leftover, b"again").unwrap();
+        let outcome = establish_for_exec(&mut replica, &policy).unwrap();
+        assert!(
+            !leftover.exists(),
+            "a durable grant did not cover the establish sweep"
+        );
+        assert_eq!(outcome.repaired, 0);
     }
 
     #[test]

@@ -81,6 +81,7 @@ export type {
   RecoveryInfo,
   ReplicaInfo,
   ReplicaPoolInfo,
+  StartExecResult,
   StoreGcResult,
   SyncOptions,
   SyncPolicy,

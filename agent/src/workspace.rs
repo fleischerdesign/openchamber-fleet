@@ -342,14 +342,6 @@ impl Replica {
         self.state.join("claim.json")
     }
 
-    pub fn meta_file(&self) -> PathBuf {
-        if self.id == 0 {
-            self.state.join("pool-meta.json")
-        } else {
-            self.state.join("meta.json")
-        }
-    }
-
     /// Load a committed snapshot. A derived replica without `state.json` is a fresh, empty
     /// replica: generation 0 and the empty manifest.
     pub fn load(
@@ -515,6 +507,14 @@ pub fn replica_state(state: &Path, id: u64) -> PathBuf {
     state.join(REPLICA_STATE_DIR).join(id.to_string())
 }
 
+/// One replica's claim file from the workspace-level state directory: replica 0 uses
+/// `<state>/lease.lock`, a derived replica `<state>/replicas/<id>/claim.lock`. The name is shared
+/// by exclusive claims, the read-only probe and the shared transfer/artifact guard. A `Replica`
+/// already carries its own state directory and uses `Replica::claim_lock` instead.
+pub fn claim_lock_path(state: &Path, id: u64) -> PathBuf {
+    replica_state(state, id).join(if id == 0 { "lease.lock" } else { "claim.lock" })
+}
+
 /// Whether a journal file exists. A journal alone does not mean RECOVERY (see `recovery_for`).
 pub fn journal_exists(state: &Path) -> bool {
     state.join("journal.json").exists()
@@ -567,6 +567,29 @@ pub fn claim_is_free(lock: &Path) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Whether an existing claim file is held by any holder, exclusive or shared. A missing file is
+/// free; the probe never creates it. Used by the admin removal guard, where a running managed
+/// transfer or artifact read holds the file shared and must block removal. Pool selection keeps
+/// the non-blocking shared probe in `claim_is_free`.
+pub fn claim_is_held(lock: &Path) -> bool {
+    if !lock.exists() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock) else {
+        // A file we cannot open is not safe to delete under; report it as held.
+        return true;
+    };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        true
     }
 }
 
@@ -2002,6 +2025,38 @@ pub fn acquire_claim_lock(lock_path: &Path) -> Result<File, String> {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     Err("claim is held".into())
+}
+
+/// Take a shared claim lock for a transfer or artifact read. A shared holder excludes an exclusive
+/// claim (sync, exec, recovery) and is excluded by one; `None` means an exclusive holder exists.
+/// The lock belongs to the file description and is held until it is dropped.
+///
+/// This never creates a state directory: a missing parent means the replica is not registered, so
+/// the caller's registration check must run first.
+pub fn acquire_claim_shared(lock_path: &Path) -> Result<Option<File>, String> {
+    let Some(parent) = lock_path.parent() else {
+        return Ok(None);
+    };
+    if !parent.is_dir() {
+        return Ok(None);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(io_message)?;
+    let _ = set_mode(lock_path, 0o600);
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if result == 0 {
+        return Ok(Some(file));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(io_message(error))
+    }
 }
 
 pub fn write_json_atomic<T: Serialize>(file: &Path, value: &T) -> Result<(), String> {

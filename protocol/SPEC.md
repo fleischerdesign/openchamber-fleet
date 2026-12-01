@@ -285,6 +285,14 @@ never created as an empty fallback. When every existing replica is held the erro
 
 - The claim is `flock(LOCK_EX | LOCK_NB)` on the replica's claim file, bound to the connection. A
   contended replica is skipped; the agent never waits for another agent's sync or run.
+- The same claim file has a shared mode. A managed `transfer.put` on replica 0, and a
+  `transfer.get` or `artifact.open` on a resolved replica, takes `flock(LOCK_SH | LOCK_NB)` for the
+  operation's lifetime (an upload holds it until `stream.end` or failure; a read until its producer
+  has spooled the file). While an exclusive claim is held the operation is `WORKSPACE_BUSY` with
+  `data:{replicaId}`; while a transfer or artifact read holds the shared lock, a claim cannot take
+  that replica and selection moves on. The `workspace.remove` guard probes the same file
+  exclusively, so a shared transfer or artifact holder also makes removal `WORKSPACE_BUSY`. A
+  scratch transfer keeps the shared `scratch.lock` instead.
 - A claim covers sync and execution together. `replica.release {claimId}` is idempotent
   (`{released:false}` when unknown). Connection close and `session.shutdown` release every claim.
   Release is refused as `WORKSPACE_BUSY` while that claim owns a transaction or a running job.
@@ -488,7 +496,8 @@ refuses with:
 - `PLAN_STALE` when `expectUnknown` is true but a registration for the id exists;
 - `ROOT_MISMATCH` when an explicit root does not name the stored root;
 - `WORKSPACE_BUSY` with `data:{holders:[{replicaId,lock,claim?}]}` when replica 0's `lease.lock`
-  or any derived `claim.lock` is held;
+  or any derived `claim.lock` is held, including shared by a running managed transfer or artifact
+  read; the guard probes the lock exclusively, never with the read-only shared probe;
 - `RECOVERY_REQUIRED` with `data:{cause:[{replicaId,state,root}]}` when replica 0 or a derived
   replica has a journal; move the journal and state directory aside deliberately per §7.7.
 
@@ -1152,7 +1161,9 @@ Before returning `noop` from `sync.begin`, and at `exec.start` under a claim (un
 committed under that claim), the agent lstats every managed path and compares it with `stat.json`.
 A mismatch is drift: the path is repaired from the store as the apply engine does. A missing blob
 for a referenced entry is `BLOB_MISSING` (or `STORE_CORRUPT`), never silently accepted. A missing
-managed path is recorded as missing. A missing or stale baseline is compared against the committed
+managed path is recorded as missing. The `exec.start` response reports the number of restored paths
+as `repaired` and any retained or failed sweep paths as `sweepSkipped`. A missing or stale baseline
+is compared against the committed
 manifest (missing paths, types, sizes, modes and link targets) and every regular file is hashed
 against its entry digest; real drift is repaired from the store, and only then is a new baseline
 written. The normal trusted baseline never hashes and detects changes via ino/size/mtime/ctime.
@@ -1164,8 +1175,14 @@ pay twice.
 ## 8. Execution
 
 `exec.start {workspaceId, claimId, expectedManifestDigest?, expectedGeneration?, argv,
-cwd?, env?, timeoutMs?, output?}`
+cwd?, env?, timeoutMs?, output?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
+repaired, sweepSkipped?}`.
 
+- `repaired` is the number of distinct drifted managed paths restored by the verify/establish pass
+  at this start; each path is counted once even when the engine transitioned it and the drift pass
+  then rewrote it from the trusted baseline. A desired directory the apply engine recreated counts
+  once. It is always present and `0` when the replica was clean. `sweepSkipped` is present only
+  when non-empty and reports the same retained or failed sweep entries as `sync.commit`.
 - `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
 - With `claimId`, the agent requires the claim, no journal, a manifest matching
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
@@ -1220,14 +1237,16 @@ outside the workspace. The controller verifies the digest itself.
 `stream.end` verifies size and digest, fsyncs the temporary file and publishes it atomically.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
 `transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
-special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. Both methods require a live
-registration for the id whose recorded root matches the cached workspace root, checked before any
-path, lock or `.fleet-upload-*` temporary is touched: a removed entry or a registration naming
+special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. All three methods require a
+live registration for the id whose recorded root matches the cached workspace root, checked before
+any path, lock or `.fleet-upload-*` temporary is touched: a removed entry or a registration naming
 another root is `WORKSPACE_UNMANAGED`, and an unreadable managed state is `STORE_CORRUPT`. A cached
-workspace object is never proof. Transfer takes no claim, so a registered managed replica is
-served as before; the check only proves that the cached object still names the live entry. The
-controller decides which root is scratch; the agent enforces the root boundary, not a scratch
-identity.
+workspace object is never proof. A managed transfer or artifact read then takes the replica's shared
+claim lock (`LOCK_SH | LOCK_NB`) for the operation's lifetime: an exclusive claim makes it
+`WORKSPACE_BUSY` with `data:{replicaId}` before any path is read or temporary created, and a claim
+cannot be acquired while it holds the lock. A scratch transfer keeps the existing shared
+`scratch.lock` for that lifetime. The controller decides which root is scratch; the agent enforces
+the root boundary, not a scratch identity.
 
 ## 10. Errors
 

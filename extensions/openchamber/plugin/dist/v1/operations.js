@@ -1001,6 +1001,8 @@ export async function startExecCommand(client, options) {
         return {
             jobId: start.jobId,
             ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),
+            repaired: start.repaired ?? 0,
+            ...(start.sweepSkipped === undefined ? {} : { sweepSkipped: start.sweepSkipped }),
             result,
             async cancel(graceMs = 2000) {
                 await client.request('exec.cancel', { jobId: start.jobId, graceMs });

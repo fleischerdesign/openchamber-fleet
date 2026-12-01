@@ -429,11 +429,13 @@ fn holder_json(state_dir: &Path, id: u64) -> Value {
 
 fn claims_held(state_dir: &Path, ids: &[u64]) -> Vec<Value> {
     let mut holders = Vec::new();
-    if !workspace::claim_is_free(&state_dir.join("lease.lock")) {
+    // The admin guard uses the exclusive probe: a running managed transfer or artifact read
+    // holds the claim file shared and must block removal. Pool selection keeps `claim_is_free`.
+    if workspace::claim_is_held(&state_dir.join("lease.lock")) {
         holders.push(holder_json(state_dir, 0));
     }
     for id in ids {
-        if !workspace::claim_is_free(&workspace::replica_state(state_dir, *id).join("claim.lock")) {
+        if workspace::claim_is_held(&workspace::replica_state(state_dir, *id).join("claim.lock")) {
             holders.push(holder_json(state_dir, *id));
         }
     }
