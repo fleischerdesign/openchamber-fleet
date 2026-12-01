@@ -542,7 +542,7 @@ describe('supervisor replica-capacity admission', () => {
     const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
     const ids = Array.from({ length: 4 }, (_, index) => `job-${index.toString(16).padStart(24, '0')}`);
     for (const jobId of ids) {
-      store.createRequest(request(jobId, { workspace: 'a', maxReplicas: 2, requestedAt: Date.now() }));
+      store.createRequest(request(jobId, { workspace: 'a', maxReplicas: 2 }));
     }
     await core.tick();
     await settle();
@@ -565,15 +565,67 @@ describe('supervisor replica-capacity admission', () => {
     store.ensure();
     const { calls, pendings, executor } = capacityExecutor();
     const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
-    store.createRequest(request('job-100000000000000000000000', { workspace: 'a', maxReplicas: 1, requestedAt: Date.now() }));
-    store.createRequest(request('job-200000000000000000000000', { workspace: 'a', maxReplicas: 1, requestedAt: Date.now() }));
-    store.createRequest(request('job-300000000000000000000000', { workspace: 'b', maxReplicas: 1, requestedAt: Date.now() }));
+    store.createRequest(request('job-100000000000000000000000', { workspace: 'a', maxReplicas: 1 }));
+    store.createRequest(request('job-200000000000000000000000', { workspace: 'a', maxReplicas: 1 }));
+    store.createRequest(request('job-300000000000000000000000', { workspace: 'b', maxReplicas: 1 }));
     await core.tick();
     await settle();
     assert.equal(calls.connect, 2);
     assert.deepEqual([...calls.started].sort(), ['a', 'b']);
     for (const pending of pendings) pending.resolve(success('remote-x'));
     await settle();
+  });
+
+  test('a job queued behind the global cap keeps a fresh admission window', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    let now = 1_000_000;
+    const { calls, pendings, executor } = capacityExecutor();
+    const core = new SupervisorCore({
+      store,
+      instance: 'inst',
+      startedAt: 1,
+      version: 'test',
+      executor,
+      now: () => now,
+      maxActive: 2,
+    });
+    const first = 'job-710000000000000000000000';
+    const second = 'job-720000000000000000000000';
+    const blockedFirst = 'job-730000000000000000000000';
+    const blockedSecond = 'job-740000000000000000000000';
+    store.createRequest(request(first, { workspace: 'a', maxReplicas: 2, requestedAt: now }));
+    store.createRequest(request(second, { workspace: 'c', maxReplicas: 2, requestedAt: now }));
+    store.createRequest(request(blockedFirst, { workspace: 'b', maxReplicas: 1, requestedAt: now }));
+    store.createRequest(request(blockedSecond, { workspace: 'b', maxReplicas: 1, requestedAt: now }));
+    await core.tick();
+    await settle();
+    assert.equal(calls.start, 2, 'the global cap holds both b jobs');
+    assert.equal(store.readJob(blockedFirst).state, 'queued');
+    assert.equal(store.readJob(blockedSecond).state, 'queued');
+
+    // Well past the admission window, but neither b job has been attempted yet.
+    now += 10 * 60 * 1000 + 1_000;
+    pendings[0].resolve(success('remote-a'));
+    await settle();
+    assert.equal(calls.start, 3, 'the first b job starts in the freed slot');
+    assert.equal(store.readJob(blockedFirst).state, 'running');
+
+    pendings[1].resolve(success('remote-c'));
+    await settle();
+    const waiting = store.readJob(blockedSecond);
+    assert.equal(waiting.state, 'queued', 'a queued b job must not inherit the request age');
+    assert.equal(waiting.waiting.reason, 'replica-capacity');
+    assert.equal(waiting.waiting.since, now);
+
+    pendings[2].resolve(success('remote-b'));
+    await settle();
+    assert.equal(calls.start, 4, 'the second b job starts once the key frees');
+    assert.equal(store.readJob(blockedSecond).state, 'running');
+
+    pendings[3].resolve(success('remote-b2'));
+    await settle();
+    assert.equal(store.readJob(blockedSecond).state, 'succeeded');
   });
 
   test('a reason change from pool exhaustion to capacity does not restart the window', async () => {

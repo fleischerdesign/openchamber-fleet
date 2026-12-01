@@ -2290,8 +2290,9 @@ impl Session {
             },
         );
         thread::spawn(move || {
-            // Hold the shared scratch lock until the last bytes are spooled; the reply has already
-            // been sent, but the transfer is still using the root.
+            // Hold the shared scratch lock until the file is fully spooled; the reply has already
+            // been sent, but the producer is still reading from the root. The lock ends with
+            // spooling, not when the consumer drains the stream.
             let _scratch_guard = scratch_guard;
             let mut reader = BufReader::new(file);
             let mut chunk = [0u8; 65536];
@@ -4964,7 +4965,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transfer_get_holds_the_scratch_lock_until_the_stream_ends() {
+    fn a_transfer_get_holds_the_scratch_lock_until_the_file_is_spooled() {
         let (base_root, state, _env) = pool_workspace("scratch-get-lock");
         let root = base_root.with_file_name("scratch-get-lock");
         let mut session = Session::new().unwrap();
@@ -5027,7 +5028,7 @@ mod tests {
         }
         assert!(
             ready,
-            "the scratch lock was not released after the stream ended"
+            "the scratch lock was not released after the file was spooled"
         );
 
         let removed = call(

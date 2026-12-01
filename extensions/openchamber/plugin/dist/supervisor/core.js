@@ -315,10 +315,11 @@ export class SupervisorCore {
         }
         const now = this.now();
         // A reason change must not restart the wait: use the earliest recorded start, whether it came
-        // from an exhaustion retry or the first start attempt.
+        // from an exhaustion retry or the first start attempt. A job that has never been attempted
+        // starts here: time queued behind the global process cap is not admission waiting.
         const since = record.waiting?.since
             ?? this.firstAttemptAt.get(record.jobId)
-            ?? request.requestedAt;
+            ?? now;
         const expiresAt = request.pinExpiresAt;
         const expired = expiresAt !== undefined
             ? now >= expiresAt - 3_600_000

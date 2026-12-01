@@ -173,7 +173,7 @@ not compatibility.
 | Scratch TTL, origin/identity ownership, scratch lock, legacy adoption, statvfs preflight | WS-27 | `session::tests::scratch_ttl_sweeps_created_roots_but_keeps_adopted_roots`, `session::tests::a_running_scratch_job_blocks_removal_and_keeps_its_entry`, `test/unit/operations.test.js` |
 | Scratch TTL never selects a directory with managed markers; adoption/reopen removes a stale marker | WS-27 | `workspace::tests::scratch_ttl_skips_directories_with_managed_markers`, `workspace::tests::a_managed_open_removes_a_stale_scratch_marker_once_state_is_durable` |
 | Crashed `.remove-*` state and its root trash are collected by the next scratch open | WS-27 | `workspace::tests::an_unmanaged_open_collects_crashed_remove_leftovers` |
-| A transfer.get holds its shared scratch lock until the stream ends | WS-27 | `session::tests::a_transfer_get_holds_the_scratch_lock_until_the_stream_ends` |
+| A transfer.get holds its shared scratch lock until the file is spooled | WS-27 | `session::tests::a_transfer_get_holds_the_scratch_lock_until_the_file_is_spooled` |
 | Optional workspace sizes with a shared walk budget | WS-28 | `admin::tests::size_walks_respect_the_entry_budget_and_do_not_follow_symlinks`, `test/unit/cli.test.js` |
 | Removal plan under the lock, size walk outside it | WS-29 | `admin::tests::remove_measures_deleted_bytes_outside_the_registry_lock` |
 | Plan metrics, exposed paths and byte-order top prefixes | SYNC-30 | `agent/src/sync.rs` `plan_metrics_*` tests |
