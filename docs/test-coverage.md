@@ -138,7 +138,7 @@ not compatibility.
 | Symlink apply, symlinked parent refused | SYNC-10 | `agent/src/sync.rs` symlink tests |
 | Journal identity without ctime; hardlinked siblings update, delete and are overwritten | SYNC-25, SYNC-26 | `agent/src/sync.rs`, `agent/src/stat.rs` tests |
 | Crash mid-write with hardlinked siblings recovers | SYNC-27 | `agent/src/sync.rs` test, `test/v1/strategy-d.test.js` |
-| Directory birth-time identity and post-commit adoption | SYNC-28, INV-19, INV-20 | `agent/src/sync.rs`, `agent/src/stat.rs` tests |
+| Directory birth-time identity, post-commit adoption and a recreated desired directory | SYNC-28, SYNC-29, INV-19, INV-20 | `agent/src/sync.rs`, `agent/src/stat.rs` tests, `test/v1/recovery-safety.test.js` |
 | Root identity includes birth time; a reused inode is retained | INV-13 | `agent/src/pool.rs` test |
 | Claim contention, affinity, holders, exhaustion | POOL-01…POOL-03 | `agent/src/pool.rs` tests |
 | Stale c0 skipped by pool; explicit/no-alternative recovery; recovery lock | POOL-04, POOL-10, POOL-11 | `agent/src/pool.rs` tests, `test/v1/failure.test.js` |

@@ -833,8 +833,8 @@ is hashed only for a path that does not match `pre`.
 | transition to file/symlink | write | delete then write | done | blocked `replaced` |
 | transition to directory | `mkdir` | delete then `mkdir` | directory check holds → adopted, done | blocked `replaced` |
 | granted overwrite file/symlink | write | delete then write | done | blocked `replaced` |
-| granted overwrite dir/dir | create | keep if directory check holds | same | blocked `replaced` |
-| directory Fleet creates | `mkdir` | — | directory check holds → adopted, done | blocked |
+| granted overwrite dir/dir | create | keep if `pre` matches and directory check holds | same | blocked `replaced` |
+| directory Fleet creates (new or mode update) | `mkdir` | directory check holds → adopted, done | directory check holds → adopted, done | blocked |
 | managed delete | done | delete (`rmdir` for dirs) | — | skip `changed` |
 | foreign sweep delete | done | delete | — | skip `changed` |
 
@@ -843,18 +843,23 @@ becomes `skipped`. For a plain update or a granted overwrite, any directory foun
 `replaced`. For a managed or foreign sweep delete, a directory that is not the object `pre` recorded
 is skipped as `changed` and stays.
 
-The directory check requires a real directory on the root's device, the recorded `pre` object
-identity when `pre` was a directory (type, device, inode and birth time), and every child to be a
-desired path, a `delete` change, an ownership path, a retained path, excluded by the journal's
-policy, or `.fleet-tmp-*`/`.fleet-probe-*`.
+The directory check requires a real directory on the root's device and every child to be a desired
+path, a `delete` change, an ownership path, a retained path, excluded by the journal's policy, or
+`.fleet-tmp-*`/`.fleet-probe-*`. It does not require the recorded `pre` identity by itself. A
+granted directory/directory overwrite additionally requires the planned directory to still carry
+the `pre` identity the grant was shown for; a delete decision likewise removes only an object that
+matches `pre`.
 
-A directory Fleet creates after commit — an add classified as a created directory, a transition to a
-directory, or an absent directory/directory overwrite — is adopted only when the directory check
-holds. It receives the manifest mode and is never deleted; no third-party child is ever touched, and
-a child that is not planned work blocks the path as `replaced`. When the filesystem reports no birth
-time, a directory is identified by `(dev, ino)` alone. Inode reuse can then make a new directory
-look like the recorded one; the consequences are bounded because adoption never deletes the
-directory or a child, and a delete path can remove only an empty directory (`rmdir` reports
+A desired directory Fleet creates or recreates — an add classified as a created directory, a mode
+update, a transition to a directory, or an absent directory/directory overwrite — is adopted only
+when the directory check holds. This includes a directory Fleet itself created before a crash and a
+directory Fleet recreated on resume: adoption does not require the recorded `pre` identity, because
+it never deletes the directory or a child and only applies the manifest mode and writes planned
+children. It receives the manifest mode and is never deleted; no third-party child is ever touched,
+and a child that is not planned work blocks the path as `replaced`. When the filesystem reports no
+birth time, a directory is identified by `(dev, ino)` alone. Inode reuse can then make a new
+directory look like the recorded one; the consequences are bounded because adoption never deletes
+the directory or a child, and a delete path can remove only an empty directory (`rmdir` reports
 `enotempty` otherwise), so no third-party content is lost. A file handle from `name_to_handle_at`
 would be a stronger identity on such a filesystem; it is not used in this round.
 

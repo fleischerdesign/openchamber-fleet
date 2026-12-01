@@ -1603,16 +1603,19 @@ fn disk_equals_desired(entry: &Entry, metadata: &fs::Metadata, path: &Path) -> b
 
 /// The directory check from the resume table.
 ///
-/// A directory is acceptable only when it is a real directory on the root's device, its recorded
-/// `pre` identity matches when the journal recorded a directory there (type, device, inode and
-/// birth time; a child write no longer makes it look replaced), and every child is planned work: a
-/// desired path (or an implied parent of one), a delete change, an ownership path, a retained path,
-/// excluded by the journal's policy, or one of Fleet's own temporary/probe names.
+/// A directory is acceptable only when it is a real directory on the root's device and every child
+/// is planned work: a desired path (or an implied parent of one), a delete change, an ownership
+/// path, a retained path, excluded by the journal's policy, or one of Fleet's own
+/// temporary/probe names. The recorded `pre` identity is checked only when `require_pre` is true:
+/// a granted directory/directory overwrite was shown for the recorded foreign object. A desired
+/// directory Fleet creates or recreates is adopted on the remaining rules; adoption never deletes
+/// the directory or a child and only applies the manifest mode.
 #[allow(clippy::too_many_arguments)]
 fn directory_check(
     replica: &Replica,
     path: &str,
     pre: Option<&PreState>,
+    require_pre: bool,
     desired: &BTreeMap<&str, &Entry>,
     changes: &BTreeMap<&str, &Change>,
     ownership: &BTreeMap<&str, &OwnershipEntry>,
@@ -1631,12 +1634,14 @@ fn directory_check(
         if metadata.dev() != root_metadata.dev() {
             return Err(blocked(path, "mount"));
         }
-        // A directory pre is the object Fleet last committed at this path. A non-directory pre is
-        // the old object of a planned transition; the directory was created by Fleet after the
-        // delete pass and has no recorded directory identity of its own.
-        if let Some(pre) = pre {
-            if pre.identity.kind == "dir" && !pre.matches(&metadata) {
-                return Err(blocked(path, "replaced"));
+        // A granted dir/dir overwrite keeps the recorded foreign identity the grant was shown
+        // for. A CreateDir or a transition to a directory has no directory identity of its own:
+        // Fleet may have created it after the delete pass, and a crash may have recreated it.
+        if require_pre {
+            if let Some(pre) = pre {
+                if pre.identity.kind == "dir" && !pre.matches(&metadata) {
+                    return Err(blocked(path, "replaced"));
+                }
             }
         }
     }
@@ -1970,22 +1975,19 @@ fn run_engine(
                     return Err(blocked(&entry.path, "replaced"));
                 }
                 if let Some(pre) = pre {
-                    if pre.identity.kind == "dir" {
-                        // A directory identity is type, device, inode and birth time. Its size and
-                        // mtime are not part of it: creating a child changes both.
-                        if !pre.matches(&metadata) {
-                            return Err(blocked(&entry.path, "replaced"));
-                        }
-                    } else if class != Some(PathClass::Transition) {
-                        // A pre non-directory can only legitimately become this directory through
-                        // a planned transition; anything else is a replacement.
+                    // A directory pre identity is required only for a granted dir/dir overwrite;
+                    // the directory check enforces it there. A pre non-directory can only
+                    // legitimately become this directory through a planned transition; anything
+                    // else is a replacement.
+                    if pre.identity.kind != "dir" && class != Some(PathClass::Transition) {
                         return Err(blocked(&entry.path, "replaced"));
                     }
                 }
-                // A directory Fleet creates after commit (an add classified as CreateDir, a
-                // transition to a directory, or an absent directory/directory overwrite) is
-                // adopted only when the directory check holds. It is never deleted and no
-                // third-party child is ever touched; it only receives the manifest mode.
+                // A desired directory Fleet creates or recreates (an add classified as CreateDir,
+                // a mode update, a transition to a directory, or an absent directory/directory
+                // overwrite) is adopted only when the directory check holds. Adoption never
+                // deletes it or a child and only receives the manifest mode. A granted dir/dir
+                // overwrite additionally requires the recorded foreign identity.
                 let check = matches!(
                     class,
                     Some(PathClass::OverwriteDir) | Some(PathClass::CreateDir)
@@ -2001,6 +2003,7 @@ fn run_engine(
                         replica,
                         &entry.path,
                         pre,
+                        class == Some(PathClass::OverwriteDir),
                         &desired_map,
                         &change_map,
                         &ownership_map,
@@ -3957,6 +3960,122 @@ mod tests {
                 "the third-party directory is intact"
             );
         }
+    }
+
+    /// Replace a directory with an empty one whose inode differs, so the resumed journal cannot
+    /// mistake it for the recorded `pre` object even on a filesystem without a birth time.
+    fn replace_with_a_new_inode(path: &Path) -> fs::Metadata {
+        use std::os::unix::fs::MetadataExt;
+        let original = fs::symlink_metadata(path).unwrap();
+        fs::remove_dir(path).unwrap();
+        for _ in 0..1024 {
+            fs::create_dir(path).unwrap();
+            let metadata = fs::symlink_metadata(path).unwrap();
+            if metadata.ino() != original.ino() {
+                return metadata;
+            }
+            fs::remove_dir(path).unwrap();
+        }
+        panic!("the fixture could not create a directory with a new inode");
+    }
+
+    #[test]
+    fn a_recreated_mode_updated_directory_is_adopted() {
+        let (root, state) = temp_workspace("directory-recreate");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+
+        let mut first = begin_sweep(&replica, policy.clone(), 0, "recreate-1", "lease").unwrap();
+        add_entries(&mut first, vec![dir_entry("d", "0755")], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        // A pending mode change is a change with a desired directory, classified CreateDir.
+        let mut second = begin_sweep(&replica, policy, 1, "recreate-2", "lease").unwrap();
+        add_entries(&mut second, vec![dir_entry("d", "0700")], &replica).unwrap();
+        let planned = plan(&mut second, &replica).unwrap();
+        assert!(
+            planned
+                .changes
+                .iter()
+                .any(|change| change.action == "update" && change.path == "d"),
+            "a mode change is an update change"
+        );
+        persist_applying(&mut second, &replica);
+
+        // Fleet's directory pass created the directory and crashed before the next resume. The
+        // new object has a new inode and birth time, but no third-party child.
+        let recorded = applied_journal(&replica)
+            .pre
+            .iter()
+            .find(|entry| entry.path == "d")
+            .cloned()
+            .expect("the journal records the directory pre identity");
+        let recreated = replace_with_a_new_inode(&root.join("d"));
+        assert!(
+            !recorded.matches(&recreated),
+            "the recreated directory is not the recorded object"
+        );
+
+        let mut loaded = applied_journal(&replica);
+        let (generation, _, skipped) = resume(&mut loaded, &mut replica).unwrap();
+        assert_eq!(generation, 2);
+        assert!(skipped.is_empty());
+        assert_eq!(
+            fs::symlink_metadata(root.join("d"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "adoption applies the manifest mode"
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("d")).unwrap().ino(),
+            recreated.ino(),
+            "the recreated directory is adopted, not recreated again"
+        );
+    }
+
+    #[test]
+    fn a_recreated_mode_updated_directory_with_a_foreign_child_blocks() {
+        let (root, state) = temp_workspace("directory-recreate-child");
+        let mut replica = replica(&root, &state);
+        let policy = managed_policy();
+
+        let mut first =
+            begin_sweep(&replica, policy.clone(), 0, "recreate-child-1", "lease").unwrap();
+        add_entries(&mut first, vec![dir_entry("d", "0755")], &replica).unwrap();
+        let planned = plan(&mut first, &replica).unwrap();
+        commit(&mut first, &mut replica, &planned.plan_digest, None).unwrap();
+
+        let mut second = begin_sweep(&replica, policy, 1, "recreate-child-2", "lease").unwrap();
+        add_entries(&mut second, vec![dir_entry("d", "0700")], &replica).unwrap();
+        plan(&mut second, &replica).unwrap();
+        persist_applying(&mut second, &replica);
+
+        replace_with_a_new_inode(&root.join("d"));
+        fs::set_permissions(&root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("d/third"), b"third party\n").unwrap();
+
+        let mut loaded = applied_journal(&replica);
+        let error = resume(&mut loaded, &mut replica).unwrap_err();
+        assert_eq!(error.code, "PLAN_MISMATCH");
+        assert_eq!(error.data.as_ref().unwrap()["reason"], "replaced");
+        assert_eq!(
+            fs::read(root.join("d/third")).unwrap(),
+            b"third party\n",
+            "a foreign child is never touched"
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("d"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "a blocked directory is not chmod'ed"
+        );
     }
 
     #[test]

@@ -126,21 +126,24 @@ desired path        page type differs from disk -> transition (delete pass), nev
     whose check holds is adopted and receives the manifest mode; anything else blocks `replaced`;
   - granted directory/directory overwrite: absent creates; the planned directory whose `pre`
     identity matches and whose directory check holds is kept; anything else blocks `replaced`;
-  - directory Fleet creates: absent creates; a directory whose check holds is adopted; anything
-    else blocks;
+  - directory Fleet creates, including a mode update: absent creates; a directory whose check
+    holds is adopted, including one Fleet recreated after a crash; anything else blocks;
   - managed delete and foreign sweep delete: absent is done; disk equals `pre` is deleted (`rmdir`
     for a directory); anything else, including a directory that is not the `pre` object, skips
     `changed`.
-  - The directory check requires a real directory on the root's device, the `pre` type, device,
-    inode and birth time when `pre` was a directory, and every child to be a desired path, a delete
-    change, an ownership path, a retained path, excluded by the journal's policy, or
-    `.fleet-tmp-*`/`.fleet-probe-*`.
-  - A directory Fleet creates after commit — an add, a transition to a directory, or an absent
-    directory/directory overwrite — is adopted only when the check holds; it receives the manifest
-    mode, is never deleted, and no third-party child is touched. Without a birth time a directory
-    falls back to `(dev, ino)`; inode reuse can then look like the recorded directory, but adoption
-    never deletes and no child is touched, and `rmdir` removes only an empty directory. A file
-    handle from `name_to_handle_at` would be stronger and is not used in this round.
+  - The directory check requires a real directory on the root's device and every child to be a
+    desired path, a delete change, an ownership path, a retained path, excluded by the journal's
+    policy, or `.fleet-tmp-*`/`.fleet-probe-*`. It does not require the recorded `pre` identity by
+    itself: a granted directory/directory overwrite additionally requires the `pre` identity the
+    grant was shown for, and a delete decision removes only an object that matches `pre`.
+  - A desired directory Fleet creates or recreates — an add, a mode update, a transition to a
+    directory, or an absent directory/directory overwrite — is adopted only when the check holds;
+    it receives the manifest mode, is never deleted, and no third-party child is touched. Adoption
+    does not require the `pre` identity, so a directory Fleet itself recreated after a crash is not
+    blocked. Without a birth time a directory falls back to `(dev, ino)`; inode reuse can then look
+    like the recorded directory, but adoption never deletes and no child is touched, and `rmdir`
+    removes only an empty directory. A file handle from `name_to_handle_at` would be stronger and
+    is not used in this round.
   - A schema-2 journal from an earlier build has no `pre`: it writes absent paths, finishes paths
     that already equal the desired entry, blocks planned paths that must hold an entry, and skips
     deletes. It never deletes.

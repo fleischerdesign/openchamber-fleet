@@ -49,10 +49,12 @@ Protocol 1.3 is a clean break.
   defaulted: a journal from an earlier unreleased 0.13 build has no `pre` and resumes as "no
   recorded object" — it writes absent paths, finishes paths that already equal the desired entry,
   blocks planned paths that must hold an entry, and skips deletes. It never deletes on an
-  unrecorded identity. A directory Fleet creates after commit (an add, a transition to a directory,
-  or an absent directory/directory overwrite) is adopted only when the directory check holds; it is
-  never deleted, no third-party child is touched, and without a birth time its identity falls back
-  to `(dev, ino)`.
+  unrecorded identity. A desired directory Fleet creates or recreates (an add, a mode update, a
+  transition to a directory, or an absent directory/directory overwrite) is adopted only when the
+  directory check holds; it is never deleted, no third-party child is touched, and without a birth
+  time its identity falls back to `(dev, ino)`. The recorded `pre` identity is required only for a
+  granted directory/directory overwrite and for a delete decision; adoption does not use it, so a
+  directory Fleet itself recreated after a crash is not blocked.
 - Derived replicas follow the same rule: a pre-0.13 or newer journal, a root mismatch, a blocked
   mandatory removal and unloadable authoritative state are errors, not damage, and are never
   wiped. A replica with such state keeps its pool slot. Protocol 1.3 has no `replica.evict` RPC

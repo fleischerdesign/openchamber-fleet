@@ -553,6 +553,75 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     }
   });
 
+  test('a directory recreated after a crash is adopted by the next recover', { timeout: 120_000 }, async () => {
+    const name = 'directory-recreate-recover';
+    const root = rootFor(name);
+    const firstSource = sourceTree(`${name}-1`, { 'dir/x': 'x\n' });
+    const secondSource = sourceTree(`${name}-2`, { 'dir/x': 'x\n' });
+    fs.chmodSync(path.join(firstSource, 'dir'), 0o755);
+    fs.chmodSync(path.join(secondSource, 'dir'), 0o700);
+
+    let client = await connectProcess(binary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: name,
+        source: firstSource,
+        root,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+    }
+
+    // Persist `applying` for the mode change, then leave the directory absent: the first resume
+    // creates it and crashes after its directory pass.
+    process.env.FLEET_AGENT_FAULT = 'crash:applying';
+    client = await connectProcess(binary);
+    try {
+      await assert.rejects(syncWorkspace(client, {
+        workspaceId: name,
+        source: secondSource,
+        root,
+        excludes: [],
+        mode: 'apply',
+      }));
+    } finally {
+      client.close();
+      delete process.env.FLEET_AGENT_FAULT;
+    }
+    fs.rmSync(path.join(root, 'dir'), { recursive: true, force: true });
+
+    process.env.FLEET_AGENT_FAULT = 'crash:after-directories';
+    client = await connectProcess(binary);
+    try {
+      await assert.rejects(recoverWorkspace(client, name, root));
+    } finally {
+      client.close();
+      delete process.env.FLEET_AGENT_FAULT;
+    }
+    const recreated = fs.lstatSync(path.join(root, 'dir'));
+    assert.equal(recreated.isDirectory(), true);
+    assert.equal(recreated.mode & 0o777, 0o700, 'the crashed resume applied the manifest mode');
+
+    client = await connectProcess(binary);
+    try {
+      const recovered = await recoverWorkspace(client, name, root);
+      assert.equal(recovered.generation, 2, JSON.stringify(recovered));
+      assert.equal(recovered.recovered, true, JSON.stringify(recovered));
+      assert.deepEqual(fs.readdirSync(path.join(root, 'dir')), ['x']);
+      assert.equal(
+        fs.lstatSync(path.join(root, 'dir')).ino,
+        recreated.ino,
+        'the recreated directory is adopted, not deleted and created again',
+      );
+      assert.equal(fs.lstatSync(path.join(root, 'dir')).mode & 0o777, 0o700);
+      assert.equal(fs.existsSync(path.join(stateOf(name), 'journal.json')), false);
+    } finally {
+      client.close();
+    }
+  });
+
   test('r1: a third party that changes a planned path after a crash is never overwritten', { timeout: 240_000 }, async () => {
     const cases = [
       {
