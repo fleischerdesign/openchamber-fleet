@@ -10,7 +10,7 @@ import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import type { CompiledMatcher, MatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
-import type { Entry } from './workspace.js';
+import type { Entry, SourceReport } from './workspace.js';
 import { spawnTransport, sshTransport } from './transport.js';
 import type { AgentTransport } from './transport.js';
 
@@ -451,6 +451,8 @@ export interface SyncSummary {
   readonly sweepSkipped?: SweepSkip[];
   /** Response-only sizes and top prefixes; not part of the plan digest or plan token. */
   readonly metrics?: PlanMetrics;
+  /** Report-only scan facts: special file/mode bits and paths the manifest cannot represent. */
+  readonly source: SourceReport;
 }
 
 export interface ReplicaInfo {
@@ -754,6 +756,7 @@ export async function syncWorkspace(
       ...(result.foreignDigest === undefined ? {} : { foreignDigest: result.foreignDigest }),
       ownershipRequired: result.ownershipRequired,
       ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
+      source: scanned.source,
     };
   }
 
@@ -856,6 +859,7 @@ export async function syncWorkspace(
         manifestDigest,
         replicaId: activeClaim.replicaId,
         mode: 'noop',
+        source: scanned.source,
       };
     }
     if (begin.txnId === undefined) {
@@ -969,6 +973,7 @@ export async function syncWorkspace(
       manifestDigest: committed.manifestDigest,
       replicaId: activeClaim.replicaId,
       mode: mode === 'known' ? 'known' : 'entries',
+      source: scanned.source,
     };
   } finally {
     options.signal?.removeEventListener('abort', onAbort);

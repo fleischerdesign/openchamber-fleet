@@ -401,6 +401,7 @@ export async function syncWorkspace(client, options) {
             ...(result.foreignDigest === undefined ? {} : { foreignDigest: result.foreignDigest }),
             ownershipRequired: result.ownershipRequired,
             ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
+            source: scanned.source,
         };
     }
     // A stale approval is rejected before any workspace.open or claim can provision
@@ -503,6 +504,7 @@ export async function syncWorkspace(client, options) {
                 manifestDigest,
                 replicaId: activeClaim.replicaId,
                 mode: 'noop',
+                source: scanned.source,
             };
         }
         if (begin.txnId === undefined) {
@@ -603,6 +605,7 @@ export async function syncWorkspace(client, options) {
             manifestDigest: committed.manifestDigest,
             replicaId: activeClaim.replicaId,
             mode: mode === 'known' ? 'known' : 'entries',
+            source: scanned.source,
         };
     }
     finally {

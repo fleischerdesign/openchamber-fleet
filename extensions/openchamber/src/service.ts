@@ -368,6 +368,7 @@ const server = http.createServer(async (request, response) => {
             planToken: result.planToken ?? null,
             changes: result.changes.length,
             needed: result.needed.length,
+            source: result.source,
             items: result.changes.slice(0, 200),
           },
         });

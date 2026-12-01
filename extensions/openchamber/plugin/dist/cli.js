@@ -475,12 +475,23 @@ async function cmdSync(parsed) {
         for (const skipped of result.sweepSkipped ?? []) {
             process.stdout.write(`  skipped   ${skipped.path} (${skipped.reason})\n`);
         }
+        printSourceReport(result.source);
         if (result.generation !== undefined) {
             process.stdout.write(`generation ${result.generation} ${result.manifestDigest}\n`);
         }
     }
     finally {
         client.close();
+    }
+}
+function printSourceReport(source) {
+    if (source.specialModeBits.count > 0) {
+        const sample = source.specialModeBits.sample.join(', ');
+        process.stdout.write(`warning: ${source.specialModeBits.count} source path(s) carry special mode bits and are replicated without them${sample ? `: ${sample}` : ''}\n`);
+    }
+    if (source.unrepresentable.count > 0) {
+        const sample = source.unrepresentable.sample.map((entry) => `${entry.path} (${entry.kind})`).join(', ');
+        process.stdout.write(`warning: ${source.unrepresentable.count} source path(s) cannot be represented and are not replicated${sample ? `: ${sample}` : ''}\n`);
     }
 }
 function envOf(flags) {

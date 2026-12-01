@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -75,5 +76,34 @@ describe('identity mode', () => {
     assert.equal(modes.plain, '0644');
     assert.equal(modes.exec, '0755');
     assert.equal(scanned.specialModeCount, 1);
+    assert.equal(scanned.source.specialModeBits.count, 1);
+    assert.deepEqual(scanned.source.specialModeBits.sample, ['exec']);
+  });
+});
+
+describe('scan source report', () => {
+  test('samples FIFOs and non-UTF-8 names without failing the scan', async () => {
+    const source = path.join(base, 'report');
+    fs.mkdirSync(source);
+    execFileSync('mkfifo', [path.join(source, 'pipe')]);
+    const invalidName = Buffer.from([0xff, 0xfe]);
+    fs.writeFileSync(Buffer.concat([Buffer.from(source + path.sep), invalidName]), 'x');
+    // U+FFFD is a valid UTF-8 character; a name that contains it must not be mistaken for a
+    // non-UTF-8 name.
+    const replacement = 'replacement-\uFFFD.txt';
+    fs.writeFileSync(path.join(source, replacement), 'r');
+
+    const scanned = await scanWorkspace(source, { matches: () => false });
+    assert.equal(scanned.source.unrepresentable.count, 2);
+    assert.deepEqual(
+      scanned.source.unrepresentable.sample,
+      [
+        { path: 'pipe', kind: 'fifo' },
+        { path: `hex:${invalidName.toString('hex')}`, kind: 'non-utf8' },
+      ],
+      'samples are sorted by raw path bytes',
+    );
+    assert.equal(scanned.entries.some((entry) => entry.path === replacement), true);
+    assert.equal(scanned.entries.some((entry) => entry.path === 'pipe'), false);
   });
 });

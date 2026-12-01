@@ -219,6 +219,7 @@ function syncOutput(config, host, mode, result) {
         ownershipRequired: result.ownershipRequired,
         foreignItems: result.foreign.slice(0, 200),
         sweepSkipped: result.sweepSkipped ?? [],
+        source: result.source,
         items,
     };
 }
@@ -524,6 +525,26 @@ export default {
                     ownershipRequired: boolean,
                     foreignItems: { type: 'array', items: schema({ path: string, type: string, action: string }, ['path', 'type', 'action']) },
                     sweepSkipped: { type: 'array', items: schema({ path: string, reason: string }, ['path', 'reason']) },
+                    source: {
+                        type: 'object',
+                        properties: {
+                            entries: { type: 'number' },
+                            specialModeBits: {
+                                type: 'object',
+                                properties: { count: { type: 'number' }, sample: { type: 'array', items: string } },
+                                required: ['count', 'sample'],
+                            },
+                            unrepresentable: {
+                                type: 'object',
+                                properties: {
+                                    count: { type: 'number' },
+                                    sample: { type: 'array', items: schema({ path: string, kind: string }, ['path', 'kind']) },
+                                },
+                                required: ['count', 'sample'],
+                            },
+                        },
+                        required: ['entries', 'specialModeBits', 'unrepresentable'],
+                    },
                     items: { type: 'array', items: schema({ action: string, path: string }, ['action', 'path']) },
                 }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'foreign', 'ownershipRequired', 'foreignItems', 'items']),
                 async execute(input, context) {
