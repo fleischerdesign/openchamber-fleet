@@ -285,6 +285,12 @@ never created as an empty fallback. When every existing replica is held the erro
 
 - The claim is `flock(LOCK_EX | LOCK_NB)` on the replica's claim file, bound to the connection. A
   contended replica is skipped; the agent never waits for another agent's sync or run.
+- The same claim file has a shared mode. A managed `transfer.put` on replica 0, and a
+  `transfer.get` or `artifact.open` on a resolved replica, takes `flock(LOCK_SH | LOCK_NB)` for the
+  operation's lifetime (an upload holds it until `stream.end` or failure; a read until its producer
+  has spooled the file). While an exclusive claim is held the operation is `WORKSPACE_BUSY` with
+  `data:{replicaId}`; while a transfer or artifact read holds the shared lock, a claim cannot take
+  that replica and selection moves on. A scratch transfer keeps the shared `scratch.lock` instead.
 - A claim covers sync and execution together. `replica.release {claimId}` is idempotent
   (`{released:false}` when unknown). Connection close and `session.shutdown` release every claim.
   Release is refused as `WORKSPACE_BUSY` while that claim owns a transaction or a running job.
@@ -1220,14 +1226,16 @@ outside the workspace. The controller verifies the digest itself.
 `stream.end` verifies size and digest, fsyncs the temporary file and publishes it atomically.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
 `transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
-special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. Both methods require a live
-registration for the id whose recorded root matches the cached workspace root, checked before any
-path, lock or `.fleet-upload-*` temporary is touched: a removed entry or a registration naming
+special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. All three methods require a
+live registration for the id whose recorded root matches the cached workspace root, checked before
+any path, lock or `.fleet-upload-*` temporary is touched: a removed entry or a registration naming
 another root is `WORKSPACE_UNMANAGED`, and an unreadable managed state is `STORE_CORRUPT`. A cached
-workspace object is never proof. Transfer takes no claim, so a registered managed replica is
-served as before; the check only proves that the cached object still names the live entry. The
-controller decides which root is scratch; the agent enforces the root boundary, not a scratch
-identity.
+workspace object is never proof. A managed transfer or artifact read then takes the replica's shared
+claim lock (`LOCK_SH | LOCK_NB`) for the operation's lifetime: an exclusive claim makes it
+`WORKSPACE_BUSY` with `data:{replicaId}` before any path is read or temporary created, and a claim
+cannot be acquired while it holds the lock. A scratch transfer keeps the existing shared
+`scratch.lock` for that lifetime. The controller decides which root is scratch; the agent enforces
+the root boundary, not a scratch identity.
 
 ## 10. Errors
 

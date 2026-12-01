@@ -142,6 +142,9 @@ struct Upload {
     result_path: String,
     /// Shared scratch lock held for the lifetime of a scratch transfer.
     _scratch_lock: Option<File>,
+    /// Shared claim lock held by a managed transfer until `stream.end` or failure. It keeps an
+    /// exclusive claim (sync, exec, recovery) out while the stream owns the replica path.
+    _claim_lock: Option<File>,
 }
 
 /// What a connection-held lock can do. A replica claim is the one sync/exec credential; a
@@ -2068,6 +2071,7 @@ impl Session {
                 overwrite: true,
                 result_path: String::new(),
                 _scratch_lock: None,
+                _claim_lock: None,
             },
         );
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
@@ -2108,6 +2112,7 @@ impl Session {
             Ok(registration) => registration == LiveRegistration::Scratch,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
+        let mut claim_lock = None;
         let scratch_lock = if scratch {
             match workspace::acquire_scratch_shared(&workspace.state) {
                 Ok(lock) => {
@@ -2117,7 +2122,17 @@ impl Session {
                 Err(error) => return Action::Reply(error_response(&request.id, &error)),
             }
         } else {
-            None
+            // A managed upload writes replica 0's root. A shared claim keeps a sync, exec or
+            // recovery out and is refused while one of them holds the replica.
+            match workspace::acquire_claim_shared(&workspace::claim_lock_path(&workspace.state, 0))
+            {
+                Ok(Some(lock)) => {
+                    claim_lock = Some(lock);
+                    None
+                }
+                Ok(None) => return replica_claimed(request, 0),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
         };
         let target = match workspace::safe_join(&workspace.root, path, true) {
             Ok(path) => path,
@@ -2166,6 +2181,7 @@ impl Session {
                 overwrite,
                 result_path: path.to_string(),
                 _scratch_lock: scratch_lock,
+                _claim_lock: claim_lock,
             },
         );
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
@@ -2209,6 +2225,20 @@ impl Session {
         let root = match self.replica_root(workspace, replica_id) {
             Ok(root) => root,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let claim_guard = if scratch {
+            None
+        } else {
+            // Hold the replica's shared claim until the producer has spooled the file. A sync or
+            // exec that holds the exclusive claim makes this read `WORKSPACE_BUSY`.
+            match workspace::acquire_claim_shared(&workspace::claim_lock_path(
+                &workspace.state,
+                replica_id,
+            )) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return replica_claimed(request, replica_id),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
         };
         let target = match workspace::safe_join(&root, path, false) {
             Ok(path) => path,
@@ -2290,10 +2320,11 @@ impl Session {
             },
         );
         thread::spawn(move || {
-            // Hold the shared scratch lock until the file is fully spooled; the reply has already
-            // been sent, but the producer is still reading from the root. The lock ends with
-            // spooling, not when the consumer drains the stream.
+            // Hold the shared scratch/claim lock until the file is fully spooled; the reply has
+            // already been sent, but the producer is still reading from the root. The lock ends
+            // with spooling, not when the consumer drains the stream.
             let _scratch_guard = scratch_guard;
+            let _claim_guard = claim_guard;
             let mut reader = BufReader::new(file);
             let mut chunk = [0u8; 65536];
             loop {
@@ -3256,9 +3287,35 @@ impl Session {
             .get("replicaId")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let scratch = match self.live_registration(workspace) {
+            Ok(registration) => registration == LiveRegistration::Scratch,
+            Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let _scratch_guard = if scratch {
+            match workspace::acquire_scratch_shared(&workspace.state) {
+                Ok(lock) => Some(lock),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
+        } else {
+            None
+        };
         let root = match self.replica_root(workspace, replica_id) {
             Ok(root) => root,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
+        };
+        let _claim_guard = if scratch {
+            None
+        } else {
+            // An artifact read is a read of the replica root: it holds the same shared claim as a
+            // transfer, so an exclusive claim refuses it instead of racing the tree.
+            match workspace::acquire_claim_shared(&workspace::claim_lock_path(
+                &workspace.state,
+                replica_id,
+            )) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return replica_claimed(request, replica_id),
+                Err(error) => return Action::Reply(error_response(&request.id, &error)),
+            }
         };
         let target = match workspace::safe_join(&root, path, false) {
             Ok(path) => path,
@@ -3369,6 +3426,18 @@ fn unix_ms() -> u64 {
 
 fn usage_error(request: &Request, message: &str) -> Action {
     Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", message, false))
+}
+
+/// A transfer or artifact read found an exclusive claim on the replica. The controller may retry
+/// once the claim is released; the replica id is structured so it can pick or report the right one.
+fn replica_claimed(request: &Request, replica_id: u64) -> Action {
+    Action::Reply(rpc::error_data(
+        &request.id,
+        "WORKSPACE_BUSY",
+        &format!("replica {replica_id} is claimed"),
+        true,
+        json!({"replicaId": replica_id}),
+    ))
 }
 
 /// Refuse every field protocol 1.3 removed, including one nested under `policy`, and every key
@@ -4196,34 +4265,14 @@ mod tests {
             b"pool payload"
         );
 
-        // artifact.open resolves an optional replicaId in the derived replica.
+        // A derived replica's exclusive claim also refuses an artifact read.
         let artifact = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"art","method":"artifact.open","params":{
                 "workspaceId":"pool-wire","path":"src/app.txt","replicaId":1}}),
         );
-        assert_eq!(artifact["result"]["size"], 12, "{artifact}");
-        let artifact_stream = artifact["result"]["streamId"].as_u64().unwrap() as u32;
-        call(
-            &mut session,
-            json!({"jsonrpc":"2.0","id":"ac","method":"stream.credit","params":{
-                "streamId":artifact_stream,"bytes":4096}}),
-        );
-        let mut artifact_output = Vec::new();
-        for _ in 0..50 {
-            session.pump(&mut artifact_output).unwrap();
-            if session.out_streams.is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let artifact_frames = read_data_frames(&artifact_output);
-        assert_eq!(
-            artifact_frames
-                .get(&artifact_stream)
-                .map(|value| value.as_slice()),
-            Some(&b"pool payload"[..])
-        );
+        assert_eq!(artifact["error"]["code"], "WORKSPACE_BUSY", "{artifact}");
+        assert_eq!(artifact["error"]["data"]["replicaId"], 1, "{artifact}");
 
         // A claim-covered exec rejects a manifest that is not the replica's.
         let mismatch = call(
@@ -4269,6 +4318,35 @@ mod tests {
                 "claimId":second_id}}),
         );
         assert_eq!(released["result"]["released"], true, "{released}");
+
+        // With the claim released, the same artifact read resolves the replica and streams.
+        let artifact = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"art2","method":"artifact.open","params":{
+                "workspaceId":"pool-wire","path":"src/app.txt","replicaId":1}}),
+        );
+        assert_eq!(artifact["result"]["size"], 12, "{artifact}");
+        let artifact_stream = artifact["result"]["streamId"].as_u64().unwrap() as u32;
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ac","method":"stream.credit","params":{
+                "streamId":artifact_stream,"bytes":4096}}),
+        );
+        let mut artifact_output = Vec::new();
+        for _ in 0..50 {
+            session.pump(&mut artifact_output).unwrap();
+            if session.out_streams.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let artifact_frames = read_data_frames(&artifact_output);
+        assert_eq!(
+            artifact_frames
+                .get(&artifact_stream)
+                .map(|value| value.as_slice()),
+            Some(&b"pool payload"[..])
+        );
 
         // Entries mode for a digest the store does not have.
         let missing = format!("sha256:{}", "a".repeat(64));
@@ -5053,6 +5131,172 @@ mod tests {
         assert_eq!(removed["result"]["rootKept"], false, "{removed}");
         assert!(!root.exists());
         assert!(!state_dir.exists());
+    }
+
+    #[test]
+    fn a_managed_claim_refuses_transfers_and_artifact_reads() {
+        let (root, _state, _env) = pool_workspace("transfer-claim");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"transfer-claim","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        fs::write(root.join("data.txt"), b"payload").unwrap();
+        let claim_id = claim_replica_zero(&mut session, "transfer-claim");
+        let empty = format!("sha256:{}", sha256_hex(b""));
+
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"transfer-claim","path":"upload.txt","size":0,
+                "digest":empty,"overwrite":true}}),
+        );
+        assert_eq!(put["error"]["code"], "WORKSPACE_BUSY", "{put}");
+        assert_eq!(put["error"]["data"]["replicaId"], 0, "{put}");
+        let get = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":"transfer-claim","path":"data.txt"}}),
+        );
+        assert_eq!(get["error"]["code"], "WORKSPACE_BUSY", "{get}");
+        assert_eq!(get["error"]["data"]["replicaId"], 0, "{get}");
+        let artifact = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"artifact.open","params":{
+                "workspaceId":"transfer-claim","path":"data.txt"}}),
+        );
+        assert_eq!(artifact["error"]["code"], "WORKSPACE_BUSY", "{artifact}");
+        assert_eq!(artifact["error"]["data"]["replicaId"], 0, "{artifact}");
+        assert!(
+            fs::read_dir(&root).unwrap().flatten().all(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".fleet-upload-")
+            }),
+            "a refused upload created a temporary"
+        );
+
+        let released = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
+        );
+        assert_eq!(released["result"]["released"], true, "{released}");
+
+        let put = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p2","method":"transfer.put","params":{
+                "workspaceId":"transfer-claim","path":"upload.txt","size":0,
+                "digest":empty,"overwrite":true}}),
+        );
+        let stream = put["result"]["streamId"].as_u64().unwrap() as u32;
+        let end = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p3","method":"stream.end","params":{"streamId":stream}}),
+        );
+        assert!(end.get("result").is_some(), "{end}");
+        assert_eq!(fs::read(root.join("upload.txt")).unwrap(), b"");
+
+        for method in ["transfer.get", "artifact.open"] {
+            let opened = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"g2","method":method,"params":{
+                    "workspaceId":"transfer-claim","path":"data.txt"}}),
+            );
+            let stream = opened["result"]["streamId"].as_u64().unwrap() as u32;
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"gc","method":"stream.credit","params":{
+                    "streamId":stream,"bytes":4096}}),
+            );
+            let mut output = Vec::new();
+            for _ in 0..50 {
+                session.pump(&mut output).unwrap();
+                if session.out_streams.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let frames = read_data_frames(&output);
+            assert_eq!(
+                frames.get(&stream).map(|value| value.as_slice()),
+                Some(&b"payload"[..]),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_managed_transfer_get_holds_the_shared_claim_until_spooled() {
+        let (root, _state, _env) = pool_workspace("transfer-claim-hold");
+        let mut session = Session::new().unwrap();
+        init(&mut session);
+        let opened = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.open","params":{
+                "workspaceId":"transfer-claim-hold","root":root.to_string_lossy(),"adopt":true}}),
+        );
+        assert!(opened.get("result").is_some(), "{opened}");
+        // Larger than the stream spool so the producer blocks and keeps the shared claim.
+        fs::write(root.join("large.bin"), vec![b'x'; exec::SPOOL_LIMIT + 1]).unwrap();
+        let get = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":"transfer-claim-hold","path":"large.bin"}}),
+        );
+        let stream = get["result"]["streamId"].as_u64().unwrap() as u32;
+
+        let claim = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"replica.claim","params":{
+                "workspaceId":"transfer-claim-hold","operationId":"racer","excludes":[],
+                "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                "maxReplicas":1}}),
+        );
+        assert!(
+            claim.get("error").is_some(),
+            "a transfer's shared claim must make replica.claim fail: {claim}"
+        );
+
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"gc","method":"stream.credit","params":{
+                "streamId":stream,"bytes":64 * 1024 * 1024}}),
+        );
+        let mut output = Vec::new();
+        for _ in 0..4000 {
+            session.pump(&mut output).unwrap();
+            if session.out_streams.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(session.out_streams.is_empty(), "the stream did not drain");
+
+        let mut claimed = None;
+        for _ in 0..200 {
+            let attempt = call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"c2","method":"replica.claim","params":{
+                    "workspaceId":"transfer-claim-hold","operationId":"after","excludes":[],
+                    "matcherDigest":empty_matcher(),"prefer":0,"createDerived":false,
+                    "maxReplicas":1}}),
+            );
+            if attempt.get("result").is_some() {
+                claimed = Some(attempt);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let claimed = claimed.expect("the shared claim was not released after spooling");
+        let claim_id = claimed["result"]["claimId"].as_str().unwrap();
+        call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"replica.release","params":{"claimId":claim_id}}),
+        );
     }
 
     #[test]

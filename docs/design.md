@@ -196,7 +196,9 @@ workspace.open ──▶ replica.claim ──▶ sync.begin ──▶ plan/blob.
 ```
 
 The claim is held across sync and execution, so no second agent can enter the same replica. Another
-agent claims a different replica and runs the same flow concurrently.
+agent claims a different replica and runs the same flow concurrently. A managed transfer or
+artifact read takes the same claim file shared for its lifetime: an exclusive claim refuses it with
+`WORKSPACE_BUSY`, and a claim cannot start while the read holds it.
 
 ### Controller flow
 
@@ -257,9 +259,9 @@ at handshake; there is no fallback to `workspace.lease`.
 - A read names a replica. `fleet_download`/`fleet_fetch` and the CLI resolve an explicit id, or the
   only replica; more than one is `REPLICA_REQUIRED` with the list. Job and run results carry
   `replicaId`. A pool read never gates on replica 0 being `READY`. The agent serves the replica's
-  live tree: one file is opened once and its transferred bytes are digest-verified, so a concurrent
-  apply or command can yield an old or new file (atomic rename, never torn) with no multi-file
-  snapshot across calls.
+  live tree under that replica's shared claim lock: one file is opened once and its transferred
+  bytes are digest-verified, while a concurrent exclusive claim is `WORKSPACE_BUSY` instead of
+  mutating the tree underneath the read. The read has no multi-file snapshot across calls.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob. Deletes are deepest-first, so an empty managed directory is removed;
