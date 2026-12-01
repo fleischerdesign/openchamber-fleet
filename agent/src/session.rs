@@ -1011,13 +1011,6 @@ impl Session {
         Ok(state)
     }
 
-    /// A store write may create the state directory. The store functions themselves recheck the
-    /// registration under the registry lock (store lock first, then registry) so a concurrent
-    /// `workspace.remove` cannot be undone.
-    fn registered_store_state(&self, id: &str) -> Result<PathBuf, String> {
-        self.store_state(id)
-    }
-
     fn store_pin(&mut self, request: &Request) -> Action {
         let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
@@ -1030,7 +1023,7 @@ impl Session {
             .get("ttlMs")
             .and_then(Value::as_u64)
             .unwrap_or(store::DEFAULT_PIN_TTL_MS);
-        let state = match self.registered_store_state(id) {
+        let state = match self.store_state(id) {
             Ok(state) => state,
             Err(error) => {
                 let (code, message) = error
@@ -1082,7 +1075,7 @@ impl Session {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let min_age = request.params.get("minAgeMs").and_then(Value::as_u64);
-        let state = match self.registered_store_state(id) {
+        let state = match self.store_state(id) {
             Ok(state) => state,
             Err(error) => {
                 let (code, message) = error

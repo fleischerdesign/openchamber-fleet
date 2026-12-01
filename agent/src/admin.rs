@@ -683,9 +683,14 @@ fn leftover_tombstones(state_root: &Path, id: &str) -> Vec<PathBuf> {
 /// old id is gone, so a later remove of the same id has nothing to plan; still collect the
 /// tombstone under the registry lock.
 fn collect_orphan_tombstones(id: &str) -> Result<(), PoolError> {
+    let base = workspace::state_root();
+    if !base.is_dir() {
+        // Nothing to collect, and an unknown id must not create the state root or its lock.
+        return Ok(());
+    }
     let tombstones = {
         let _lock = workspace::registry_lock().map_err(internal)?;
-        leftover_tombstones(&workspace::state_root(), id)
+        leftover_tombstones(&base, id)
     };
     for path in tombstones {
         match fs::remove_dir_all(&path) {
@@ -1360,12 +1365,15 @@ mod tests {
         let leftover = workspace::fleet_dir(&root).join("trash/leftover");
         fs::create_dir_all(&leftover).unwrap();
         fs::write(leftover.join("old"), "old").unwrap();
+        let leftover_state = state_dir.join("replicas/.trash-leftover");
+        fs::create_dir_all(&leftover_state).unwrap();
 
         let applied = remove("ws", root.to_str().unwrap(), false).unwrap();
         assert_eq!(applied["removed"], true);
         assert_eq!(applied["rootKept"], true);
         assert!(root.exists());
         assert!(!leftover.exists());
+        assert!(!leftover_state.exists());
         assert!(!state_dir.exists());
     }
 

@@ -38,7 +38,11 @@ existing host registry is `checkout`, and a fresh project with no legacy configu
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
 `defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
 is found again. An existing legacy `fleet.json` is migrated with its name, hosts, roots, excludes,
-environment and shell intact. Use `--workspace-file` only when a repository-local legacy file is
+environment and shell intact. After that migration a former derived project no longer excludes
+`.git/` or `.direnv/` by default; list the excludes the remote tree needs explicitly. A second
+`fleet init` that would change an existing project's recorded `name` or `scope` is refused with
+`config-invalid` unless `--force` is passed; adding or selecting hosts stays allowed.
+Use `--workspace-file` only when a repository-local legacy file is
 explicitly wanted; it is written at the workspace root even from a subdirectory.
 `--tag` adds host capabilities such as `linux,gpu`; `fleet hosts` lists them and `fleet run` can
 select a host by tags.
@@ -121,13 +125,10 @@ a root mismatch, a held claim or an unfinished journal. Derived replicas and the
 are deleted; replica 0's tree is deleted only when Fleet created it, and kept for an adopted root
 or scratch. A derived root is deleted only with the same proof idle eviction requires: loadable
 state and manifest, `origin:created`, a recorded birth time and a matching real directory. A second
-remove reports `removed:false` and succeeds. `fleet init` after a legacy `fleet.json` migration no
-longer excludes `.git` or `.direnv/` by default; list those excludes explicitly in the project
-configuration if the remote tree needs them.
-
-The dry run is advisory. `--yes` asks the agent to plan and execute again, and the agent's execution
-plan is authoritative: a change since the dry run is refused or reported by the agent, not silently
-applied to the stale plan. `--json` prints the same plan fields; an unknown id prints
+remove reports `removed:false` and succeeds. The dry run is advisory. `--yes` asks the agent to
+plan and execute again, and the agent's execution plan is authoritative: a change since the dry run
+is refused or reported by the agent, not silently applied to the stale plan. `--json` prints the
+same plan fields; an unknown id prints
 `removed:false, reason:"unknown"` as JSON.
 
 ## Garbage collection

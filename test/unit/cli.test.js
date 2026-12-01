@@ -545,13 +545,15 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.equal(fs.existsSync(remoteRoot), false);
   });
 
-  test('lists and removes with only a host registry', { timeout: 60_000 }, () => {
+  test('lists and removes with only a host registry', { timeout: 60_000 }, async () => {
     const root = fs.mkdtempSync(path.join(tmp, 'admin-hosts-only-'));
     const home = path.join(root, 'home');
     const configDir = path.join(root, 'config');
     const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'hosts only\n');
     fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
       version: 1,
       hosts: { local: { ssh: 'u@local', port: 22 } },
@@ -566,12 +568,39 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
       FLEET_AGENT_STATE_DIR: stateDir,
       FLEET_SSH_PATH: wrapper,
     };
+    const previousState = process.env.FLEET_AGENT_STATE_DIR;
+    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const client = await connectProcess(agentBinary);
+    try {
+      await syncWorkspace(client, {
+        workspaceId: 'hosts-only',
+        source: project,
+        root: remoteRoot,
+        excludes: [],
+        mode: 'apply',
+      });
+    } finally {
+      client.close();
+      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
+      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+    }
+    const stateDirEntry = path.join(stateDir, 'hosts-only');
+    assert.equal(fs.existsSync(stateDirEntry), true);
 
     const listed = spawnSync(process.execPath, [
       cli, 'workspaces', 'list', '--host', 'local', '--json', '--config-dir', configDir,
     ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
     assert.equal(listed.status, 0, listed.stderr);
-    assert.deepEqual(JSON.parse(listed.stdout), { workspaces: [] });
+    const workspaces = JSON.parse(listed.stdout).workspaces;
+    assert.deepEqual(workspaces.map((entry) => entry.workspaceId), ['hosts-only']);
+    assert.equal(workspaces[0].root, remoteRoot);
+
+    const removed = spawnSync(process.execPath, [
+      cli, 'workspaces', 'remove', 'hosts-only', '--host', 'local', '--yes', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(fs.existsSync(stateDirEntry), false);
+    assert.equal(fs.existsSync(remoteRoot), false);
 
     const unknown = spawnSync(process.execPath, [
       cli, 'workspaces', 'remove', 'ghost', '--host', 'local', '--json', '--config-dir', configDir,
