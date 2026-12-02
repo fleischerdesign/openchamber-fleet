@@ -51,7 +51,7 @@ jobs:
       - name: Transport tests
         run: cargo test --locked --manifest-path transport/Cargo.toml
         env:
-          FLEET_AGENT_BIN: agent/target/debug/fleet-agent
+          FLEET_AGENT_BIN: ${{ github.workspace }}/agent/target/debug/fleet-agent
       - name: Transport build
         run: cargo build --locked --manifest-path transport/Cargo.toml
 
