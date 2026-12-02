@@ -92,12 +92,6 @@ jobs:
             os: ubuntu-22.04
             cross: true
             bins: "fleet-connector fleet-iroh"
-          - target: aarch64-apple-darwin
-            # macos-14 was retired on 2026-11-02; jobs on that label are
-            # cancelled before a runner is assigned. macos-15 is the arm64 successor.
-            os: macos-15
-            cross: false
-            bins: "fleet-iroh"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -139,6 +133,36 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # GitHub does not always allocate an arm64 macOS runner: the job sits in the
+  # queue and is cancelled before any step runs ("not acquired by Runner of type
+  # hosted"). That must not block the release: continue-on-error makes a
+  # cancelled job report success to the release job, which still waits for it
+  # so a successful macOS artifact is included. When no runner is allocated,
+  # the release ships without it.
+  transport-macos:
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build with cargo
+        run: |
+          cargo build --release --locked --manifest-path transport/Cargo.toml \
+            --target aarch64-apple-darwin --bin fleet-iroh
+      - name: Stage the binary
+        run: |
+          mkdir -p dist
+          cp transport/target/aarch64-apple-darwin/release/fleet-iroh \
+            dist/fleet-iroh-aarch64-apple-darwin
+          chmod +x dist/fleet-iroh-aarch64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-transport-aarch64-apple-darwin
+          path: dist/*
+          if-no-files-found: error
+
   nix:
     runs-on: ubuntu-latest
     steps:
@@ -148,7 +172,10 @@ jobs:
         run: nix build .#controller .#fleet-agent .#fleet-transport .#fleet-connector .#fleet-iroh --print-build-logs
 
   release:
-    needs: [extension, agent, transport, nix]
+    # transport-macos is best effort (continue-on-error), so a cancelled macOS
+    # job reports success here and the release still runs; when a runner is
+    # allocated, its artifact is part of the release.
+    needs: [extension, agent, transport, transport-macos, nix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
