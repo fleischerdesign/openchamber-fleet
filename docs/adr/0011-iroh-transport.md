@@ -39,9 +39,12 @@ fleet-iroh connect --node <nodeId> --key <path> [--relay n0|disabled|<url>] [--a
 ```
 
 `id` prints the lowercase hex endpoint ID and creates the key if it is absent. `connect` is the
-spawned mode: protocol bytes on stdin/stdout, diagnostics on stderr. The controller always passes
-`--key`; S1 will settle the key file format and the default path. The connect deadline defaults to
-10 s and the flag exists so tests can shorten it.
+spawned mode: protocol bytes on stdin/stdout, diagnostics on stderr. The key is 32 raw bytes with
+mode 0600; `connect` requires it and never creates it. The controller resolves `FLEET_IROH_KEY` or
+`<FLEET_STATE_DIR or ~/.local/state/openchamber-fleet>/iroh.key`, and the helper from
+`FLEET_IROH_BIN` (relative to the working directory) or `fleet-iroh` on `PATH`. A missing helper is
+a clear transport error, never an SSH fallback. The connect deadline defaults to 10 s and the flag
+exists so tests can shorten it.
 
 One QUIC connection and one bidi stream carry one agent session; a second session MUST NOT share
 the connection. A persistent helper would be a second lifecycle with its own admission and fencing,

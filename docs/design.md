@@ -343,7 +343,10 @@ replaced by the current protocol. Supervisor protocol 3 is the current one; the 
 Rollback note: a 0.14 build cannot read a protocol-3 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
 remove `supervisor.lock` from the state root (`$FLEET_STATE_DIR`, default
-`~/.local/state/openchamber-fleet`) by hand before 0.14 can start a supervisor.
+`~/.local/state/openchamber-fleet`) by hand before 0.14 can start a supervisor. A 0.14 plugin
+beside a live protocol-3 supervisor is not supported: it cannot see the protocol-3 discovery, so it
+would treat that supervisor's running records as orphaned. Do not share one state root between a
+0.15 and a 0.14 install.
 
 Only `REPLICA_POOL_EXHAUSTED` keeps the job queued: its request, pending entry and pin stay, and it
 retries after 1 s, 2 s, 4 s … capped at 30 s. The window ends 10 minutes after `requestedAt`, when
