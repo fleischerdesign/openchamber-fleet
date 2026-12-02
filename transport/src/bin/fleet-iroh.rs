@@ -86,6 +86,8 @@ async fn main() {
             connect_timeout_ms,
         } => run_connect_cli(node, key, relay, addr, connect_timeout_ms).await,
     };
+    // `tokio::io::stdin` uses a blocking pool thread. Returning from `main` would wait for that
+    // thread even after the session ended, so exit explicitly once the bridge has flushed.
     match result {
         Ok(()) => std::process::exit(0),
         Err(error) => {
