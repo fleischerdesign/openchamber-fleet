@@ -5,6 +5,7 @@
 //! limits, revocation and process teardown live here; the agent stays a stdio process.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,9 @@ use crate::{ALPN, CloseCode};
 
 /// Fixed limit for forwarded agent stderr.
 const STDERR_FORWARD_LIMIT: usize = 64 * 1024;
+/// Space kept inside the limit for the truncation marker, so the controller's own cap (also
+/// 64 KiB) forwards the marker instead of dropping it.
+const STDERR_MARKER_RESERVE: usize = 128;
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CHILD_TERM_GRACE: Duration = Duration::from_secs(2);
 const CHILD_KILL_GRACE: Duration = Duration::from_secs(2);
@@ -141,6 +145,7 @@ pub async fn serve(bound: BoundConnector, config: ConnectorConfig, control: Cont
         sockets: _,
     } = bound;
     let config = Arc::new(config);
+    let drain_timeout = config.shutdown_grace() + Duration::from_secs(13);
     let limits = Arc::new(Mutex::new(LimitState::default()));
     let registry = Arc::new(Mutex::new(Registry::default()));
     let mut shutdown_rx = control.subscribe();
@@ -159,6 +164,10 @@ pub async fn serve(bound: BoundConnector, config: ConnectorConfig, control: Cont
 
     let mut sessions = JoinSet::new();
     loop {
+        // A finished task keeps its allocation until it is joined. Denied handshakes and
+        // short-lived sessions are cheap to create, so reap them on every iteration instead of
+        // letting the set grow for the lifetime of the service.
+        while sessions.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown_rx.wait_for(|value| *value) => break,
             incoming = endpoint.accept() => {
@@ -177,10 +186,7 @@ pub async fn serve(bound: BoundConnector, config: ConnectorConfig, control: Cont
 
     control.shutdown();
     let drain = async { while sessions.join_next().await.is_some() {} };
-    if tokio::time::timeout(Duration::from_secs(15), drain)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(drain_timeout, drain).await.is_err() {
         sessions.abort_all();
         while sessions.join_next().await.is_some() {}
     }
@@ -217,8 +223,8 @@ async fn build_endpoint(config: &ConnectorConfig, secret_key: iroh::SecretKey) -
         .alpns(vec![ALPN.to_vec()])
         .transport_config(transport);
 
-    // 0-RTT is opt-in in iroh through `Connecting::into_0rtt`/`Accepting::into_0rtt`. This
-    // transport never calls either, so no connection can carry 0-RTT data.
+    // The TLS layer offers a 0-RTT allowance, so a resuming client can send early data. The
+    // helper never opts into `into_0rtt`, and a 0-RTT stream is refused below before any spawn.
     builder.bind().await.context("bind iroh endpoint")
 }
 
@@ -405,13 +411,7 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
         return;
     }
 
-    let allowlist = match Allowlist::load(&context.config.allowlist) {
-        Ok(allowlist) => allowlist,
-        Err(error) => {
-            eprintln!("fleet-connector: allowlist denied all for {peer}: {error:#}");
-            Allowlist::default()
-        }
-    };
+    let allowlist = load_allowlist(&context.config.allowlist, peer);
     if !allowlist.contains(&peer) {
         close_and_wait(&conn, CloseCode::Denied, "peer is not allowlisted").await;
         return;
@@ -424,6 +424,13 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
 
     let (allow_tx, mut allow_rx) = watch::channel(true);
     let _registry = context.register(peer, allow_tx);
+
+    // Re-read after registering. A SIGHUP revalidation that runs between the first load and the
+    // registration would otherwise miss this session until the next periodic check.
+    if !load_allowlist(&context.config.allowlist, peer).contains(&peer) {
+        close_and_wait(&conn, CloseCode::Denied, "peer is not allowlisted").await;
+        return;
+    }
     let mut shutdown_rx = context.control.subscribe();
 
     let first = loop {
@@ -436,7 +443,10 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
             }
             _ = allow_rx.wait_for(|value| !*value) => break FirstStream::Revoked,
             _ = shutdown_rx.wait_for(|value| *value) => break FirstStream::Shutdown,
-            _ = conn.accept_uni() => break FirstStream::Protocol,
+            result = conn.accept_uni() => break match result {
+                Ok(_) => FirstStream::Protocol,
+                Err(_) => FirstStream::Closed,
+            },
             _ = conn.closed() => break FirstStream::Closed,
         }
     };
@@ -503,6 +513,16 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
         shutdown_rx,
     )
     .await;
+}
+
+fn load_allowlist(path: &Path, peer: EndpointId) -> Allowlist {
+    match Allowlist::load(path) {
+        Ok(allowlist) => allowlist,
+        Err(error) => {
+            eprintln!("fleet-connector: allowlist denied all for {peer}: {error:#}");
+            Allowlist::default()
+        }
+    }
 }
 
 fn spawn_agent(config: &ConnectorConfig) -> Result<Child> {
@@ -638,6 +658,9 @@ async fn supervise(
             Ok(None) => {}
             Err(error) => {
                 eprintln!("fleet-connector: wait for agent failed: {error}");
+                if end == SessionEnd::Running {
+                    end = SessionEnd::Lost;
+                }
                 break;
             }
         }
@@ -679,6 +702,28 @@ async fn supervise(
         let _ = task.await;
     }
     let _ = stdin_done;
+
+    let close = match end {
+        SessionEnd::Lost => None,
+        SessionEnd::Running | SessionEnd::ChildExited | SessionEnd::PeerEof => Some(CloseCode::Ok),
+        SessionEnd::Protocol => Some(CloseCode::Protocol),
+        SessionEnd::Revoked => Some(CloseCode::Revoked),
+        SessionEnd::Shutdown => Some(CloseCode::Shutdown),
+    };
+
+    // A revoked, stopping or misbehaving peer must not keep receiving agent output, and the helper
+    // must see the close code instead of a clean EOF after a slow drain.
+    if let Some(code) = close {
+        if code != CloseCode::Ok {
+            conn.close(code.varint(), &[]);
+            let _ = tokio::time::timeout(CLOSE_DELIVERY_GRACE, conn.closed()).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            monitor_task.abort();
+            return Some(code);
+        }
+    }
+
     if tokio::time::timeout(Duration::from_secs(6), &mut stdout_task)
         .await
         .is_err()
@@ -693,13 +738,6 @@ async fn supervise(
     }
     monitor_task.abort();
 
-    let close = match end {
-        SessionEnd::Lost => None,
-        SessionEnd::Running | SessionEnd::ChildExited | SessionEnd::PeerEof => Some(CloseCode::Ok),
-        SessionEnd::Protocol => Some(CloseCode::Protocol),
-        SessionEnd::Revoked => Some(CloseCode::Revoked),
-        SessionEnd::Shutdown => Some(CloseCode::Shutdown),
-    };
     if let Some(code) = close {
         conn.close(code.varint(), &[]);
         let _ = tokio::time::timeout(CLOSE_DELIVERY_GRACE, conn.closed()).await;
@@ -722,7 +760,8 @@ async fn forward_stderr(mut stderr: tokio::process::ChildStderr, mut send: SendS
                     dropped += read as u64;
                     continue;
                 }
-                let remaining = STDERR_FORWARD_LIMIT.saturating_sub(forwarded);
+                let remaining =
+                    (STDERR_FORWARD_LIMIT - STDERR_MARKER_RESERVE).saturating_sub(forwarded);
                 let take = read.min(remaining);
                 if take > 0 {
                     match send.write_all(&buffer[..take]).await {

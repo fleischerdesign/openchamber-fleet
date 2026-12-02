@@ -93,7 +93,7 @@ fn create(path: &Path) -> Result<SecretKey> {
                 .with_context(|| format!("restrict key {}", path.display()))?;
             Ok(key)
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => read(path),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => load_existing_strict(path),
         Err(error) => Err(error).with_context(|| format!("create key {}", path.display())),
     }
 }

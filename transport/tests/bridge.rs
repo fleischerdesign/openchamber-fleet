@@ -210,15 +210,21 @@ async fn oversized_stderr_is_truncated_with_a_marker() {
         .await
         .expect("stderr timed out")
         .expect("stderr task");
+    let forwarded = 64 * 1024 - 128;
     assert!(
-        stderr.starts_with(&"e".repeat(64 * 1024)),
+        stderr.starts_with(&"e".repeat(forwarded)),
         "forwarded {} bytes before the marker",
         stderr.len()
     );
     assert!(
-        stderr.contains("[fleet-connector: dropped 6144 bytes]"),
+        stderr.contains("[fleet-connector: dropped 6272 bytes]"),
         "marker missing: {:?}",
-        &stderr[64 * 1024..]
+        &stderr[forwarded..]
+    );
+    assert!(
+        !stderr.contains("[fleet-iroh: dropped"),
+        "the helper must pass the connector's marker through: {:?}",
+        &stderr[forwarded..]
     );
     server.shutdown().await;
 }

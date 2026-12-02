@@ -91,7 +91,14 @@ async fn main() {
     match result {
         Ok(()) => std::process::exit(0),
         Err(error) => {
-            eprintln!("fleet-iroh: {}: {}", error.slug, error.message);
+            if fleet_transport::client::stderr_trailing_partial() {
+                eprintln!();
+            }
+            eprintln!(
+                "fleet-iroh: {}: {}",
+                error.slug,
+                fleet_transport::client::sanitize_diagnostic(&error.message)
+            );
             std::process::exit(i32::from(error.exit));
         }
     }

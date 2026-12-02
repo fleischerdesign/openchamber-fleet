@@ -5,8 +5,6 @@
 //! revalidation; a missing, unreadable, malformed or group/other-writable file admits nobody.
 
 use std::collections::HashSet;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -21,27 +19,9 @@ impl Allowlist {
     /// Load and validate the file. Any error means "deny everyone"; callers decide whether that
     /// is fatal (`check`) or a deny-all state logged and continued (`run`).
     pub fn load(path: &Path) -> Result<Self> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                bail!("allowlist {} does not exist", path.display());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("stat allowlist {}", path.display()));
-            }
-        };
-        if !metadata.is_file() {
-            bail!("allowlist {} is not a regular file", path.display());
-        }
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode & 0o022 != 0 {
-            bail!(
-                "allowlist {} is group/other writable ({mode:04o}); refusing every peer",
-                path.display()
-            );
-        }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read allowlist {}", path.display()))?;
+        let data = crate::trust::read_trusted_file(path, "allowlist", 1024 * 1024)?;
+        let text = String::from_utf8(data)
+            .with_context(|| format!("allowlist {} is not UTF-8", path.display()))?;
         Self::parse(&text).with_context(|| format!("parse allowlist {}", path.display()))
     }
 

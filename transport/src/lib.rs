@@ -10,6 +10,7 @@ pub mod client;
 pub mod config;
 pub mod connector;
 pub mod key;
+pub mod trust;
 
 /// The only ALPN this transport speaks.
 pub const ALPN: &[u8] = b"openchamber-fleet/agent-stdio/1";

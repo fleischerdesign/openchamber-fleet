@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use iroh::address_lookup::{DnsAddressLookup, PkarrResolver};
@@ -16,6 +16,94 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 
 use crate::config::RelaySetting;
 use crate::{ALPN, CloseCode};
+
+/// Forwarded agent stderr is capped on both sides of the connection.
+const STDERR_FORWARD_LIMIT: usize = 64 * 1024;
+/// Input characters kept from a peer-controlled diagnostic; escapes can expand them somewhat.
+const DIAGNOSTIC_MESSAGE_LIMIT: usize = 2000;
+/// 0 = no agent stderr forwarded, 1 = last byte is not a newline, 2 = last byte is a newline.
+static STDERR_LAST: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the forwarded agent stderr ended in the middle of a line.
+pub fn stderr_trailing_partial() -> bool {
+    STDERR_LAST.load(Ordering::SeqCst) == 1
+}
+
+/// A diagnostic that is always one line: control characters and newlines are escaped, and a
+/// peer-controlled message cannot forge a second `fleet-iroh: <slug>:` line.
+pub fn sanitize_diagnostic(message: &str) -> String {
+    let mut out = String::new();
+    for (index, character) in message.chars().enumerate() {
+        if index == DIAGNOSTIC_MESSAGE_LIMIT {
+            out.push('…');
+            break;
+        }
+        out.extend(character.escape_debug());
+    }
+    out
+}
+
+struct StderrSummary {
+    #[allow(dead_code)] // read by the cap test
+    forwarded: usize,
+    #[allow(dead_code)]
+    dropped: u64,
+    last: Option<u8>,
+}
+
+/// Forward at most [`STDERR_FORWARD_LIMIT`] bytes, keep draining, and mark the truncation. The
+/// controller must not trust the node to cap its own stderr.
+async fn copy_stderr<R, W>(mut read: R, mut write: W) -> std::io::Result<StderrSummary>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut forwarded = 0usize;
+    let mut dropped = 0u64;
+    let mut last = None;
+    let mut writable = true;
+    loop {
+        let read = match read.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => return Err(error),
+        };
+        let take = read.min(STDERR_FORWARD_LIMIT.saturating_sub(forwarded));
+        if take > 0 && writable {
+            match write.write_all(&buffer[..take]).await {
+                Ok(()) => {
+                    forwarded += take;
+                    last = Some(buffer[take - 1]);
+                }
+                Err(_) => {
+                    writable = false;
+                    dropped += take as u64;
+                }
+            }
+        } else {
+            dropped += take as u64;
+        }
+        dropped += (read - take) as u64;
+    }
+    if dropped > 0 && writable {
+        let prefix = if last.is_some() && last != Some(b'\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let marker = format!("{prefix}[fleet-iroh: dropped {dropped} bytes]\n");
+        let _ = write.write_all(marker.as_bytes()).await;
+    }
+    let _ = write.flush().await;
+    Ok(StderrSummary {
+        forwarded,
+        dropped,
+        last,
+    })
+}
 
 /// A helper failure, carrying the exit code and the slug printed before the message.
 #[derive(Debug, Clone)]
@@ -213,11 +301,17 @@ async fn bridge(conn: Connection) -> HelperResult<()> {
 
     let uni_conn = conn.clone();
     let mut stderr_task = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt as _;
-        if let Ok(mut uni) = uni_conn.accept_uni().await {
-            let mut stderr = tokio::io::stderr();
-            let _ = tokio::io::copy(&mut uni, &mut stderr).await;
-            let _ = stderr.flush().await;
+        if let Ok(uni) = uni_conn.accept_uni().await {
+            if let Ok(summary) = copy_stderr(uni, tokio::io::stderr()).await {
+                STDERR_LAST.store(
+                    match summary.last {
+                        Some(b'\n') => 2,
+                        Some(_) => 1,
+                        None => 0,
+                    },
+                    Ordering::SeqCst,
+                );
+            }
         }
     });
 
@@ -437,5 +531,55 @@ mod tests {
         assert_eq!(echoed, b"relay");
         assert_eq!(accept.await.expect("join"), b"relay");
         let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+    }
+
+    #[tokio::test]
+    async fn helper_stderr_is_capped_with_a_marker() {
+        let (mut producer, stderr_input) = tokio::io::duplex(8 * 1024);
+        let payload = vec![b'e'; 128 * 1024];
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            producer.write_all(&payload).await.unwrap();
+            producer.shutdown().await.unwrap();
+        });
+
+        let (sink, mut sink_read) = tokio::io::duplex(256 * 1024);
+        let collector = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut out = Vec::new();
+            sink_read.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        let summary = super::copy_stderr(stderr_input, sink).await.unwrap();
+        writer.await.unwrap();
+        let out = collector.await.unwrap();
+
+        assert_eq!(summary.forwarded, STDERR_FORWARD_LIMIT);
+        assert_eq!(
+            summary.dropped,
+            (128 * 1024 - STDERR_FORWARD_LIMIT) as u64,
+            "the helper must drain and count the rest"
+        );
+        assert_eq!(summary.last, Some(b'e'));
+        assert!(out.starts_with(&vec![b'e'; STDERR_FORWARD_LIMIT]));
+        let tail = String::from_utf8_lossy(&out[STDERR_FORWARD_LIMIT..]);
+        assert!(
+            tail.contains("[fleet-iroh: dropped 65536 bytes]"),
+            "marker missing: {tail:?}"
+        );
+        assert_eq!(out.len(), STDERR_FORWARD_LIMIT + tail.len());
+    }
+
+    #[test]
+    fn diagnostics_are_one_line_and_bounded() {
+        let text = sanitize_diagnostic("boom\nfleet-iroh: denied: fake\u{1b}[31m");
+        assert!(!text.contains('\n'));
+        assert!(text.contains("\\n"), "{text}");
+        assert!(text.contains("\\u{1b}"), "{text}");
+
+        let long = sanitize_diagnostic(&"x".repeat(5000));
+        assert!(long.ends_with('…'));
+        assert!(long.chars().count() <= DIAGNOSTIC_MESSAGE_LIMIT + 1);
     }
 }

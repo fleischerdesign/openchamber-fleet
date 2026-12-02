@@ -149,9 +149,8 @@ pub struct ConnectorConfig {
 
 impl ConnectorConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read connector config {}", path.display()))?;
-        let config: ConnectorConfig = serde_json::from_str(&text)
+        let data = crate::trust::read_trusted_file(path, "connector config", 1024 * 1024)?;
+        let config: ConnectorConfig = serde_json::from_slice(&data)
             .with_context(|| format!("parse connector config {}", path.display()))?;
         config.validate()?;
         Ok(config)
@@ -172,6 +171,17 @@ impl ConnectorConfig {
             if !path.is_absolute() {
                 bail!("connector config {name} must be an absolute path");
             }
+        }
+        for (name, value) in &self.agent_env {
+            if name.is_empty() || name.contains('=') || name.contains('\0') {
+                bail!("agentEnv key {name:?} must be non-empty and contain no '=' or NUL");
+            }
+            if value.contains('\0') {
+                bail!("agentEnv value for {name:?} contains NUL");
+            }
+        }
+        if self.shutdown_grace_ms > 60_000 {
+            bail!("shutdownGraceMs must be at most 60000");
         }
         if !(1..=MAX_SESSIONS_PER_PEER).contains(&self.limits.sessions_per_peer) {
             bail!(
@@ -214,18 +224,10 @@ impl ConnectorConfig {
     }
 }
 
-/// A node-side `check` verifies that the agent path is a file the connector may execute.
+/// A node-side `check` verifies that `run` could spawn the agent at all: a trusted regular file
+/// with an execute bit.
 pub fn check_agent_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::metadata(path)
-        .with_context(|| format!("stat agent executable {}", path.display()))?;
-    if !metadata.is_file() {
-        bail!("agent path {} is not a regular file", path.display());
-    }
-    if metadata.permissions().mode() & 0o111 == 0 {
-        bail!("agent path {} is not executable", path.display());
-    }
-    Ok(())
+    crate::trust::require_trusted_executable(path)
 }
 
 fn absolute_path<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
@@ -362,5 +364,31 @@ mod tests {
         let mut value = minimal();
         value["bind"] = serde_json::json!("0.0.0.0");
         assert!(parse(value).is_err());
+    }
+
+    #[test]
+    fn agent_env_names_and_values_are_validated() {
+        let mut value = minimal();
+        value["agentEnv"] = serde_json::json!({"A=B": "x"});
+        assert!(parse(value).is_err());
+
+        let mut value = minimal();
+        value["agentEnv"] = serde_json::json!({"A": "x\u{0}y"});
+        assert!(parse(value).is_err());
+
+        let mut value = minimal();
+        value["agentEnv"] = serde_json::json!({"FLEET_AGENT_STATE_DIR": "/tmp/state"});
+        assert!(parse(value).is_ok());
+    }
+
+    #[test]
+    fn shutdown_grace_is_bounded() {
+        let mut value = minimal();
+        value["shutdownGraceMs"] = serde_json::json!(60_001);
+        assert!(parse(value).is_err());
+
+        let mut value = minimal();
+        value["shutdownGraceMs"] = serde_json::json!(60_000);
+        assert!(parse(value).is_ok());
     }
 }
