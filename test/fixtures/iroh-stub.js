@@ -31,9 +31,10 @@ if (failure) {
   const separator = failure.indexOf(':');
   const slug = separator < 0 ? failure : failure.slice(0, separator);
   const code = separator < 0 ? 1 : Number(failure.slice(separator + 1));
-  process.stderr.write(`fleet-iroh: ${slug}: stub failure\n`);
-  // Let the controller read stderr before stdout reaches EOF.
-  setTimeout(() => process.exit(Number.isInteger(code) && code > 0 ? code : 1), 25);
+  // Exit only after the pipe has accepted the diagnostic; a timer races the controller's read.
+  process.stderr.write(`fleet-iroh: ${slug}: stub failure\n`, () => {
+    process.exit(Number.isInteger(code) && code > 0 ? code : 1);
+  });
 } else {
   startAgent();
 }
