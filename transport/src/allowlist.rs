@@ -57,7 +57,7 @@ impl Allowlist {
             if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 bail!("line {}: endpoint id must be 64 hex characters", index + 1);
             }
-            let peer: EndpointId = id.parse().map_err(|error| {
+            let peer: EndpointId = id.to_ascii_lowercase().parse().map_err(|error| {
                 anyhow::anyhow!("line {}: invalid endpoint id: {error}", index + 1)
             })?;
             // `EndpointId::Display` is lowercase hex, so parsing canonicalizes the spelling.
