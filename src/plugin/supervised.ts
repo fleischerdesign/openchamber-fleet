@@ -18,6 +18,7 @@ import { AgentError } from '../v1/errors.js';
 import type { StartJobInput } from './jobs.js';
 import { requestTransportFields } from './jobs.js';
 import { isStoredJob, markNotified, notificationID, notifyJob, storageKey } from './notify.js';
+import { mayAccessSession, sessionAccessCache } from './session-access.js';
 import type { PluginContext, StoredJob } from './types.js';
 
 export interface SupervisedJobOptions {
@@ -180,7 +181,9 @@ export class SupervisedJobRegistry {
   async status(jobId: string, sessionID: string): Promise<StoredJob | null> {
     const record = this.store.readJob(jobId);
     if (!record) return null;
-    if (record.sessionID !== sessionID) throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+    if (!(await mayAccessSession(this.ctx, sessionID, record.sessionID))) {
+      throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+    }
     if (!isTerminal(record.state)) this.watch(jobId);
     return this.stored(record);
   }
@@ -192,16 +195,20 @@ export class SupervisedJobRegistry {
     } catch {
       return [];
     }
-    return jobs
-      .filter((record) => record.sessionID === sessionID)
-      .map((record) => this.stored(record))
-      .slice(0, 50);
+    const allowed = sessionAccessCache(this.ctx);
+    const visible: StoredJob[] = [];
+    for (const record of jobs) {
+      if (await allowed(sessionID, record.sessionID)) visible.push(this.stored(record));
+    }
+    return visible.slice(0, 50);
   }
 
   async cancel(jobId: string, sessionID: string): Promise<StoredJob | null> {
     const record = this.store.readJob(jobId);
     if (!record) return null;
-    if (record.sessionID !== sessionID) throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+    if (!(await mayAccessSession(this.ctx, sessionID, record.sessionID))) {
+      throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+    }
     if (isTerminal(record.state)) return this.stored(record);
 
     if (!this.present()) {

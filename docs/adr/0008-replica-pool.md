@@ -376,6 +376,35 @@ registry.lock  (EX, milliseconds: root reservation, state/meta writes, eviction)
 - A claim lock is never acquired while holding the store lock or the registry lock for longer than
   the creation/eviction critical section.
 
+### Workspace identity and leftovers
+
+A checkout-scoped project (`scope: checkout`) derives the workspace id from the project identity
+(the git remote) plus the resolved real path of the checkout root. It yields
+`<basename>-<hash>`. Hosts, excludes and roots are shared project settings; stores, pins, replica
+roots and claims are never shared between checkouts. Moving or renaming a checkout creates a new
+workspace.
+
+A worktree that is deleted or moved therefore leaves a workspace that no session directory can
+reach again. Cleanup stays explicit in this cut: `fleet workspaces list --sizes` shows the roots,
+`fleet workspaces remove <id> --host <alias>` plans and then removes one. A later `workspaces prune`
+must limit itself to `origin: created`, require every replica to be idle (`lastUsedAt`) for more
+than the configured age, require no unexpired pin, no journal and no live claim under the same
+locks as `remove`, default to a dry run, and run only when the user or a scheduled task starts it.
+Nothing deletes a workspace root automatically. That prune is S3 work.
+
+### Capacity (non-goal)
+
+This cut has no quota across a whole host. The enforced bounds are `maxReplicas` (default 4) per
+(endpoint, workspace) and `MAX_ACTIVE_JOBS` (8) per supervisor; both count admitted work, not
+disk. Each checkout brings its own store, and blobs are not shared between workspaces, so disk is
+the dimension that grows with worktrees. That is a cost, not a correctness rule: a full disk makes
+an operation fail, and the temp-file, rename and fsync steps above keep the store and replicas
+intact.
+
+Revisit the non-goal only on `ENOSPC` during sync or materialization, or when
+`fleet workspaces list --sizes` crosses a set share of the filesystem. A host-wide replica counter
+would be a new global concept and needs that evidence first.
+
 ## Compatibility
 
 0.13 is a clean break; see ADR-0009. Controller and agent speak protocol 1.3 only. A mismatch is

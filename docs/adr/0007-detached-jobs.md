@@ -107,6 +107,27 @@ States are `queued`, `starting`, `running`, `cancel-requested`, `succeeded`, `fa
 request file and are removed when the supervisor claims it. Records keep the argv the user approved
 and the 4 KiB output tails, as 0.5.0 already does.
 
+### Ownership and access
+
+A job belongs to the session that started it. That session owns the record and receives the one
+synthetic notification; no other session is woken. Sessions **above the owner** in the parent
+chain may list, inspect and cancel the job: a lead can stop a hung gate without deleting the child
+that holds the context. Siblings, descendants and unrelated sessions are denied.
+
+The chain is resolved when access is requested (`parentID`, walked upward from the owner, depth
+capped at 16). A failed lookup, a missing parent or a cycle denies; the check never widens. A
+deleted intermediate session therefore cuts a grandparent off from the descendant's jobs; that is
+fail-closed, not a fallback to the child's workspace. `parentID` is the runtime contract: the
+installed OpenCode 2.3.2 schema declares it, and a runtime that omits it denies every ancestor
+read.
+
+A cancel is a request. The runtime or the supervisor settles the record in a terminal state, and
+the owner is still woken (`resume: true`), so the outcome reaches the lead through the normal child
+report.
+
+The record lives and dies with its session. `session.deleted` cancels the job; it is never
+reassigned to a parent. A lead that needs a result keeps the child alive or runs the job itself.
+
 ### Lifecycle
 
 > **Superseded for the lease/claim flow:** ADR-0008 and ADR-0009 replace the workspace-lease step

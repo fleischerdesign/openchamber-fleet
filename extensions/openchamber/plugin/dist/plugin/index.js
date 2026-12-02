@@ -42,18 +42,24 @@ function agentPath() {
     return process.env.FLEET_AGENT_PATH ?? 'fleet-agent';
 }
 async function sessionDirectoryOf(ctx, context) {
-    let directory = ctx.location?.directory ?? process.cwd();
     const sessionID = context?.sessionID;
-    if (sessionID && ctx.session) {
-        try {
-            const info = await ctx.session.get({ sessionID });
-            const value = info?.location?.directory;
-            if (typeof value === 'string' && value.startsWith('/'))
-                directory = value;
-        }
-        catch {
-            // The location or server cwd remains a useful, explicit fallback.
-        }
+    // Without a session there is nothing to resolve: CLI runs and direct tests carry no session.
+    if (!sessionID)
+        return ctx.location?.directory ?? process.cwd();
+    if (!ctx.session) {
+        throw new AgentError('SESSION_UNRESOLVED', `cannot resolve the workspace of session ${sessionID}: the plugin context has no session API`);
+    }
+    let info;
+    try {
+        info = await ctx.session.get({ sessionID });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new AgentError('SESSION_UNRESOLVED', `cannot resolve the workspace of session ${sessionID}: ${message}`);
+    }
+    const directory = info?.location?.directory;
+    if (typeof directory !== 'string' || !directory.startsWith('/')) {
+        throw new AgentError('SESSION_UNRESOLVED', `cannot resolve the workspace of session ${sessionID}: the session has no absolute directory`);
     }
     return directory;
 }
@@ -910,12 +916,13 @@ export default {
             });
             tools.add({
                 name: 'fleet_jobs',
-                description: 'List this session\'s background jobs, newest first.',
+                description: 'List background jobs of this session and its child sessions, newest first.',
                 options: { codemode: false },
                 input: schema({}),
                 output: output({
                     jobs: { type: 'array', items: schema({
                             jobId: string,
+                            owner: string,
                             target: string,
                             host: string,
                             commandLabel: string,
@@ -924,9 +931,10 @@ export default {
                             stateLabel: string,
                             runLabel: string,
                             exitLabel: string,
-                        }, ['jobId', 'target', 'host', 'commandLabel', 'state', 'stateLabel', 'runLabel', 'exitLabel']) },
+                        }, ['jobId', 'owner', 'target', 'host', 'commandLabel', 'state', 'stateLabel', 'runLabel', 'exitLabel']) },
                     items: { type: 'array', items: schema({
                             jobId: string,
+                            owner: string,
                             target: string,
                             host: string,
                             commandLabel: string,
@@ -935,12 +943,13 @@ export default {
                             stateLabel: string,
                             runLabel: string,
                             exitLabel: string,
-                        }, ['jobId', 'target', 'host', 'commandLabel', 'state', 'stateLabel', 'runLabel', 'exitLabel']) },
+                        }, ['jobId', 'owner', 'target', 'host', 'commandLabel', 'state', 'stateLabel', 'runLabel', 'exitLabel']) },
                 }, ['jobs', 'items']),
                 async execute(_input, context) {
                     const jobs = await registry.list(sessionIDOf(context));
                     const rows = jobs.map((record) => ({
                         jobId: record.jobId,
+                        owner: record.sessionID,
                         target: record.target ?? 'workspace',
                         host: record.host,
                         commandLabel: commandLabelOf(record.argv),
@@ -1242,7 +1251,7 @@ export default {
             });
             tools.add({
                 name: 'fleet_job_status',
-                description: 'Show the state and bounded output tail of a background Fleet job. The job record carries its own host and target.',
+                description: 'Show the state and bounded output tail of a background Fleet job. The job must belong to this session or to a session below it.',
                 options: { codemode: false },
                 input: schema({ jobId: string }, ['jobId']),
                 output: output({
@@ -1267,7 +1276,7 @@ export default {
             });
             tools.add({
                 name: 'fleet_job_cancel',
-                description: 'Request cancellation of a background Fleet job by id. The final state reports the real outcome.',
+                description: 'Request cancellation of a background Fleet job by id. The job must belong to this session or to a session below it.',
                 options: { codemode: false, permission: 'fleet.job.cancel' },
                 input: schema({ jobId: string }, ['jobId']),
                 output: output({

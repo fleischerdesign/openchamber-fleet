@@ -30,6 +30,8 @@ export interface ToolList {
 
 export interface SessionInfo {
   location?: { directory?: string };
+  /** Set on child sessions; top-level sessions omit it or report null. */
+  parentID?: string | null;
 }
 
 export interface SyntheticInput {
