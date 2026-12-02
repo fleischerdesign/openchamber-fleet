@@ -94,12 +94,16 @@
     {
       packages = each (pkgs: {
         fleet-agent = mkAgent pkgs;
-        fleet-transport = mkTransport pkgs;
         fleet-connector = mkBundledBin pkgs "connector" "fleet-connector";
         fleet-iroh = mkBundledBin pkgs "iroh" "fleet-iroh";
         controller = mkController pkgs;
         extension = mkExtension pkgs;
-        default = mkAgent pkgs;
+        default =
+          (mkController pkgs).overrideAttrs (previous: {
+            meta = (previous.meta or { }) // {
+              mainProgram = "fleet";
+            };
+          });
       });
 
       nixosModules.fleet-connector =
@@ -132,6 +136,7 @@
         pkgs:
         {
           agent = mkAgent pkgs;
+          transport = mkTransport pkgs;
           extension = mkExtension pkgs;
           build-and-test = pkgs.buildNpmPackage {
             pname = "openchamber-fleet-checks";
