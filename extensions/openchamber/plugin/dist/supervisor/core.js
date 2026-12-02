@@ -2,7 +2,7 @@
 import { AgentError } from '../v1/errors.js';
 import { connectHost, startExecCommand, unpinManifest } from '../v1/operations.js';
 import { JobStore } from '../jobs/store.js';
-import { DEFAULT_MAX_REPLICAS, MAX_ACTIVE_JOBS, isStartRequest, isTerminal, transportOfJobHost, } from '../jobs/protocol.js';
+import { DEFAULT_MAX_REPLICAS, MAX_ACTIVE_JOBS, isStartRequest, isTerminal, startTransportOptions, transportOfJobHost, } from '../jobs/protocol.js';
 import { endpointIdentity } from '../v1/transport.js';
 const RETRY_WINDOW_MS = 10 * 60 * 1000;
 const RETRY_BASE_MS = 1_000;
@@ -378,11 +378,7 @@ export class SupervisorCore {
         let client;
         let handle;
         try {
-            client = await this.executor.connect(record.host, {
-                agentPath: request.agentPath,
-                ...(request.sshEnv === undefined ? {} : { env: request.sshEnv }),
-                ...(request.sshPath === undefined ? {} : { sshPath: request.sshPath }),
-            });
+            client = await this.executor.connect(record.host, startTransportOptions(request));
             if (this.stopping || (this.requireLock && !this.store.ownsLock(this.supervisor.instance))) {
                 await this.releasePin(request, client);
                 client.close();
@@ -664,11 +660,7 @@ export class SupervisorCore {
             return;
         let owned;
         try {
-            owned = client ?? await this.executor.connect(request.host, {
-                agentPath: request.agentPath,
-                ...(request.sshEnv === undefined ? {} : { env: request.sshEnv }),
-                ...(request.sshPath === undefined ? {} : { sshPath: request.sshPath }),
-            });
+            owned = client ?? await this.executor.connect(request.host, startTransportOptions(request));
             await unpinManifest(owned, { workspaceId: request.workspace, pinId: request.pinId });
         }
         catch (error) {

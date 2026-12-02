@@ -1,4 +1,5 @@
 /** Background Fleet jobs owned by one OpenCode plugin runtime. */
+import path from 'node:path';
 import { jobKey } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, startExecCommand } from '../v1/operations.js';
@@ -6,6 +7,38 @@ import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } fr
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown', 'interrupted']);
 const defaultExecutor = { connect: connectSsh, start: startExecCommand };
+function requireAbsolute(value, name) {
+    if (value === undefined || value.length === 0 || !path.isAbsolute(value)) {
+        throw new AgentError('INVALID_REQUEST', `an iroh background job needs an absolute ${name}`);
+    }
+    return value;
+}
+/** Connection options for an in-process job; the supervisor uses the same request fields. */
+export function connectOptionsOf(input) {
+    if (input.host.transport.kind === 'ssh') {
+        if (input.agentPath === undefined || input.agentPath.length === 0) {
+            throw new AgentError('INVALID_REQUEST', 'an SSH background job needs an agent path');
+        }
+        return { agentPath: input.agentPath };
+    }
+    return {
+        helperPath: requireAbsolute(input.helperPath, 'helperPath'),
+        keyPath: requireAbsolute(input.keyPath, 'keyPath'),
+    };
+}
+/** The transport fields a StartRequest carries; SSH and iroh never mix. */
+export function requestTransportFields(input) {
+    if (input.host.transport.kind === 'ssh') {
+        if (input.agentPath === undefined || input.agentPath.length === 0) {
+            throw new AgentError('INVALID_REQUEST', 'an SSH background job needs an agent path');
+        }
+        return { agentPath: input.agentPath };
+    }
+    return {
+        helperPath: requireAbsolute(input.helperPath, 'helperPath'),
+        keyPath: requireAbsolute(input.keyPath, 'keyPath'),
+    };
+}
 export class FleetJobRegistry {
     ctx;
     agentPath;
@@ -75,7 +108,7 @@ export class FleetJobRegistry {
         input.startupSignal?.addEventListener('abort', onAbort, { once: true });
         if (input.startupSignal?.aborted)
             startup.abort();
-        const client = await this.executor.connect(input.host, { agentPath: input.agentPath });
+        const client = await this.executor.connect(input.host, connectOptionsOf(input));
         let handle;
         try {
             handle = await this.executor.start(client, {

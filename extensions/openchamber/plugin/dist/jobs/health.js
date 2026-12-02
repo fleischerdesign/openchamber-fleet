@@ -1,6 +1,6 @@
 /** Liveness checks for the detached supervisor, shared by the plugin and the service. */
 import os from 'node:os';
-import { HEARTBEAT_STALE_MS, SUPERVISOR_PROTOCOL, } from './protocol.js';
+import { HEARTBEAT_STALE_MS, SUPERVISOR_PROTOCOL, SUPERVISOR_PROTOCOLS, } from './protocol.js';
 const BOOT_TOLERANCE_MS = 10_000;
 const CLOCK_SKEW_MS = 5_000;
 export function currentBootTime(now = Date.now()) {
@@ -20,9 +20,9 @@ export function pidAlive(pid) {
         return error.code === 'EPERM';
     }
 }
-/** Any live supervisor, including protocol 1, which this build must coexist with. */
+/** Any live supervisor this build recognises (protocols 1, 2 or 3). */
 export function supervisorAlive(record, now = Date.now()) {
-    if (!record || (record.protocol !== 1 && record.protocol !== SUPERVISOR_PROTOCOL))
+    if (!record || !SUPERVISOR_PROTOCOLS.has(record.protocol))
         return false;
     if (!sameBoot(record.bootTime, currentBootTime(now)))
         return false;
@@ -58,7 +58,7 @@ export function supervisorVersionDecision(record, version) {
 }
 /** A lock without discovery is a supervisor that is still starting; do not spawn a second. */
 export function lockActive(lock, now = Date.now()) {
-    if (!lock || (lock.protocol !== 1 && lock.protocol !== SUPERVISOR_PROTOCOL))
+    if (!lock || !SUPERVISOR_PROTOCOLS.has(lock.protocol))
         return false;
     if (!sameBoot(lock.bootTime, currentBootTime(now)))
         return false;

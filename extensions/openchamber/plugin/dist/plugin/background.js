@@ -1,7 +1,7 @@
 /** Routes background work to the detached supervisor when it is available. */
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, unpinManifest } from '../v1/operations.js';
-import { FleetJobRegistry } from './jobs.js';
+import { FleetJobRegistry, connectOptionsOf } from './jobs.js';
 import { SupervisedJobRegistry } from './supervised.js';
 export class BackgroundJobs {
     ctx;
@@ -39,7 +39,7 @@ export class BackgroundJobs {
         if (input.pinId === undefined)
             return;
         try {
-            const client = await this.connect(input.host, { agentPath: input.agentPath });
+            const client = await this.connect(input.host, connectOptionsOf(input));
             try {
                 await unpinManifest(client, { workspaceId: input.config.name, pinId: input.pinId });
             }

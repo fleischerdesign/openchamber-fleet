@@ -12,7 +12,7 @@ import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../v1/errors.js';
 import { transferSourceIdentity, transferTargetIdentity, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../v1/operations.js';
-import { endpointFields, endpointIdentity } from '../v1/transport.js';
+import { endpointFields, endpointIdentity, connectionOptionsFor } from '../v1/transport.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
@@ -177,7 +177,7 @@ function progressReporter(context) {
     };
 }
 async function withClient(host, context, run, options = {}) {
-    const client = await connectHost(host, { agentPath: agentPath() });
+    const client = await connectHost(host, connectionOptionsFor(host.transport, agentPath()));
     if (context?.signal?.aborted) {
         client.close();
         throw new AgentError('CANCELLED', 'operation cancelled');
@@ -666,7 +666,7 @@ export default {
                             owner: ownerOf(context),
                             ...hostPolicy(host),
                             startupSignal: context?.signal,
-                            agentPath: agentPath(),
+                            ...connectionOptionsFor(host.transport, agentPath()),
                         });
                         return jsonResult(backgroundExecOutput(config, host, exec.argv, record), {
                             host: host.alias,
@@ -824,7 +824,7 @@ export default {
                             ...hostPolicy(host),
                             target: selected,
                             startupSignal: context?.signal,
-                            agentPath: agentPath(),
+                            ...connectionOptionsFor(host.transport, agentPath()),
                         });
                         return jsonResult(runOutput(config, host, exec.argv, true, record.state, prepared.sync, null, record.jobId, record.supervised === true, selected, record.replicaId), {
                             host: host.alias,
@@ -1004,8 +1004,8 @@ export default {
                         destination: target,
                         replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
                     }, [`${path.dirname(target)}/*`]);
-                    const endpoint = endpointFields(host.transport);
-                    await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+                    const endpoint = endpointIdentity(host.transport);
+                    await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
                         workspace: workspaceLabel(config),
                         target: selected,
                         host: host.alias,
@@ -1096,8 +1096,8 @@ export default {
                         source,
                         destination: remotePath,
                     });
-                    const endpoint = endpointFields(host.transport);
-                    await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${source}->${remotePath}`], {
+                    const endpoint = endpointIdentity(host.transport);
+                    await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${endpoint}:${host.root}:${source}->${remotePath}`], {
                         workspace: workspaceLabel(config),
                         target: 'scratch',
                         host: host.alias,
@@ -1194,8 +1194,8 @@ export default {
                         destination,
                         replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
                     }, [`${path.dirname(destination)}/*`]);
-                    const endpoint = endpointFields(host.transport);
-                    await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+                    const endpoint = endpointIdentity(host.transport);
+                    await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
                         workspace: workspaceLabel(config),
                         target: selected,
                         host: host.alias,
