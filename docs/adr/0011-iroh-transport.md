@@ -214,10 +214,11 @@ will land the reader and the drain.
   deployments need one connector instance per Unix user.
 - Revocation is local to the node and does not propagate.
 - UDP reachability differs from TCP/22. A network that permits SSH may block QUIC.
-- Unauthenticated handshakes are bounded by the QUIC stack's maximum incoming count (iroh/noq
-  defaults to 65536 pending handshakes, about 100 MiB worst case) and by the systemd unit's task,
-  fd and memory limits; the connector adds no second pre-handshake counter. Admitted sessions are
-  capped at 16 per peer and 64 in total. S3 owns the unit.
+- Unauthenticated work is bounded by the systemd unit's task, fd and memory limits plus the 60 s
+  QUIC idle timeout. iroh/noq's `max_incoming` (default 65536) only caps connections not yet
+  accepted, so it does not bound handshakes already in progress; the connector adds no second
+  pre-handshake counter. Admitted sessions are capped at 16 per peer and 64 in total. S3 owns the
+  unit.
 - Payload and workspace data are protected on the wire. The node and the relay's metadata are not.
 
 ## Test evidence
