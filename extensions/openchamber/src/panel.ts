@@ -2,9 +2,17 @@ import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { PanelRequestError, panelLoadNotice, panelProjectNotice } from '../../../src/panel-notice.js';
 
+interface IrohHostEntry {
+  kind: 'iroh';
+  nodeId: string;
+  relay?: string;
+  addrs?: string[];
+}
+
 interface HostEntry {
-  ssh: string;
+  ssh?: string;
   port?: number;
+  transport?: IrohHostEntry;
   tags?: string[];
   allow?: string[];
 }
@@ -190,6 +198,14 @@ function hostProblem(documents: ConfigDocuments, alias: string): string | null {
   return missing.length > 0 ? `does not satisfy requires: ${missing.join(', ')}` : null;
 }
 
+function endpointLabel(entry: HostEntry | undefined, problem: string | null): string {
+  if (!entry) return problem ?? 'missing from host registry';
+  const endpoint = entry.transport?.kind === 'iroh'
+    ? `iroh:${entry.transport.nodeId}${entry.transport.relay === undefined ? '' : ` · relay ${entry.transport.relay}`}`
+    : entry.ssh ?? '(no endpoint)';
+  return `${endpoint}${entry.tags && entry.tags.length > 0 ? ` · ${entry.tags.join(', ')}` : ''}${entry.allow ? ` · ${entry.allow.join(', ')}` : ''}${problem ? ` · ${problem}` : ''}`;
+}
+
 function renderHosts(documents: ConfigDocuments): void {
   hostsView.replaceChildren();
   const all = Object.keys(documents.hosts.hosts ?? {});
@@ -218,9 +234,7 @@ function renderHosts(documents: ConfigDocuments): void {
     const name = document.createElement('strong');
     name.textContent = alias;
     const ssh = document.createElement('small');
-    ssh.textContent = entry
-      ? `${entry.ssh}${entry.tags && entry.tags.length > 0 ? ` · ${entry.tags.join(', ')}` : ''}${entry.allow ? ` · ${entry.allow.join(', ')}` : ''}${problem ? ` · ${problem}` : ''}`
-      : problem ?? 'missing from host registry';
+    ssh.textContent = endpointLabel(entry, problem);
     title.append(name, ssh);
     const actions = document.createElement('div');
     actions.className = 'row';
