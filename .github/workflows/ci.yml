@@ -70,12 +70,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/previous-release"
           gh release download v0.12.0 \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern '*-x86_64-unknown-linux-gnu' \
+            --pattern 'fleet-agent-x86_64-unknown-linux-gnu' \
             --pattern SHA256SUMS \
             --dir "$RUNNER_TEMP/previous-release"
           cd "$RUNNER_TEMP/previous-release"
           sha256sum --check --ignore-missing SHA256SUMS
-          mv ./*-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
+          mv fleet-agent-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
           chmod +x tug-agent-x86_64-unknown-linux-gnu
       - name: Download the v0.15.0 agent
         env:
@@ -84,12 +84,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/previous-015"
           gh release download v0.15.0 \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern '*-x86_64-unknown-linux-gnu' \
+            --pattern 'fleet-agent-x86_64-unknown-linux-gnu' \
             --pattern SHA256SUMS \
             --dir "$RUNNER_TEMP/previous-015"
           cd "$RUNNER_TEMP/previous-015"
           sha256sum --check --ignore-missing SHA256SUMS
-          mv ./*-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
+          mv fleet-agent-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
           chmod +x tug-agent-x86_64-unknown-linux-gnu
       - name: Build
         run: |
