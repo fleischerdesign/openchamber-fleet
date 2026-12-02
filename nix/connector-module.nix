@@ -183,7 +183,8 @@ in
       default = null;
       description = ''
         Existing allowlist file. Mutually exclusive with `allowlist`. The connector re-reads it
-        per accept and every `revocationCheckMs`; it must not be group/other writable.
+        per accept and every `revocationCheckMs`; it must be owned by root or the connector user
+        and must not be group/other writable.
       '';
     };
 

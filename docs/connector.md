@@ -54,7 +54,8 @@ The allowlist holds one `<64 hex> [label]` entry per line. Blank lines and lines
 are ignored. Get a controller ID with `fleet-iroh id --key <path>` on the controller and put it in
 `services.openchamber-fleet-connector.allowlist`, or point `allowlistFile` at a managed file. Set
 exactly one of the two. The module writes the inline list to
-`/etc/openchamber-fleet/allowlist`.
+`/etc/openchamber-fleet/allowlist`. A managed file must be owned by root or the connector user and
+must not be group/other writable.
 
 The connector re-reads the file for every accept and revalidates live sessions every
 `revocationCheckMs` (default 30 s); `systemctl reload fleet-connector` (SIGHUP) asks for an
