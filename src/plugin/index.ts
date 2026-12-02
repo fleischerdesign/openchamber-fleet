@@ -30,7 +30,7 @@ import {
 } from '../v1/operations.js';
 import type { ExecProgress, SyncProgress, TransferProgress } from '../v1/operations.js';
 import { BackgroundJobs } from './background.js';
-import type { PermissionInput, PluginContext, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
+import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
 const string = { type: 'string' } as const;
 const boolean = { type: 'boolean' } as const;
@@ -76,7 +76,7 @@ async function sessionDirectoryOf(ctx: PluginContext, context?: ToolContext): Pr
       `cannot resolve the workspace of session ${sessionID}: the plugin context has no session API`,
     );
   }
-  let info;
+  let info: SessionInfo | undefined;
   try {
     info = await ctx.session.get({ sessionID });
   } catch (error) {

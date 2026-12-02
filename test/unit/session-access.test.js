@@ -65,4 +65,12 @@ describe('session job access', () => {
     assert.equal(await allowed('ses_lead', 'ses_child'), true);
     assert.deepEqual(calls, ['ses_child']);
   });
+
+  test('the list cache shares a common ancestor between owners', async () => {
+    const { ctx, calls } = context({ ses_a: 'ses_mid', ses_b: 'ses_mid', ses_mid: 'ses_lead', ses_lead: null });
+    const allowed = sessionAccessCache(ctx);
+    assert.equal(await allowed('ses_lead', 'ses_a'), true);
+    assert.equal(await allowed('ses_lead', 'ses_b'), true);
+    assert.deepEqual(calls, ['ses_a', 'ses_mid', 'ses_b']);
+  });
 });

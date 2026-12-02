@@ -116,8 +116,14 @@ that holds the context. Siblings, descendants and unrelated sessions are denied.
 
 The chain is resolved when access is requested (`parentID`, walked upward from the owner, depth
 capped at 16). A failed lookup, a missing parent or a cycle denies; the check never widens. A
-cancel ends as `cancelled` and still wakes the owner (`resume: true`), so the outcome reaches the
-lead through the normal child report.
+deleted intermediate session therefore cuts a grandparent off from the descendant's jobs; that is
+fail-closed, not a fallback to the child's workspace. `parentID` is the runtime contract: the
+installed OpenCode 2.3.2 schema declares it, and a runtime that omits it denies every ancestor
+read.
+
+A cancel is a request. The runtime or the supervisor settles the record in a terminal state, and
+the owner is still woken (`resume: true`), so the outcome reaches the lead through the normal child
+report.
 
 The record lives and dies with its session. `session.deleted` cancels the job; it is never
 reassigned to a parent. A lead that needs a result keeps the child alive or runs the job itself.

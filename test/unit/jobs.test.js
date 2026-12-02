@@ -171,6 +171,54 @@ describe('background Fleet jobs', () => {
     await registry.cleanup();
   });
 
+  test('an ancestor cancels a child job and only the owner is notified', async () => {
+    const { ctx, notifications } = harness();
+    const pending = deferred();
+    const { executor, calls } = fakeExecutor('job-3', pending);
+    const config = loadConfig(workspace);
+    const tree = { ses_child: 'ses_lead', ses_lead: null };
+    ctx.session.get = async ({ sessionID }) => {
+      if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
+      return { parentID: tree[sessionID] };
+    };
+    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const record = await registry.start({
+      config,
+      host: config.hosts.node,
+      sessionID: 'ses_child',
+      argv: ['true'],
+      agentPath: 'fleet-agent',
+    });
+    const cancelled = await registry.cancel(record.jobId, 'ses_lead');
+    assert.equal(cancelled.state, 'cancel-requested');
+    assert.equal(calls.cancel, 1);
+    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    await tick();
+    await tick();
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].sessionID, 'ses_child');
+    assert.equal(notifications[0].resume, true);
+    await registry.cleanup();
+  });
+
+  test('a stored job whose owner chain fails lookup is invisible', async () => {
+    const { ctx, storage } = harness();
+    storage.set('fleet-job:orphan', storedRecord({
+      key: 'job-tests\0node\0job-3333333333333333',
+      jobId: 'job-3333333333333333',
+      sessionID: 'ses_child',
+      startedAt: Date.now(),
+    }));
+    ctx.session.get = async () => { throw new Error('session disappeared'); };
+    const registry = new FleetJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    assert.deepEqual(await registry.list('ses_lead'), []);
+    await assert.rejects(
+      registry.status('job-3333333333333333', 'ses_lead'),
+      /another session/,
+    );
+    await registry.cleanup();
+  });
+
   test('plugin cleanup interrupts active jobs without resuming the session', async () => {
     const { ctx, notifications } = harness();
     const pending = deferred();

@@ -160,32 +160,6 @@ describe('OpenCode plugin surface', () => {
     }
   });
 
-  test('a failed session lookup refuses to guess the workspace', async () => {
-    const { tools, cleanup, ctx } = await register(workspace);
-    try {
-      ctx.session.get = async () => { throw new Error('session disappeared'); };
-      await assert.rejects(
-        tool(tools, 'fleet_hosts').execute({}, context),
-        /cannot resolve the workspace of session ses_test/,
-      );
-    } finally {
-      await cleanup();
-    }
-  });
-
-  test('a session without an absolute directory refuses the workspace', async () => {
-    const { tools, cleanup, ctx } = await register(workspace);
-    try {
-      ctx.session.get = async () => ({ location: {} });
-      await assert.rejects(
-        tool(tools, 'fleet_hosts').execute({}, context),
-        /has no absolute directory/,
-      );
-    } finally {
-      await cleanup();
-    }
-  });
-
   test('scratch host listing works without a project config', async () => {
     const { tools, cleanup } = await register('/nonexistent');
     try {

@@ -221,6 +221,39 @@ describe('supervised Fleet jobs', () => {
     }
   });
 
+  test('an ancestor cancels a child job and only the owner is notified', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    discovery(store);
+    const pending = deferred();
+    const { calls, executor } = fakeExecutor('remote-ancestor', pending);
+    const core = new SupervisorCore({ store, instance: 'sup', startedAt: 1, version: 'test', executor });
+    const timer = setInterval(() => { void core.tick(); }, 10);
+    const { ctx, notifications } = harness(store);
+    const tree = { ses_child: 'ses_lead', ses_lead: null };
+    ctx.session.get = async ({ sessionID }) => {
+      if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
+      return { parentID: tree[sessionID] };
+    };
+    const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20, startupWaitMs: 100 });
+    try {
+      const started = await registry.start({ ...startInput(config()), sessionID: 'ses_child' });
+      const cancelled = await registry.cancel(started.jobId, 'ses_lead');
+      assert.equal(cancelled.state, 'cancel-requested');
+      assert.equal(calls.cancel, 1);
+      await assert.rejects(registry.cancel(started.jobId, 'ses_sibling'), /another session/);
+      pending.resolve({ jobId: 'remote-ancestor', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+      await wait(100);
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0].sessionID, 'ses_child');
+      assert.equal(notifications[0].resume, true);
+    } finally {
+      clearInterval(timer);
+      registry.cleanup();
+      await core.shutdown(0);
+    }
+  });
+
   test('watches a job that is still starting when the tool returns', async () => {
     const store = new JobStore(root());
     store.ensure();
