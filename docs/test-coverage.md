@@ -84,6 +84,9 @@ not compatibility.
 | v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/integration/migration.test.js` with `TUG_AGENT_PREV_BIN` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/integration/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
+| Project self-init, equivalent remote spellings and `from` recovery | PROJ-05…PROJ-14 | `test/unit/config.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
+| `tug.own` split; strict deny blocks the ownership grant | — | `test/unit/plugin.test.js` |
+| OpenChamber `ownWork` lineage and ancestor job access | — | `test/unit/session-access.test.js`, `test/unit/jobs.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
 | Plugin surface | — | `test/unit/plugin.test.js` |
 | Host selection by registry, allowlist and tags | SEL-01…SEL-08 | `test/unit/config.test.js` |
@@ -201,10 +204,11 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 276 passed.
-- `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
+- `cd agent && nix develop .. -c cargo test`: 284 passed.
+- `NODE_ENV=development npm test`: 468 tests, 465 passed, 3 skipped (the migration suite without a
   v0.12 binary).
-- With `TUG_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.
+- The clean-break migration suite runs when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; without it,
+  those three tests skip.
 
 ## Rule
 

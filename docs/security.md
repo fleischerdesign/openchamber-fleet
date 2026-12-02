@@ -48,6 +48,10 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   directory is created, so a changed approval cannot provision first.
 - `workspace.open` and `sync.inspect` have read-only forms that never create a root, state directory
   or journal. Status, plan, recovery inspection and artifact download use them.
+- `tug_init` writes only the local project file, exclusively linked with mode `0600`; it never writes
+  the repository or `hosts.json`, never adopts a replica and never registers a host. Its permission
+  descriptor carries environment variable names, never values. An existing project file is
+  returned without a permission question.
 
 ## Execution
 
@@ -108,14 +112,24 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   it is not encrypted at rest on the node.
 - Commands run with the remote user's full privileges. Use a dedicated user if that matters.
 - Secrets inside the workspace are replicated. Exclude them or keep them out of the tree.
-- OpenCode permissions are policy checks, not a sandbox. `tug_exec` evaluates a host/cwd/env-key
-  descriptor under `tug.exec` and the exact argv under `shell`; execution-sensitive environment
-  overrides must be declared in the project configuration. `tug_upload` evaluates the canonical
-  source under `read`, `external_directory` and `tug.upload`; `tug_download` evaluates the same
-  canonical local target under `edit`, `external_directory` and `tug.download`. `tug_fetch`
-  canonicalizes the final local path and evaluates it under `edit` and `external_directory`;
-  `tug_sync` apply, `tug_recover` and `tug.job.cancel` use dedicated actions. Planning never
-  adopts a directory; `adopt` is CLI-only.
+- OpenCode permissions are policy checks, not a sandbox. The policy-driven tool actions are
+  `tug.init`, `tug.sync`, `tug.own`, `tug.run`, `tug.exec`, `tug.recover`, `tug.job.cancel` and
+  `tug.gc`; `shell`, `read`, `edit` and `external_directory` remain the standard host permissions.
+  `tug_init` asks `tug.init` with the project id, canonical root, project file, source, selected
+  hosts and endpoint identities, requires, excludes and environment variable names only; a denial
+  leaves no file. `tug_exec` evaluates a host/cwd/env-key descriptor under `tug.exec` and the exact
+  argv under `shell`; execution-sensitive environment overrides must be declared in the project
+  configuration. `tug_upload` evaluates the canonical source under `read`, `external_directory`
+  and `tug.upload`; `tug_download` evaluates the same canonical local target under `edit`,
+  `external_directory` and `tug.download`. `tug_fetch` canonicalizes the final local path and
+  evaluates it under `edit` and `external_directory`. `tug_sync` apply asks `tug.sync`; an
+  ownership grant additionally asks `tug.own` with the read-only plan's matcher digest, foreign
+  digest, count and sample paths, so allowing `tug.sync` does not imply consent to delete or
+  overwrite foreign paths. `tug_recover` and `tug.job.cancel` use dedicated actions. Planning never
+  adopts a directory; `adopt` is CLI-only. Human-only operations have no model-facing permission
+  key: host registry add/retarget/allow/pool limits, `--adopt`, `--accept-root`, `tug default`,
+  `scope: "name"` and `--force`. A trusted user can set `permissionDefaultMode: auto` or explicit
+  allow rules; strict users keep the asks.
 - `allow` is controller policy, not an agent sandbox. The agent's transfer handler writes below the
   workspace root it was given; "uploads only into scratch" follows from the controller choosing the
   scratch root, not from a second agent-side identity. A legacy project file cannot silently bind an

@@ -10,10 +10,27 @@ const MAX_ANCESTOR_DEPTH = 16;
 
 type ParentLookup = (sessionID: string) => Promise<string | undefined>;
 
+/**
+ * OpenChamber `ownWork` children carry no OpenCode `parentID`; their parent is recorded under
+ * `metadata.openchamber`. Mirror the host's `sessionParentId` resolution: a direct `parentID`
+ * wins, then only the two known ownWork kinds may supply the metadata parent.
+ */
+export function sessionParentId(info: SessionInfo | undefined | null): string | undefined {
+  if (!info) return undefined;
+  if (typeof info.parentID === 'string' && info.parentID.length > 0) return info.parentID;
+  const metadata = info.metadata;
+  if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+  const openchamber = (metadata as Record<string, unknown>).openchamber;
+  if (openchamber === null || typeof openchamber !== 'object' || Array.isArray(openchamber)) return undefined;
+  const record = openchamber as Record<string, unknown>;
+  if (record.kind !== 'operator-child' && record.kind !== 'workflow-agent') return undefined;
+  return typeof record.parentID === 'string' && record.parentID.length > 0 ? record.parentID : undefined;
+}
+
 async function lookupParent(ctx: PluginContext, sessionID: string): Promise<string | undefined> {
   try {
     const info: SessionInfo | undefined = await ctx.session?.get({ sessionID });
-    return info?.parentID ?? undefined;
+    return sessionParentId(info);
   } catch {
     return undefined;
   }

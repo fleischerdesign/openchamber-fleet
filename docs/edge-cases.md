@@ -196,6 +196,16 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | PROJ-02 | A real project without Tug configuration never borrows the default | `test/unit/config.test.js` |
 | PROJ-03 | `tug_hosts` lists the global registry without a project or default | `test/unit/cli.test.js` |
 | PROJ-04 | `tug default` sets, shows and clears the default | `test/unit/cli.test.js` |
+| PROJ-05 | A fresh self-init needs an explicit excludes list and writes no file without one | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
+| PROJ-06 | An HTTPS remote finds an SSH-spelled project and copies its settings | `test/unit/config.test.js` |
+| PROJ-07 | An ambiguous equivalent match lists the ids and refuses | `test/unit/config.test.js` |
+| PROJ-08 | `from` copies by URL and by 32-hex id without moving or deleting the source | `test/unit/config.test.js` |
+| PROJ-09 | A name-scoped source is refused on the tool path; the CLI `--force` path may copy it | `test/unit/config.test.js`, `test/unit/cli.test.js` |
+| PROJ-10 | An unknown `from` source is an error | `test/unit/config.test.js` |
+| PROJ-11 | An existing project is returned byte-identically and asks for no permission | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
+| PROJ-12 | Legacy `tug.json` and an OpenChamber internal chat directory are refused | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
+| PROJ-13 | Invalid excludes and a denied `tug.init` leave no file; `hosts.json` is byte-identical; mode is 0600 | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
+| PROJ-14 | Parallel creates have one winner; a worktree shares the project file with another workspace id; an origin rename recovers from the previous URL | `test/unit/config.test.js` |
 
 ## Detached jobs
 

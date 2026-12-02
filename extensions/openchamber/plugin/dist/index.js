@@ -1,5 +1,5 @@
 /** Public API: configuration plus the tug.agent.v1 controller. */
-export { compileExcludes, configDirOf, configPaths, defaultRemoteRoot, defaultWorkspaceName, initProjectConfig, loadConfig, loadConfigDocuments, loadHostRegistry, loadProjectConfig, saveConfigDocuments, } from './config.js';
+export { compileExcludes, configDirOf, configPaths, createProjectFromRegistry, defaultRemoteRoot, defaultWorkspaceName, initProjectConfig, loadConfig, loadConfigDocuments, loadHostRegistry, loadProjectConfig, saveConfigDocuments, } from './config.js';
 export { TugError, friendlyErrorMessage } from './errors.js';
 export { hostViews, selectHost } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';

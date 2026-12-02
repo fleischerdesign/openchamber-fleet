@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   configPaths,
+  createProjectFromRegistry,
   defaultWorkspaceName,
   initProjectConfig,
   loadDefaults,
@@ -65,7 +66,7 @@ export async function main(argv: readonly string[]): Promise<void> {
     }
     migrateControllerState();
     switch (parsed.command) {
-      case 'init': return cmdInit(parsed);
+      case 'init': return await cmdInit(parsed);
       case 'default': return cmdDefault(parsed);
       case 'doctor': return await cmdDoctor(parsed);
       case 'status': return await cmdStatus(parsed);
@@ -244,10 +245,74 @@ function tagsOf(flags: Map<string, string | boolean>): string[] {
   return [...new Set(value.split(',').map((tag) => tag.trim()).filter(Boolean))];
 }
 
-function cmdInit(parsed: Parsed): void {
+async function cmdInit(parsed: Parsed): Promise<void> {
   const host = parsed.flags.get('host');
   const ssh = parsed.flags.get('ssh');
   const node = parsed.flags.get('node');
+  const configDir = parsed.flags.get('config-dir');
+  const fromValue = parsed.flags.get('from');
+  const requiresValue = parsed.flags.get('requires');
+  const excludesValue = parsed.flags.get('excludes');
+  const selfInit = fromValue !== undefined || requiresValue !== undefined || excludesValue !== undefined;
+
+  if (host !== undefined && (typeof host !== 'string' || host.length === 0)) {
+    throw new TugError('usage', '--host needs an alias');
+  }
+  if (fromValue !== undefined && (typeof fromValue !== 'string' || fromValue.length === 0)) {
+    throw new TugError('usage', '--from needs a previous remote URL or a 32-hex project id');
+  }
+  if (requiresValue !== undefined && typeof requiresValue !== 'string') {
+    throw new TugError('usage', '--requires needs a comma-separated tag list');
+  }
+  if (excludesValue !== undefined && typeof excludesValue !== 'string') {
+    throw new TugError('usage', '--excludes needs a comma-separated pattern list; use --excludes "" for an empty list');
+  }
+  const requires = typeof requiresValue === 'string'
+    ? [...new Set(requiresValue.split(',').map((value) => value.trim()).filter(Boolean))]
+    : undefined;
+  const excludes = typeof excludesValue === 'string'
+    ? excludesValue.split(',').map((value) => value.trim()).filter(Boolean)
+    : undefined;
+
+  // The self-init form needs no target: it selects an existing registry host or follows the
+  // registry. Registering or retargeting a host keeps the original --ssh/--node forms.
+  if (!(ssh !== undefined || node !== undefined) || selfInit) {
+    if (ssh !== undefined || node !== undefined) {
+      throw new TugError(
+        'usage',
+        '--from, --requires and --excludes create the project from the existing registry; they cannot be combined with --ssh or --node',
+      );
+    }
+    if (flagSet(parsed.flags, 'workspace-file')) {
+      throw new TugError('usage', '--workspace-file is the legacy SSH-only form; it needs --ssh');
+    }
+    const unsupported = ['port', 'root', 'name', 'scope', 'tag', 'relay', 'addr'].filter((flag) => parsed.flags.has(flag));
+    if (unsupported.length > 0) {
+      throw new TugError(
+        'usage',
+        `--${unsupported[0]} belongs to the host-registration form; use --host/--requires/--from/--excludes for self-init`,
+      );
+    }
+    if (typeof host !== 'string' && !selfInit) {
+      throw new TugError(
+        'usage',
+        'init needs --host <alias>; add --ssh/--node to register a host, or --from/--requires/--excludes to create the project from the existing registry',
+      );
+    }
+    const documents = await createProjectFromRegistry(process.cwd(), {
+      ...(typeof host === 'string' ? { hosts: [host] } : {}),
+      ...(requires === undefined ? {} : { requires }),
+      ...(excludes === undefined ? {} : { excludes }),
+      ...(typeof fromValue === 'string' ? { from: fromValue } : {}),
+      allowNameScope: flagSet(parsed.flags, 'force'),
+      ...(typeof configDir === 'string' ? { configDir } : {}),
+    });
+    process.stdout.write(documents.created
+      ? `wrote ${documents.projectFile}\n`
+      : `${documents.projectFile} already exists\n`);
+    return;
+  }
+
   if (typeof host !== 'string' || host.length === 0) {
     throw new TugError('usage', 'init needs --host <alias>');
   }
@@ -263,7 +328,6 @@ function cmdInit(parsed: Parsed): void {
   if (node !== undefined && typeof node !== 'string') {
     throw new TugError('usage', '--node needs a 64-character hex endpoint id');
   }
-  const configDir = parsed.flags.get('config-dir');
   const portValue = parsed.flags.get('port');
   const root = parsed.flags.get('root');
   const name = parsed.flags.get('name');
@@ -1144,9 +1208,11 @@ function printHelp(): void {
     'tug — run work on a machine that has the cores',
     '',
     'usage:',
-    '  tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--tag a,b] [--force]',
+    '  tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]',
     '  tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
-    '             [--root PATH] [--name NAME] [--tag a,b] [--force]',
+    '             [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]',
+    '  tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]',
+    '               selects from the existing host registry; a fresh project needs --excludes (or --from)',
     '               writes $XDG_CONFIG_HOME/tug/ (use --workspace-file for a repository workspace file)',
     '  tug default [<project-dir>] [--clear] [--json]',
     '               set/show the workspace used by projectless chats',

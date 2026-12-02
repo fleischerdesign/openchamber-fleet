@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { backgroundExecOutput, execOutput, runOutput, storedJobOutput } from '../../dist/plugin/index.js';
+import { configPaths } from '../../dist/config.js';
 import fs from 'node:fs';
 import os from 'node:os';
 
@@ -78,7 +79,7 @@ function tool(tools, name) {
 const context = { sessionID: 'ses_test', agent: 'build', messageID: 'msg_test', id: 'call_test' };
 
 describe('OpenCode plugin surface', () => {
-  test('registers the thirteen V2 tools with input and output schemas', async () => {
+  test('registers the fourteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
@@ -87,6 +88,7 @@ describe('OpenCode plugin surface', () => {
         'tug_fetch',
         'tug_gc',
         'tug_hosts',
+        'tug_init',
         'tug_job_cancel',
         'tug_job_status',
         'tug_jobs',
@@ -106,6 +108,9 @@ describe('OpenCode plugin surface', () => {
       for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
         assert.ok(statusTool.output.properties[key], `tug_status lacks ${key}`);
       }
+      const initTool = tool(tools, 'tug_init');
+      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'requires']);
+      assert.deepEqual(initTool.input.required, []);
       for (const name of ['tug_download', 'tug_fetch']) {
         assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
         assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
@@ -116,6 +121,74 @@ describe('OpenCode plugin surface', () => {
       assert.ok(tool(tools, 'tug_jobs').output.properties.jobs.items.properties.replicaId);
     } finally {
       await cleanup();
+    }
+  });
+
+  test('tug_init creates only the project file and asks tug.init', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-init-project-'));
+    const { tools, cleanup, permissions } = await register(project);
+    try {
+      const result = await tool(tools, 'tug_init').execute({ excludes: ['target/'] }, context);
+      assert.equal(result.output.created, true);
+      assert.equal(result.output.projectId, configPaths(project).projectId);
+      assert.equal(result.output.source, 'fresh');
+      assert.equal(result.output.followsRegistry, true);
+      assert.equal(permissions.length, 1);
+      assert.equal(permissions[0].action, 'tug.init');
+      const descriptor = JSON.parse(permissions[0].resources[0]);
+      assert.equal(descriptor.projectId, result.output.projectId);
+      assert.equal(descriptor.workspaceRoot, fs.realpathSync(project));
+      assert.equal(descriptor.projectFile, result.output.projectFile);
+      assert.equal(descriptor.scope, 'checkout');
+      assert.equal(descriptor.followsRegistry, true);
+      assert.deepEqual(descriptor.requires, []);
+      assert.deepEqual(descriptor.excludes, ['target/']);
+      assert.deepEqual(descriptor.envKeys, []);
+      assert.equal(descriptor.rootBase, null);
+
+      const saved = JSON.parse(fs.readFileSync(result.output.projectFile, 'utf8'));
+      assert.equal(saved.scope, 'checkout');
+      assert.deepEqual(saved.excludes, ['target/']);
+      assert.equal(Object.hasOwn(saved, 'roots'), false);
+
+      const again = await tool(tools, 'tug_init').execute({ excludes: [] }, context);
+      assert.equal(again.output.created, false);
+      assert.equal(permissions.length, 1, 'an existing project asks for no permission');
+    } finally {
+      await cleanup();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  test('tug_init refuses a fresh project without excludes and writes no file', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-init-no-excludes-'));
+    const { tools, cleanup, permissions } = await register(project);
+    try {
+      await assert.rejects(
+        tool(tools, 'tug_init').execute({}, context),
+        (error) => error.code === 'CONFIG_INVALID' && /excludes/.test(error.message),
+      );
+      assert.equal(permissions.length, 0);
+      assert.equal(fs.existsSync(configPaths(project).projectFile), false);
+    } finally {
+      await cleanup();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  test('a denied tug.init permission leaves no project file', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-init-denied-'));
+    const { tools, cleanup, ctx } = await register(project);
+    try {
+      ctx.permission.assert = async () => { throw new Error('denied by policy'); };
+      await assert.rejects(
+        tool(tools, 'tug_init').execute({ excludes: [] }, context),
+        /denied by policy/,
+      );
+      assert.equal(fs.existsSync(configPaths(project).projectFile), false);
+    } finally {
+      await cleanup();
+      fs.rmSync(project, { recursive: true, force: true });
     }
   });
 
@@ -475,4 +548,80 @@ test('background exec and job outputs match their declared schemas', async () =>
   } finally {
     await cleanup();
   }
+});
+
+const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
+
+describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('a strict user can allow tug.sync but deny tug.own; the grant is blocked before any apply', async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-own-split-'));
+    const project = path.join(base, 'project');
+    const remote = path.join(base, 'remote');
+    const stateDir = path.join(base, 'agent-state');
+    fs.mkdirSync(project);
+    fs.mkdirSync(stateDir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'app\n');
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
+      name: 'own-split',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remote } },
+      excludes: [],
+      env: {},
+    }));
+    const wrapper = path.join(base, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+
+    const previous = {
+      ssh: process.env.TUG_SSH_PATH,
+      agent: process.env.TUG_AGENT_BIN,
+      state: process.env.TUG_AGENT_STATE_DIR,
+    };
+    process.env.TUG_SSH_PATH = wrapper;
+    process.env.TUG_AGENT_BIN = agentBinary;
+    process.env.TUG_AGENT_STATE_DIR = stateDir;
+    const { tools, cleanup, ctx } = await register(project);
+    try {
+      const asserted = [];
+      ctx.permission.assert = async (input) => {
+        asserted.push(input);
+        if (input.action === 'tug.own') throw new Error('own denied by policy');
+      };
+      await assert.rejects(
+        tool(tools, 'tug_sync').execute({ host: 'local', mode: 'apply', grantOwnership: true }, context),
+        /own denied by policy/,
+      );
+      assert.deepEqual(asserted.map((entry) => entry.action), ['tug.sync', 'tug.own']);
+      assert.equal(fs.existsSync(remote), false, 'a denied tug.own must not apply the grant');
+
+      asserted.length = 0;
+      ctx.permission.assert = async (input) => { asserted.push(input); };
+      const result = await tool(tools, 'tug_sync').execute({
+        host: 'local',
+        mode: 'apply',
+        grantOwnership: true,
+      }, context);
+      assert.deepEqual(asserted.map((entry) => entry.action), ['tug.sync', 'tug.own']);
+      const own = asserted.find((entry) => entry.action === 'tug.own');
+      const descriptor = JSON.parse(own.resources[0]);
+      assert.equal(descriptor.workspaceId, 'own-split');
+      assert.equal(descriptor.host, 'local');
+      assert.equal(descriptor.root, remote);
+      assert.equal(typeof descriptor.matcherDigest, 'string');
+      assert.ok(descriptor.matcherDigest.length > 0);
+      assert.equal(descriptor.foreign, 0);
+      assert.deepEqual(descriptor.paths, []);
+      assert.equal(typeof descriptor.planToken, 'string');
+      assert.equal(result.output.generation, 1);
+      assert.equal(fs.readFileSync(path.join(remote, 'app.txt'), 'utf8'), 'app\n');
+    } finally {
+      await cleanup();
+      if (previous.ssh === undefined) delete process.env.TUG_SSH_PATH;
+      else process.env.TUG_SSH_PATH = previous.ssh;
+      if (previous.agent === undefined) delete process.env.TUG_AGENT_BIN;
+      else process.env.TUG_AGENT_BIN = previous.agent;
+      if (previous.state === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previous.state;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

@@ -9,6 +9,7 @@ import { selectHost } from '../../dist/hosts.js';
 import {
   compileExcludes,
   configPaths,
+  createProjectFromRegistry,
   defaultWorkspaceName,
   initProjectConfig,
   isOpenChamberInternalDirectory,
@@ -17,6 +18,7 @@ import {
   loadDefaults,
   loadHostsOnlyConfig,
   loadHostRegistry,
+  loadProjectConfig,
   loadSessionConfig,
   saveConfigDocuments,
   saveDefaults,
@@ -1066,5 +1068,308 @@ describe('host replica pool policy (HOST-12)', () => {
     const reloaded = loadConfig(workspace, { configDir });
     assert.equal(reloaded.hosts.node.maxReplicas, 12);
     assert.equal(reloaded.hosts.node.replicaIdleHours, 72);
+  });
+});
+
+function gitRepository(remote) {
+  const root = fs.mkdtempSync(path.join(tmp, 'init-repo-'));
+  execFileSync('git', ['init', '-q', root]);
+  execFileSync('git', ['-C', root, 'remote', 'add', 'origin', remote]);
+  return root;
+}
+
+function registryFor(configDir, hosts = { node: { ssh: 'u@h' } }) {
+  fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({ version: 1, hosts }));
+}
+
+function projectFileOf(workspace, configDir) {
+  return configPaths(workspace, { configDir }).projectFile;
+}
+
+describe('project self-init (tug_init, PROJ-05…PROJ-14)', () => {
+  test('a fresh project needs an explicit excludes list and writes nothing without one', async () => {
+    const workspace = gitRepository('https://example.invalid/team/fresh');
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-fresh-config-'));
+    registryFor(configDir);
+
+    await assert.rejects(
+      createProjectFromRegistry(workspace, { configDir }),
+      (error) => error.code === 'config-invalid' && /excludes/.test(error.message),
+    );
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+
+    const created = await createProjectFromRegistry(workspace, { configDir, excludes: [] });
+    assert.equal(created.created, true);
+    assert.equal(created.descriptor.source, 'fresh');
+    assert.equal(created.config.label, defaultWorkspaceName(workspace));
+    assert.match(created.config.name, new RegExp(`^${defaultWorkspaceName(workspace)}-[0-9a-f]{10}$`));
+    assert.equal(created.project.scope, 'checkout');
+    assert.equal(created.followsRegistry, true);
+    assert.equal(created.project.hosts, undefined);
+    assert.deepEqual(created.project.excludes, []);
+    assert.equal(fs.statSync(created.projectFile).mode & 0o777, 0o600);
+    const raw = JSON.parse(fs.readFileSync(created.projectFile, 'utf8'));
+    assert.equal(raw.version, 1);
+    assert.equal(raw.scope, 'checkout');
+    assert.equal(Object.hasOwn(raw, 'roots'), false);
+    assert.equal(Object.hasOwn(raw, 'rootBase'), false);
+  });
+
+  test('an HTTPS remote finds an SSH-spelled project and copies its settings', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-equivalent-config-'));
+    registryFor(configDir);
+    const source = gitRepository('git@example.invalid:team/shared.git');
+    const sourceProject = await createProjectFromRegistry(source, {
+      configDir,
+      excludes: ['target/', '*.log'],
+    });
+    const target = gitRepository('https://example.invalid/team/shared.git');
+    const targetProject = await createProjectFromRegistry(target, { configDir });
+
+    assert.equal(targetProject.created, true);
+    assert.equal(targetProject.descriptor.source, 'equivalent-remote');
+    assert.equal(targetProject.descriptor.sourceId, sourceProject.projectId);
+    assert.deepEqual(targetProject.project.excludes, ['target/', '*.log']);
+    assert.notEqual(targetProject.projectId, sourceProject.projectId);
+    assert.equal(fs.existsSync(sourceProject.projectFile), true);
+  });
+
+  test('an ambiguous equivalent match lists the ids and refuses', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-ambiguous-config-'));
+    registryFor(configDir);
+    const first = gitRepository('git@example.invalid:team/ambiguous.git');
+    const second = gitRepository('ssh://git@example.invalid:22/team/ambiguous');
+    const firstProject = await createProjectFromRegistry(first, { configDir, excludes: ['one/'] });
+    const secondProject = await createProjectFromRegistry(second, { configDir, excludes: ['two/'] });
+    const target = gitRepository('https://example.invalid/team/ambiguous.git');
+
+    await assert.rejects(
+      createProjectFromRegistry(target, { configDir }),
+      (error) => error.code === 'config-invalid'
+        && /more than one project/.test(error.message)
+        && error.message.includes(firstProject.projectId)
+        && error.message.includes(secondProject.projectId),
+    );
+    assert.equal(fs.existsSync(projectFileOf(target, configDir)), false);
+  });
+
+  test('from by URL and by id copies settings and leaves the source in place', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-from-config-'));
+    registryFor(configDir);
+    const sourceRemote = 'git@old.example.invalid:team/moved.git';
+    const source = gitRepository(sourceRemote);
+    const sourceProject = await createProjectFromRegistry(source, {
+      configDir,
+      excludes: ['dist/'],
+    });
+    const sourceBytes = fs.readFileSync(sourceProject.projectFile);
+    const targetByUrl = gitRepository('https://new.example.invalid/team/moved.git');
+    const copiedByUrl = await createProjectFromRegistry(targetByUrl, {
+      configDir,
+      from: sourceRemote,
+    });
+    assert.equal(copiedByUrl.created, true);
+    assert.equal(copiedByUrl.descriptor.source, 'from');
+    assert.equal(copiedByUrl.descriptor.sourceId, sourceProject.projectId);
+    assert.deepEqual(copiedByUrl.project.excludes, ['dist/']);
+    assert.deepEqual(fs.readFileSync(sourceProject.projectFile), sourceBytes);
+
+    const targetById = gitRepository('ssh://git@else.example.invalid/team/moved');
+    const copiedById = await createProjectFromRegistry(targetById, {
+      configDir,
+      from: sourceProject.projectId,
+    });
+    assert.equal(copiedById.created, true);
+    assert.equal(copiedById.descriptor.sourceId, sourceProject.projectId);
+    assert.deepEqual(copiedById.project.excludes, ['dist/']);
+    assert.deepEqual(fs.readFileSync(sourceProject.projectFile), sourceBytes);
+  });
+
+  test('a name-scoped source is refused on the tool path, while the CLI force path may copy it', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-name-source-config-'));
+    registryFor(configDir);
+    const source = fs.mkdtempSync(path.join(tmp, 'init-name-source-'));
+    const sourceDocuments = initProjectConfig(source, {
+      alias: 'node',
+      ssh: 'u@h',
+      name: 'shared',
+      scope: 'name',
+      configDir,
+    });
+    const toolTarget = gitRepository('https://tool.example.invalid/team/name');
+    await assert.rejects(
+      createProjectFromRegistry(toolTarget, { configDir, from: sourceDocuments.projectId }),
+      /name-scoped/,
+    );
+    assert.equal(fs.existsSync(projectFileOf(toolTarget, configDir)), false);
+
+    const cliTarget = gitRepository('https://cli.example.invalid/team/name');
+    const copied = await createProjectFromRegistry(cliTarget, {
+      configDir,
+      from: sourceDocuments.projectId,
+      allowNameScope: true,
+    });
+    assert.equal(copied.created, true);
+    assert.equal(copied.project.scope, 'checkout');
+  });
+
+  test('an unknown source is an error', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-unknown-source-config-'));
+    registryFor(configDir);
+    const workspace = gitRepository('https://example.invalid/team/unknown-source');
+    await assert.rejects(
+      createProjectFromRegistry(workspace, { configDir, from: 'https://missing.invalid/team/none' }),
+      /unknown source project/,
+    );
+    await assert.rejects(
+      createProjectFromRegistry(workspace, { configDir, from: '0123456789abcdef0123456789abcdef' }),
+      /unknown source project/,
+    );
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+  });
+
+  test('an existing project is returned byte-identically without a permission', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-existing-config-'));
+    registryFor(configDir);
+    const workspace = gitRepository('https://example.invalid/team/existing');
+    const first = await createProjectFromRegistry(workspace, { configDir, excludes: ['build/'] });
+    const before = fs.readFileSync(first.projectFile);
+    let authorized = 0;
+    const second = await createProjectFromRegistry(workspace, {
+      configDir,
+      excludes: ['different/'],
+      authorize: () => { authorized += 1; },
+    });
+    assert.equal(second.created, false);
+    assert.equal(authorized, 0);
+    assert.deepEqual(fs.readFileSync(first.projectFile), before);
+    assert.deepEqual(second.project.excludes, ['build/']);
+  });
+
+  test('a legacy tug.json is refused and points to the CLI', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-legacy-config-'));
+    registryFor(configDir);
+    const workspace = fs.mkdtempSync(path.join(tmp, 'init-legacy-'));
+    fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
+      name: 'legacy',
+      hosts: { node: { ssh: 'u@h' } },
+    }));
+    await assert.rejects(
+      createProjectFromRegistry(workspace, { configDir, excludes: [] }),
+      (error) => error.code === 'config-invalid' && /legacy/.test(error.message) && /tug init/.test(error.details?.hint ?? ''),
+    );
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+  });
+
+  test('an OpenChamber internal chat directory is refused and points to scratch', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-chat-config-'));
+    registryFor(configDir);
+    const chat = path.join(tmp, 'openchamber', 'chats', 'session-init');
+    fs.mkdirSync(chat, { recursive: true });
+    await assert.rejects(
+      createProjectFromRegistry(chat, { configDir, excludes: [] }),
+      (error) => error.code === 'config-invalid' && /internal chat/.test(error.message) && /scratch/.test(error.details?.hint ?? ''),
+    );
+  });
+
+  test('invalid excludes write nothing and a denied permission leaves no file', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-denied-config-'));
+    registryFor(configDir);
+    const workspace = gitRepository('https://example.invalid/team/denied');
+    await assert.rejects(
+      createProjectFromRegistry(workspace, { configDir, excludes: ['../secret'] }),
+      /must not contain/,
+    );
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+
+    await assert.rejects(
+      createProjectFromRegistry(workspace, {
+        configDir,
+        excludes: [],
+        authorize: () => { throw new Error('denied'); },
+      }),
+      /denied/,
+    );
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+  });
+
+  test('the host registry is byte-identical after self-init', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-registry-config-'));
+    registryFor(configDir, {
+      node: { ssh: 'u@h', tags: ['linux'] },
+      other: { ssh: 'u@other' },
+    });
+    const hostsFile = path.join(configDir, 'hosts.json');
+    const before = fs.readFileSync(hostsFile);
+    const workspace = gitRepository('https://example.invalid/team/registry');
+    const created = await createProjectFromRegistry(workspace, {
+      configDir,
+      hosts: ['node'],
+      requires: ['linux'],
+      excludes: ['tmp/'],
+    });
+    assert.deepEqual(created.hosts.map((host) => host.alias), ['node']);
+    assert.equal(created.followsRegistry, false);
+    assert.deepEqual(created.project.hosts, ['node']);
+    assert.deepEqual(created.project.requires, ['linux']);
+    assert.deepEqual(fs.readFileSync(hostsFile), before);
+  });
+
+  test('parallel creates produce exactly one winner', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-race-config-'));
+    registryFor(configDir);
+    const workspace = gitRepository('https://example.invalid/team/race');
+    const results = await Promise.all([
+      createProjectFromRegistry(workspace, { configDir, excludes: ['race/'] }),
+      createProjectFromRegistry(workspace, { configDir, excludes: ['race/'] }),
+    ]);
+    assert.equal(results.filter((result) => result.created).length, 1);
+    assert.equal(results.filter((result) => !result.created).length, 1);
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), true);
+  });
+
+  test('a worktree resolves the same project file with a different workspaceId', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-worktree-config-'));
+    registryFor(configDir);
+    const main = gitRepository('https://example.invalid/team/worktree');
+    execFileSync('git', ['-C', main, 'config', 'user.email', 'test@example.invalid']);
+    execFileSync('git', ['-C', main, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', main, 'commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = path.join(tmp, 'init-worktree-checkout');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'w1', worktree]);
+
+    const mainProject = await createProjectFromRegistry(main, { configDir, excludes: ['out/'] });
+    const worktreeProject = await createProjectFromRegistry(worktree, { configDir });
+    assert.equal(worktreeProject.created, false);
+    assert.equal(worktreeProject.projectFile, mainProject.projectFile);
+    assert.notEqual(worktreeProject.config.name, mainProject.config.name);
+  });
+
+  test('an origin rename is repaired by tug_init from the previous URL', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-rename-config-'));
+    registryFor(configDir);
+    const workspace = gitRepository('git@old.example.invalid:team/renamed.git');
+    const original = await createProjectFromRegistry(workspace, {
+      configDir,
+      excludes: ['target/', '.direnv/'],
+    });
+    const originalConfig = loadConfig(workspace, { configDir });
+    assert.deepEqual(originalConfig.excludes, ['target/', '.direnv/']);
+
+    execFileSync('git', ['-C', workspace, 'remote', 'set-url', 'origin', 'https://new.example.invalid/team/renamed.git']);
+    assert.throws(
+      () => loadConfig(workspace, { configDir }),
+      (error) => error.code === 'config-missing' && /tug_init/.test(error.details?.hint ?? ''),
+    );
+
+    const restored = await createProjectFromRegistry(workspace, {
+      configDir,
+      from: 'git@old.example.invalid:team/renamed.git',
+    });
+    assert.equal(restored.created, true);
+    assert.deepEqual(restored.project.excludes, ['target/', '.direnv/']);
+    assert.notEqual(restored.config.name, originalConfig.name);
+    assert.equal(fs.existsSync(original.projectFile), true, 'the previous project is never moved or deleted');
+    assert.equal(loadConfig(workspace, { configDir }).name, restored.config.name);
   });
 });

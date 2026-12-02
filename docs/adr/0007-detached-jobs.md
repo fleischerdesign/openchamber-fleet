@@ -114,12 +114,17 @@ synthetic notification; no other session is woken. Sessions **above the owner** 
 chain may list, inspect and cancel the job: a lead can stop a hung gate without deleting the child
 that holds the context. Siblings, descendants and unrelated sessions are denied.
 
-The chain is resolved when access is requested (`parentID`, walked upward from the owner, depth
-capped at 16). A failed lookup, a missing parent or a cycle denies; the check never widens. A
-deleted intermediate session therefore cuts a grandparent off from the descendant's jobs; that is
-fail-closed, not a fallback to the child's workspace. `parentID` is the runtime contract: the
-installed OpenCode 2.3.2 schema declares it, and a runtime that omits it denies every ancestor
-read.
+The chain is resolved when access is requested (walked upward from the owner, depth capped at 16).
+The parent is `SessionInfo.parentID` when it is a string. OpenChamber `ownWork` children have no
+OpenCode `parentID`; for them the parent is `metadata.openchamber.parentID` when
+`metadata.openchamber.kind` is `operator-child` or `workflow-agent`. Any other kind, malformed
+metadata, a missing parent or a failed lookup denies; the check never widens. This mirrors
+OpenChamber's `sessionParentId`. A deleted intermediate session therefore cuts a grandparent off
+from the descendant's jobs; that is fail-closed, not a fallback to the child's workspace.
+
+`parentID` takes precedence over the metadata when both are present. The OpenCode runtime contract
+declares `parentID`; the metadata fallback exists because the host's own `ownWork` lineage is stored
+only there. A runtime that provides neither denies every ancestor read.
 
 A cancel is a request. The runtime or the supervisor settles the record in a terminal state, and
 the owner is still woken (`resume: true`), so the outcome reaches the lead through the normal child
@@ -190,7 +195,7 @@ writer of the notification ledger in OpenCode storage. That keeps the two state 
 
 ### Security
 
-- The existing `fleet.run` / `fleet.exec` / `shell` approvals happen before the request is written.
+- The existing `tug.run` / `tug.exec` / `shell` approvals happen before the request is written.
   The supervisor cannot be used to bypass a permission; it only runs an argv the plugin approved.
 - The state directory is 0700 and files are 0600. Request files contain environment values and the
   SSH agent socket, and are deleted immediately after the claim.

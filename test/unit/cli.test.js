@@ -217,6 +217,74 @@ describe('tug init', () => {
     assert.equal(fs.existsSync(path.join(configDir, 'hosts.json')), true);
     assert.equal(fs.readdirSync(path.join(configDir, 'workspaces')).length, 1);
   });
+
+  test('an existing registry alias creates the project without --ssh or --node', () => {
+    const { root } = repository();
+    const configDir = fs.mkdtempSync(path.join(tmp, 'self-init-config-'));
+    execFileSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--name', 'registered', '--tag', 'linux', '--config-dir', configDir], {
+      cwd: fs.mkdtempSync(path.join(tmp, 'self-init-first-')),
+      stdio: 'pipe',
+    });
+
+    const created = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--requires', 'linux', '--excludes', 'target/,*.log', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(created.status, 0, created.stderr);
+    assert.match(created.stdout, /wrote .*workspaces/);
+    const selected = JSON.parse(execFileSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    }));
+    assert.deepEqual(selected.hosts.map((host) => host.alias), ['mob']);
+
+    const again = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /already exists/);
+  });
+
+  test('a fresh CLI self-init refuses to invent an exclude list', () => {
+    const { root } = repository();
+    const configDir = fs.mkdtempSync(path.join(tmp, 'self-init-no-excludes-config-'));
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { mob: { ssh: 'u@h' } },
+    }));
+
+    const result = spawnSync(process.execPath, [cli, 'init', '--host', 'mob', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 3);
+    assert.match(result.stderr, /excludes/);
+    assert.equal(fs.existsSync(path.join(configDir, 'workspaces')), false);
+  });
+
+  test('--from copies a previous project and --force allows a name-scoped source', () => {
+    const source = fs.mkdtempSync(path.join(tmp, 'self-init-source-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'self-init-from-config-'));
+    execFileSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--name', 'shared', '--scope', 'name', '--config-dir', configDir], {
+      cwd: source,
+      stdio: 'pipe',
+    });
+    const sourceFile = path.join(configDir, 'workspaces', fs.readdirSync(path.join(configDir, 'workspaces'))[0]);
+    const sourceId = path.basename(sourceFile, '.json');
+    const target = repository().root;
+
+    const refused = spawnSync(process.execPath, [
+      cli, 'init', '--from', sourceId, '--config-dir', configDir,
+    ], { cwd: target, encoding: 'utf8' });
+    assert.equal(refused.status, 3);
+    assert.match(refused.stderr, /name-scoped/);
+
+    const copied = spawnSync(process.execPath, [
+      cli, 'init', '--from', sourceId, '--force', '--config-dir', configDir,
+    ], { cwd: target, encoding: 'utf8' });
+    assert.equal(copied.status, 0, copied.stderr);
+    assert.match(copied.stdout, /wrote .*workspaces/);
+    assert.equal(fs.existsSync(sourceFile), true);
+  });
 });
 
 const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');

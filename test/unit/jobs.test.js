@@ -171,6 +171,33 @@ describe('background Tug jobs', () => {
     await registry.cleanup();
   });
 
+  test('a lead lists and cancels an ownWork child job through OpenChamber metadata', async () => {
+    const { ctx, storage } = harness();
+    storage.set('tug-job:own-work', storedRecord({
+      key: 'job-tests\0node\0job-4444444444444444',
+      jobId: 'job-4444444444444444',
+      sessionID: 'ses_child',
+      startedAt: Date.now(),
+      state: 'running',
+    }));
+    const tree = {
+      ses_child: {
+        parentID: null,
+        metadata: { openchamber: { kind: 'workflow-agent', parentID: 'ses_lead' } },
+      },
+      ses_lead: { parentID: null },
+    };
+    ctx.session.get = async ({ sessionID }) => {
+      if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
+      return tree[sessionID];
+    };
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', fakeExecutor('unused', deferred()).executor);
+    assert.deepEqual((await registry.list('ses_lead')).map((job) => job.jobId), ['job-4444444444444444']);
+    const cancelled = await registry.cancel('job-4444444444444444', 'ses_lead');
+    assert.equal(cancelled.jobId, 'job-4444444444444444');
+    await registry.cleanup();
+  });
+
   test('an ancestor cancels a child job and only the owner is notified', async () => {
     const { ctx, notifications } = harness();
     const pending = deferred();
