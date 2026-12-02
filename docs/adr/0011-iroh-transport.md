@@ -40,7 +40,8 @@ fleet-iroh connect --node <nodeId> --key <path> [--relay n0|disabled|<url>] [--a
 
 `id` prints the lowercase hex endpoint ID and creates the key if it is absent. `connect` is the
 spawned mode: protocol bytes on stdin/stdout, diagnostics on stderr. The key is 32 raw bytes with
-mode 0600; `connect` requires it and never creates it. The controller resolves `FLEET_IROH_KEY` or
+mode 0600; `connect` requires it and never creates it, and an existing key with group or other
+permission bits is refused. The controller resolves `FLEET_IROH_KEY` or
 `<FLEET_STATE_DIR or ~/.local/state/openchamber-fleet>/iroh.key`, and the helper from
 `FLEET_IROH_BIN` (relative to the working directory) or `fleet-iroh` on `PATH`. A missing helper is
 a clear transport error, never an SSH fallback. The connect deadline defaults to 10 s and the flag
@@ -210,15 +211,17 @@ will land the reader and the drain.
   deployments need one connector instance per Unix user.
 - Revocation is local to the node and does not propagate.
 - UDP reachability differs from TCP/22. A network that permits SSH may block QUIC.
-- Unauthenticated handshakes are bounded by a maximum incoming count and systemd limits; S1 will fix
-  the count, S3 the unit.
+- Unauthenticated handshakes are bounded by the QUIC stack's maximum incoming count (iroh/noq
+  defaults to 65536 pending handshakes, about 100 MiB worst case) and by the systemd unit's task,
+  fd and memory limits; the connector adds no second pre-handshake counter. Admitted sessions are
+  capped at 16 per peer and 64 in total. S3 owns the unit.
 - Payload and workspace data are protected on the wire. The node and the relay's metadata are not.
 
 ## Test evidence
 
 - S1: Rust loopback tests with relay and discovery disabled: a full 1.3 session, byte equality,
-  half-close both ways, exit-status mapping, allowlist reload and revocation, limits, and
-  process-group cleanup after stdin EOF.
+  half-close both ways, the close-code→helper-exit table (end-to-end mapping per code is S3),
+  allowlist reload and revocation, limits, and process-group cleanup after stdin EOF.
 - S1 negative: unlisted peer `DENIED` before a spawn, exhausted limit `BUSY`, second bidi stream
   `PROTOCOL`, group-writable or missing allowlist denying all, revoked session `REVOKED`.
 - S2: Node tests through a stub helper: `openTransport`, `endpointIdentity`, `endpointFields`
