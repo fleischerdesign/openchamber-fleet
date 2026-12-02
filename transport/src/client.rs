@@ -135,7 +135,7 @@ async fn build_endpoint_with_ca(
 
     let mut builder = match &config.relay {
         RelaySetting::N0 => Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Default)
+            .relay_mode(iroh::endpoint::default_relay_mode())
             .address_lookup(PkarrResolver::n0_dns())
             .address_lookup(DnsAddressLookup::n0_dns()),
         RelaySetting::Custom(url) => Endpoint::builder(presets::Minimal)
