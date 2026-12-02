@@ -36,6 +36,25 @@ jobs:
       - name: Bundles match the TypeScript sources
         run: git diff --exit-code extensions/openchamber/plugin/dist extensions/openchamber/service extensions/openchamber/supervisor
 
+  transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Build agent
+        run: cargo build --manifest-path agent/Cargo.toml
+      - name: Transport format
+        run: cargo fmt --manifest-path transport/Cargo.toml -- --check
+      - name: Transport tests
+        run: cargo test --locked --manifest-path transport/Cargo.toml
+        env:
+          FLEET_AGENT_BIN: agent/target/debug/fleet-agent
+      - name: Transport build
+        run: cargo build --locked --manifest-path transport/Cargo.toml
+
   migration:
     runs-on: ubuntu-latest
     steps:
