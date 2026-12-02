@@ -77,9 +77,12 @@ Helper exit codes:
 | 9 | `shutdown` | helper asked to stop |
 | 10 | `internal` | unexpected helper failure |
 
-The helper writes one diagnostic line to stderr when it fails: `fleet-iroh: <slug>: <message>`. It
-forwards at most 64 KiB of agent stderr, then discards the rest with a `[truncated]` marker. Stderr
-MUST NOT backpressure the framed stream.
+The helper writes one diagnostic line to stderr when it fails: `fleet-iroh: <slug>: <message>`;
+peer-controlled text in it is escaped and length-bounded. Each side caps forwarded agent stderr at
+64 KiB and keeps draining. The connector reserves room for its own
+`[fleet-connector: dropped N bytes]` marker inside that budget, so the helper forwards it; a
+misbehaving node is cut off by the helper's `[fleet-iroh: dropped N bytes]` marker. Stderr MUST NOT
+backpressure the framed stream.
 
 Close codes:
 
@@ -221,7 +224,8 @@ will land the reader and the drain.
 
 - S1: Rust loopback tests with relay and discovery disabled: a full 1.3 session, byte equality,
   half-close both ways, the close-code→helper-exit table (end-to-end mapping per code is S3),
-  allowlist reload and revocation, limits, and process-group cleanup after stdin EOF.
+  allowlist reload and revocation, limits, process-group cleanup after stdin EOF, and the helper's
+  own 64 KiB stderr cap with its marker.
 - S1 negative: unlisted peer `DENIED` before a spawn, exhausted limit `BUSY`, second bidi stream
   `PROTOCOL`, group-writable or missing allowlist denying all, revoked session `REVOKED`.
 - S2: Node tests through a stub helper: `openTransport`, `endpointIdentity`, `endpointFields`
