@@ -83,7 +83,7 @@ impl Default for Control {
 
 /// Validate everything `run` needs, without binding a socket or spawning anything.
 pub fn check(config: &ConnectorConfig) -> Result<EndpointId> {
-    let key = key::load_or_create(&config.key)?;
+    let key = key::load_existing_strict(&config.key)?;
     Allowlist::load(&config.allowlist)?;
     check_agent_executable(&config.agent)?;
     Ok(key.public())

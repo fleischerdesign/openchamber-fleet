@@ -61,3 +61,25 @@ impl CloseCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_codes_and_helper_exits_are_exact() {
+        for (close, code, exit) in [
+            (CloseCode::Ok, 0, 0),
+            (CloseCode::Denied, 1, 5),
+            (CloseCode::Busy, 2, 6),
+            (CloseCode::AgentUnavailable, 3, 7),
+            (CloseCode::Shutdown, 4, 9),
+            (CloseCode::Protocol, 5, 10),
+            (CloseCode::Revoked, 6, 5),
+            (CloseCode::Internal, 7, 10),
+        ] {
+            assert_eq!(close.code(), code);
+            assert_eq!(close.helper_exit(), exit);
+        }
+    }
+}

@@ -163,6 +163,35 @@ async fn connector_check_validates_config_key_allowlist_and_agent() {
 }
 
 #[tokio::test]
+async fn connector_check_never_creates_the_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let key = root.join("absent").join("connector.key");
+    let allowlist = root.join("allowlist");
+    write_allowlist(&allowlist, &[]);
+    let agent = write_script(&root.join("agent.sh"), "exec cat");
+    let config = write_config(
+        &root.join("config.json"),
+        &key,
+        &allowlist,
+        &agent,
+        json!({}),
+    );
+    let output = run(
+        env!("CARGO_BIN_EXE_fleet-connector"),
+        &["check", "--config", config.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stderr(&output).contains("does not exist"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!key.exists(), "check must not create the key");
+}
+
+#[tokio::test]
 async fn connector_id_creates_the_key() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

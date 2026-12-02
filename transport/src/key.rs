@@ -12,18 +12,30 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use iroh::SecretKey;
 
-/// Load a key, creating it on first use.
+/// Load a key, creating it on first use. An existing key with group or other permission bits is
+/// refused rather than silently used.
 pub fn load_or_create(path: &Path) -> Result<SecretKey> {
-    match fs::read(path) {
-        Ok(bytes) => parse(path, &bytes),
+    match fs::metadata(path) {
+        Ok(_) => load_existing_strict(path),
         Err(error) if error.kind() == ErrorKind::NotFound => create(path),
-        Err(error) => Err(error).with_context(|| format!("read key {}", path.display())),
+        Err(error) => Err(error).with_context(|| format!("stat key {}", path.display())),
     }
 }
 
-/// Load an existing key and require mode 0600-style permissions.
+/// Load an existing key without creating one, and require mode 0600-style permissions.
 pub fn load_existing_strict(path: &Path) -> Result<SecretKey> {
-    let metadata = fs::metadata(path).with_context(|| format!("stat key {}", path.display()))?;
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            bail!(
+                "key {} does not exist; run `fleet-connector id` to create it",
+                path.display()
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("stat key {}", path.display()));
+        }
+    };
     if !metadata.is_file() {
         bail!("key {} is not a regular file", path.display());
     }
@@ -128,6 +140,25 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let error = load_existing_strict(&path).unwrap_err();
         assert!(error.to_string().contains("permission"), "{error}");
+    }
+
+    #[test]
+    fn load_or_create_refuses_a_loose_existing_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connector.key");
+        load_or_create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_or_create(&path).unwrap_err();
+        assert!(error.to_string().contains("permission"), "{error}");
+    }
+
+    #[test]
+    fn strict_load_never_creates_a_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("absent.key");
+        let error = load_existing_strict(&path).unwrap_err();
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        assert!(!path.exists());
     }
 
     #[test]
