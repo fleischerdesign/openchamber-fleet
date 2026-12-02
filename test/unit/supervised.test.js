@@ -16,7 +16,7 @@ after(() => {
 });
 
 function root() {
-  const value = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-supervised-'));
+  const value = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-supervised-'));
   roots.push(value);
   return value;
 }
@@ -83,7 +83,7 @@ function config(name = 'supervised') {
   return {
     name,
     dir: '/tmp/project',
-    file: '/tmp/project/fleet.json',
+    file: '/tmp/project/tug.json',
     hosts: { node: host },
     excludes: [],
     env: {},
@@ -98,7 +98,7 @@ function startInput(configValue) {
     sessionID: 'ses_test',
     argv: ['true'],
     env: {},
-    agentPath: 'fleet-agent',
+    agentPath: 'tug-agent',
   };
 }
 
@@ -121,7 +121,7 @@ function fakeExecutor(jobId, pending) {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe('supervised Fleet jobs', () => {
+describe('supervised Tug jobs', () => {
   test('notifies a terminal record once and records the delivery ledger', async () => {
     const store = new JobStore(root());
     store.ensure();
@@ -388,7 +388,7 @@ describe('supervisor protocol coexistence', () => {
       },
       close() {},
     };
-    const background = new BackgroundJobs(ctx, 'fleet-agent', {
+    const background = new BackgroundJobs(ctx, 'tug-agent', {
       supervised,
       inProcess: {
         start: async () => {

@@ -1659,7 +1659,7 @@ impl Session {
                 return Action::Reply(rpc::error(
                     &request.id,
                     "RECOVERY_REQUIRED",
-                    "workspace has an unfinished transaction; inspect it with fleet recover",
+                    "workspace has an unfinished transaction; inspect it with tug recover",
                     true,
                 ));
             }
@@ -2149,7 +2149,7 @@ impl Session {
         };
         let stream = self.next_stream;
         self.next_stream += 1;
-        let temporary = parent.join(format!(".fleet-upload-{stream}-{}", std::process::id()));
+        let temporary = parent.join(format!(".tug-upload-{stream}-{}", std::process::id()));
         let file = match OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -3668,7 +3668,7 @@ mod tests {
 
     fn test_session(name: &str) -> (Session, workspace::TestStateRootGuard) {
         let base = std::env::temp_dir().join(format!(
-            "fleet-agent-session-test-{}-{}",
+            "tug-agent-session-test-{}-{}",
             name,
             std::process::id()
         ));
@@ -3805,7 +3805,7 @@ mod tests {
         workspace::TestStateRootGuard,
     ) {
         let base = std::env::temp_dir().join(format!(
-            "fleet-agent-pool-session-{}-{}",
+            "tug-agent-pool-session-{}-{}",
             name,
             std::process::id()
         ));
@@ -4332,7 +4332,7 @@ mod tests {
                 "txnId":txn,"claimId":second_id,"planDigest":plan_digest}}),
         );
         assert_eq!(commit["result"]["generation"], 1, "{commit}");
-        let derived_root = root.parent().unwrap().join("replica.fleet/replicas/1");
+        let derived_root = root.parent().unwrap().join("replica.tug/replicas/1");
         assert_eq!(
             fs::read(derived_root.join("src/app.txt")).unwrap(),
             b"pool payload"
@@ -4565,7 +4565,7 @@ mod tests {
             refused["error"]["code"], "REPLICA_POOL_EXHAUSTED",
             "{refused}"
         );
-        assert!(!root.join(".fleet/replicas/1").exists());
+        assert!(!root.join(".tug/replicas/1").exists());
     }
 
     #[test]
@@ -5248,7 +5248,7 @@ mod tests {
                 !entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".fleet-upload-")
+                    .starts_with(".tug-upload-")
             }),
             "a refused upload created a temporary"
         );
@@ -5580,7 +5580,7 @@ mod tests {
             !entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with(".fleet-upload-")
+                .starts_with(".tug-upload-")
         }));
 
         let reopened = call(
@@ -5604,7 +5604,7 @@ mod tests {
             !entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with(".fleet-upload-")
+                .starts_with(".tug-upload-")
         }));
     }
 
@@ -5641,7 +5641,7 @@ mod tests {
 
     #[test]
     fn full_sync_through_the_session() {
-        let base = std::env::temp_dir().join(format!("fleet-agent-session-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("tug-agent-session-{}", std::process::id()));
         let root = base.join("replica");
         let state = base.join("state");
         let _ = fs::remove_dir_all(&base);
@@ -5746,7 +5746,7 @@ mod tests {
 
     #[test]
     fn exec_streams_output_and_reports_exit() {
-        let base = std::env::temp_dir().join(format!("fleet-agent-exec-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("tug-agent-exec-{}", std::process::id()));
         let root = base.join("replica");
         let state = base.join("state");
         let _ = fs::remove_dir_all(&base);
@@ -5809,8 +5809,7 @@ mod tests {
 
     #[test]
     fn artifact_streams_a_file_with_digest() {
-        let base =
-            std::env::temp_dir().join(format!("fleet-agent-artifact-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("tug-agent-artifact-{}", std::process::id()));
         let root = base.join("replica");
         let state = base.join("state");
         let _ = fs::remove_dir_all(&base);

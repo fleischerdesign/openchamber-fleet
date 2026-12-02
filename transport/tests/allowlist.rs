@@ -37,7 +37,7 @@ async fn unlisted_peer_is_denied_before_any_spawn() {
     let code = helper.wait_code().await;
     let stderr = helper.read_stderr().await;
     assert_eq!(code, 5, "stderr: {stderr}");
-    assert!(stderr.contains("fleet-iroh: denied:"), "stderr: {stderr}");
+    assert!(stderr.contains("tug-iroh: denied:"), "stderr: {stderr}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!marker.exists(), "the connector spawned an unlisted peer");
     server.shutdown().await;

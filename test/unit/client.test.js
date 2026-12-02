@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
-import { AgentClient } from '../../dist/v1/client.js';
-import { CONTROL, DATA, FrameDecoder, decodeData, encodeControl } from '../../dist/v1/frame.js';
+import { AgentClient } from '../../dist/protocol/client.js';
+import { CONTROL, DATA, FrameDecoder, decodeData, encodeControl } from '../../dist/protocol/frame.js';
 
 function fakeTransport(maxData, minor = 3, capabilities = {
   'workspace.replicas@1': 1,

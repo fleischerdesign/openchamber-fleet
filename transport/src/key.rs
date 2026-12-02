@@ -28,7 +28,7 @@ pub fn load_existing_strict(path: &Path) -> Result<SecretKey> {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             bail!(
-                "key {} does not exist; run `fleet-connector id` to create it",
+                "key {} does not exist; run `tug-connector id` to create it",
                 path.display()
             );
         }

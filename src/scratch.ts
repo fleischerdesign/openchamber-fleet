@@ -27,7 +27,7 @@ export function scratchIdentity(seed: string): ScratchIdentity {
   return {
     id: digest,
     workspaceId: `scratch-${digest}`,
-    root: `~/.cache/openchamber-fleet/scratch/${digest}`,
+    root: `~/.cache/tug/scratch/${digest}`,
   };
 }
 

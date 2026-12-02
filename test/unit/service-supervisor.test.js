@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-service-supervisor-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-service-supervisor-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 async function freePort() {
@@ -28,7 +28,7 @@ async function waitFor(predicate, timeoutMs, label) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
-describe('Fleet service supervisor launcher', () => {
+describe('Tug service supervisor launcher', () => {
   test('starts a detached supervisor and replaces it after it dies', async () => {
     const port = await freePort();
     const token = 'service-supervisor-token';
@@ -42,9 +42,9 @@ describe('Fleet service supervisor launcher', () => {
         OPENCHAMBER_SERVICE_PORT: String(port),
         OPENCHAMBER_SERVICE_TOKEN: token,
         OPENCHAMBER_SERVICE_DATA_DIR: dataDir,
-        FLEET_CONFIG_DIR: configDir,
-        FLEET_STATE_DIR: stateRoot,
-        FLEET_SUPERVISOR_IDLE_MS: '600000',
+        TUG_CONFIG_DIR: configDir,
+        TUG_STATE_DIR: stateRoot,
+        TUG_SUPERVISOR_IDLE_MS: '600000',
         TMPDIR: temp,
       },
       stdio: ['ignore', 'pipe', 'pipe'],

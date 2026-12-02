@@ -1,9 +1,9 @@
 /** The job state machine: claims requests, owns transport handles, writes durable records. */
-import { AgentError } from '../v1/errors.js';
-import { connectHost, startExecCommand, unpinManifest } from '../v1/operations.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectHost, startExecCommand, unpinManifest } from '../protocol/operations.js';
 import { JobStore } from '../jobs/store.js';
 import { DEFAULT_MAX_REPLICAS, MAX_ACTIVE_JOBS, isStartRequest, isTerminal, startTransportOptions, transportOfJobHost, } from '../jobs/protocol.js';
-import { endpointIdentity } from '../v1/transport.js';
+import { endpointIdentity } from '../protocol/transport.js';
 const RETRY_WINDOW_MS = 10 * 60 * 1000;
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 30_000;

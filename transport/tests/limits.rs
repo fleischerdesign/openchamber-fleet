@@ -3,14 +3,14 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use fleet_transport::ALPN;
-use fleet_transport::client::{ClientConfig, build_endpoint};
-use fleet_transport::config::RelaySetting;
 use iroh::SecretKey;
 use iroh::endpoint::ConnectionError;
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tug_transport::ALPN;
+use tug_transport::client::{ClientConfig, build_endpoint};
+use tug_transport::config::RelaySetting;
 
 #[tokio::test]
 async fn a_second_session_over_the_per_peer_limit_is_busy() {
@@ -50,7 +50,7 @@ async fn a_second_session_over_the_per_peer_limit_is_busy() {
     let code = second.wait_code().await;
     let stderr = second.read_stderr().await;
     assert_eq!(code, 6, "stderr: {stderr}");
-    assert!(stderr.contains("fleet-iroh: busy:"), "stderr: {stderr}");
+    assert!(stderr.contains("tug-iroh: busy:"), "stderr: {stderr}");
 
     first.kill().await;
     server.shutdown().await;

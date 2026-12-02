@@ -20,7 +20,7 @@ canonical workspace (controller)
 node store: blobs/<sha256>, manifests/<digest>       (immutable, content-addressed)
         │ materialize / update
         ▼
-replica pool:  c0 (configured root)   c1 .. cN (<root>.fleet/replicas/<id>)
+replica pool:  c0 (configured root)   c1 .. cN (<root>.tug/replicas/<id>)
         │ claim + exec
         ▼
 artifacts
@@ -39,7 +39,7 @@ wait-free: one path can hold only one version at a time. Readers are wait-free o
 version is published beside the old one (RCU/MVCC), so the node publishes per-replica roots and
 lets `flock` choose one.
 
-Controller configuration is explicit. `fleet init` writes the host registry and the project
+Controller configuration is explicit. `tug init` writes the host registry and the project
 configuration outside the repository; a project without that file is `CONFIG_MISSING`. There is no
 derived configuration view and no default `result*` exclusion. A checkout-scoped project derives
 its workspace id from `projectId + root` so existing checkout state remains addressable, but the
@@ -54,9 +54,9 @@ scope itself is stored in the project file.
 | S1 | Immutable store | blob created by verified rename, never modified; manifest published after every blob; GC only unreferenced and old |
 | S2 | One claim per replica | `flock(LOCK_EX \| LOCK_NB)` on the replica claim; contention selects, never waits |
 | S3 | Coherent runs | `exec.start` needs the claim, no journal, matching manifest and a clean verify |
-| S4 | No foreign writes | Fleet writes to replica r only under claim(r) |
+| S4 | No foreign writes | Tug writes to replica r only under claim(r) |
 | S5 | One canonical writer | no reverse path exists |
-| S6 | Bounded eviction | opportunistic at claim time; Fleet-created, free, idle replicas `k>=1` only; release refreshes idleness; replica 0 never evicted |
+| S6 | Bounded eviction | opportunistic at claim time; Tug-created, free, idle replicas `k>=1` only; release refreshes idleness; replica 0 never evicted |
 | S7 | State from liveness | journal+free = STALE, journal+held = SYNCING; a journal alone is not RECOVERY |
 | S8 | Apply-time mtimes | the agent never copies controller mtimes; mtimes only increase per replica |
 | I4 | Excluded paths are never deleted or repaired | compiled policy at plan, commit and point of use; the sweep never enters an excluded directory |
@@ -89,24 +89,26 @@ connection and exits. The agent has no listener, no credential store, no upgrade
 
 ### Controller (TypeScript, `src/`)
 
-- `v1/frame` and `v1/client`: framing, JSON-RPC, streams, credits, structured error details.
-- `v1/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly like
-  the agent.
-- `v1/claim`: `replica.claim` and the admin/recovery `workspace.lease`, affinity keys and release.
-- `v1/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
+- `protocol/frame` and `protocol/client`: framing, JSON-RPC, streams, credits, structured error
+  details.
+- `protocol/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly
+  like the agent.
+- `protocol/claim`: `replica.claim` and the admin/recovery `workspace.lease`, affinity keys and
+  release.
+- `protocol/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
 - `run`: one-claim lifecycle across sync and execution, plan-only previews, scratch, and the
   background prepare/pin path.
 - `status` and `duration`: pure pool summaries and duration parsing shared by the plugin, CLI and
   service.
-- `cli`, `plugin`, `jobs` and `supervisor`: thin adapters carrying owner, host pool policy, expected
-  manifest, preferred replica and manifest pin through the lifecycle.
+- `cli`, `plugin`, `in-process-jobs` and `supervisor`: thin adapters carrying owner, host pool
+  policy, expected manifest, preferred replica and manifest pin through the lifecycle.
 
-No transport logic outside `v1/transport.ts`; no agent logic in the plugin. Plan tokens and
+No transport logic outside `protocol/transport.ts`; no agent logic in the plugin. Plan tokens and
 supervisor admission bind the endpoint identity (`ssh:port` for SSH, `iroh:<nodeId>` for iroh).
 Endpoint-bound approvals always carry the endpoint and never identify a machine by the alias alone;
 where the approval pattern includes the alias, it is an additional discriminator. Relay URLs and
 direct UDP addresses are routing hints; they are not part of identity. An iroh session is one
-`fleet-iroh` helper process bridging one QUIC stream to the agent's stdio, with no SSH fallback.
+`tug-iroh` helper process bridging one QUIC stream to the agent's stdio, with no SSH fallback.
 
 ## 5. Why not rsync/bash
 
@@ -139,7 +141,7 @@ in-memory preview for `mode=plan`.
   and only then writes generation + manifest. A crash during apply leaves `applying`; completing
   forward is the recovery. `sync.inspect` classifies by journal + claim, not by journal alone.
 - Replica 0 uses its original state paths and `lease.lock`; derived replicas use
-  `<root>.fleet/replicas/<id>` and `<state>/<ws>/replicas/<id>`. New replicas start empty and
+  `<root>.tug/replicas/<id>` and `<state>/<ws>/replicas/<id>`. New replicas start empty and
   materialize from the store. `workspace.lease` is only the admin/recovery lock.
 - Entry-level atomicity (temp file, fsync, rename) is guaranteed; whole-tree atomicity is not. The
   per-replica generation precondition is how a caller asks for a coherent snapshot.
@@ -213,7 +215,7 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    free replica, else replica 0. `sync.previewBegin` targets that `replicaId`; the preview never
    claims or provisions.
 2. **Approve.** The plan token is
-   `fleet-plan-v2:` + SHA-256 of canonical
+   `tug-plan-v2:` + SHA-256 of canonical
    `{workspaceId, hostIdentity, root, excludes: sorted-unique, matcherDigest, foreignDigest,
    desiredManifestDigest}`. `matcherDigest` is the agent-compiled AST digest. `foreignDigest` is the
    plan's ownership set. An apply rescans and compares it, re-previews the ownership set before
@@ -258,12 +260,12 @@ at handshake; there is no fallback to `workspace.lease`.
   shared, so removal and TTL are `WORKSPACE_BUSY` rather than pulling the root away. Entries expire
   after 168 h idle (`lastUsedAt`, falling back to `createdAt`) on a later unmanaged open; an
   `origin:created` root with a recorded birth time and a matching identity is staged to
-  `<root>.fleet/trash`, while an adopted or legacy root is only unregistered. The open reports
+  `<root>.tug/trash`, while an adopted or legacy root is only unregistered. The open reports
   `statvfs` space and the controller refuses below 1 GiB free. Old managed scratch state with the
   same root and an idle state is migrated once by renaming the state
   directory to `<id>.managed-legacy` and removing its `state.json` marker; non-scratch ids stay
   managed.
-- A read names a replica. `fleet_download`/`fleet_fetch` and the CLI resolve an explicit id, or the
+- A read names a replica. `tug_download`/`tug_fetch` and the CLI resolve an explicit id, or the
   only replica; more than one is `REPLICA_REQUIRED` with the list. Job and run results carry
   `replicaId`. A pool read never gates on replica 0 being `READY`. The agent serves the replica's
   live tree under that replica's shared claim lock: one file is opened once and its transferred
@@ -296,10 +298,10 @@ at handshake; there is no fallback to `workspace.lease`.
 
 ### Detached background jobs
 
-The OpenCode plugin's background jobs can outlive an OpenCode runtime restart without turning Fleet
+The OpenCode plugin's background jobs can outlive an OpenCode runtime restart without turning Tug
 into a remote daemon. The extension service launches a local supervisor with the app runtime; the
 supervisor owns the transport connection and writes atomic job records under
-`~/.local/state/openchamber-fleet`. The plugin writes start/cancel requests and reads records through
+`~/.local/state/tug`. The plugin writes start/cancel requests and reads records through
 the same directory. There is no listener and no new credential.
 
 The agent still spawns per connection. Its new teardown rule is that closing the stdio session
@@ -307,7 +309,7 @@ terminates the job's process group, so a dead supervisor cannot leave an orphan 
 supervisor's own teardown cancels active jobs first; a crash is reported as `interrupted`. The
 design and its failure table are in ADR-0007.
 
-Background preparation for `fleet_run` with `background:true` uses one connection and one claim:
+Background preparation for `tug_run` with `background:true` uses one connection and one claim:
 `workspace.open → replica.claim(hostPolicy) → sync under the claim → store.pin(committed manifest)
 → replica.release`. The order commit → pin → release is mandatory; there is no window where the
 prepared manifest is unprotected after the claim is gone. A plan returns before a job is created and
@@ -342,8 +344,8 @@ replaced by the current protocol. Supervisor protocol 3 is the current one; the 
 
 Rollback note: a 0.14 build cannot read a protocol-3 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
-remove `supervisor.lock` from the state root (`$FLEET_STATE_DIR`, default
-`~/.local/state/openchamber-fleet`) by hand before 0.14 can start a supervisor. A 0.14 plugin
+remove `supervisor.lock` from the state root (`$TUG_STATE_DIR`, default
+`~/.local/state/tug`) by hand before 0.14 can start a supervisor. A 0.14 plugin
 beside a live protocol-3 supervisor is not supported: it cannot see the protocol-3 discovery, so it
 would treat that supervisor's running records as orphaned. Do not share one state root between a
 0.15 and a 0.14 install.
@@ -356,10 +358,10 @@ additive record fields.
 
 ### Status and GC
 
-`fleet_status`, `fleet status` and the extension status section add a pool summary: replica count,
+`tug_status`, `tug status` and the extension status section add a pool summary: replica count,
 held count, store bytes, `maxReplicas`, `idleMs`, per-replica state and store counts. A
 `replica.list` failure leaves the host's normal status intact; an old agent reports
-`poolSupported:false` with empty pool fields. `fleet_gc` and `fleet gc` default to a dry run and
+`poolSupported:false` with empty pool fields. `tug_gc` and `tug gc` default to a dry run and
 accept a duration grace age; the agent skips collection while a sync holds the exclusive store lock.
 Pins, replica manifests, journals and transaction source manifests are references.
 
@@ -374,14 +376,14 @@ usable; an explicit `prefer:0`, a pool limited to replica 0, or no usable altern
 `RECOVERY_REQUIRED`, while a live journal on a held replica is `SYNCING`, never a recovery
 instruction. The admin/recovery lock (`workspace.lease` with `recovery:true` and a `txnId`) claims
 replica 0 only for an orphan journal, returns `WORKSPACE_BUSY` while held and is refused when
-there is no journal; derived replicas heal under a new claim, and `fleet recover` keeps working on
+there is no journal; derived replicas heal under a new claim, and `tug recover` keeps working on
 replica 0. A pre-0.13 journal is
 `STATE_TOO_OLD` and is never resumed or wiped. A corrupt or stale stat
 cache never wipes a derived replica or its untracked files; verification rebuilds it. A damaged but
 existing replica stays selectable but retained: an unresumable journal, unloadable authoritative
 state, a stored-root or root-identity mismatch, and a root with no journal or committed state that
-holds anything other than Fleet temporary names are skipped without a wipe. Only a never-committed
-materialization whose root is absent or Fleet temporary-only is wiped and claimed; a root-only slot
+holds anything other than Tug temporary names are skipped without a wipe. Only a never-committed
+materialization whose root is absent or Tug temporary-only is wiped and claimed; a root-only slot
 counts against `maxReplicas`. Idle eviction additionally requires `origin:created`, loadable state
 and manifest, a recorded birth time and a matching real root; a weak identity is never deleted.
 When selection reaches a corrupt replica 0, its manifest returns `STORE_CORRUPT` and the claim does
@@ -403,6 +405,6 @@ path and the supported type transitions. The administrative slice adds `workspac
 `workspace.remove`, explicit `replica.evict`, plan metrics and exposed paths, the controller source
 report, scratch TTL/lock/preflight and optional sizes, advisory growth and capacity, per-workspace
 supervisor admission, and removal plans that measure outside the registry lock. The failure-injection
-suite and the live fleet/OpenChamber proof remain the gate. The protocol deliberately makes those
+suite and the live tug/OpenChamber proof remain the gate. The protocol deliberately makes those
 tests possible: every phase boundary is observable, every state is reported, and every unknown is
 named.

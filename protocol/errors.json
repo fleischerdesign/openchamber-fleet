@@ -168,7 +168,7 @@
     {
       "code": "STATE_TOO_NEW",
       "retryable": false,
-      "meaning": "the journal uses a newer schema than this agent supports; upgrade fleet-agent"
+      "meaning": "the journal uses a newer schema than this agent supports; upgrade tug-agent"
     },
     {
       "code": "ROOT_MISMATCH",

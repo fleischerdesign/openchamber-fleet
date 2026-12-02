@@ -613,7 +613,7 @@ mod tests {
 
     fn temp(name: &str) -> (PathBuf, crate::workspace::TestStateRootGuard) {
         let base =
-            std::env::temp_dir().join(format!("fleet-agent-store-{}-{}", name, std::process::id()));
+            std::env::temp_dir().join(format!("tug-agent-store-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         // `pin` and `gc` take the workspace registry lock and require a registered workspace;

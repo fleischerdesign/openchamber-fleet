@@ -5,12 +5,12 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { hostViews, selectHost } from '../../dist/hosts.js';
 import { runWorkspace, syncForRun, syncOnlyState } from '../../dist/run.js';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 
 function workspace() {
   return {
     name: 'project',
-    dir: fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-run-')),
+    dir: fs.mkdtempSync(path.join(os.tmpdir(), 'tug-run-')),
     file: '/config/project.json',
     hosts: {
       a: { alias: 'a', transport: { kind: 'ssh', ssh: 'u@a', port: 22 }, root: '/replica/a', tags: ['linux', 'gpu'] },

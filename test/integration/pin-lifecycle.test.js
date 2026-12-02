@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
-import { AgentError } from '../../dist/v1/errors.js';
-import { acquireClaim } from '../../dist/v1/claim.js';
-import { compileMatcherDigest } from '../../dist/v1/operations.js';
+import { scanWorkspace } from '../../dist/protocol/workspace.js';
+import { AgentError } from '../../dist/protocol/errors.js';
+import { acquireClaim } from '../../dist/protocol/claim.js';
+import { compileMatcherDigest } from '../../dist/protocol/operations.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 import {
   connectProcess,
@@ -18,16 +18,16 @@ import {
   storeGc,
   syncWorkspace,
   unpinManifest,
-} from '../../dist/v1/operations.js';
-import { startExecCommand } from '../../dist/v1/operations.js';
+} from '../../dist/protocol/operations.js';
+import { startExecCommand } from '../../dist/protocol/operations.js';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-pin-lifecycle-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pin-lifecycle-'));
 const agentState = path.join(base, 'agent-state');
-process.env.FLEET_AGENT_STATE_DIR = agentState;
+process.env.TUG_AGENT_STATE_DIR = agentState;
 fs.mkdirSync(agentState, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
@@ -358,7 +358,7 @@ describe('background never snapshot materialization', { skip: !available && `age
         await holder.release();
       }
       assert.ok(second.replicaId >= 1);
-      const secondRoot = `${root}.fleet/replicas/${second.replicaId}`;
+      const secondRoot = `${root}.tug/replicas/${second.replicaId}`;
       fs.writeFileSync(path.join(secondRoot, 'keep.tmp'), 'untracked\n');
       fs.writeFileSync(path.join(secondRoot, 'excluded.tmp'), 'excluded\n');
 

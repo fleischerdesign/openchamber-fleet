@@ -388,12 +388,12 @@ pub fn list(include_retained: bool, sizes: bool) -> Result<Value, PoolError> {
 }
 
 fn replica_ids(state_dir: &Path, root: &Path) -> Result<Vec<u64>, PoolError> {
-    workspace::assert_fleet_dir_safe(root).map_err(PoolError::from_message)?;
+    workspace::assert_tug_dir_safe(root).map_err(PoolError::from_message)?;
     workspace::assert_replica_state_dir_safe(state_dir).map_err(PoolError::from_message)?;
     let mut ids = BTreeSet::new();
     for base in [
         state_dir.join(workspace::REPLICA_STATE_DIR),
-        workspace::fleet_dir(root).join("replicas"),
+        workspace::tug_dir(root).join("replicas"),
     ] {
         let Ok(entries) = fs::read_dir(base) else {
             continue;
@@ -730,8 +730,8 @@ fn removal_response(
 }
 
 fn ensure_trash_dir(root: &Path) -> Result<PathBuf, PoolError> {
-    workspace::assert_fleet_dir_safe(root).map_err(|error| PoolError::other(error.to_string()))?;
-    let trash = workspace::fleet_dir(root).join("trash");
+    workspace::assert_tug_dir_safe(root).map_err(|error| PoolError::other(error.to_string()))?;
+    let trash = workspace::tug_dir(root).join("trash");
     fs::create_dir_all(&trash).map_err(|error| PoolError::other(error.to_string()))?;
     fs::set_permissions(
         &trash,
@@ -823,9 +823,9 @@ fn registered_state(
             .with_data(json!({"workspaceId": id, "root": requested, "registered": stored_root})));
         }
     }
-    // The `.fleet` namespace and the replica state container are Fleet-owned. Check them before
+    // The `.tug` namespace and the replica state container are Tug-owned. Check them before
     // any planning can enumerate or delete through a symlink.
-    workspace::assert_fleet_dir_safe(&stored_root).map_err(PoolError::from_message)?;
+    workspace::assert_tug_dir_safe(&stored_root).map_err(PoolError::from_message)?;
     let ids = replica_ids(state_dir, &stored_root)?;
     guard(state_dir, &stored_root, &ids)?;
     Ok(Some((entry, stored_root, ids)))
@@ -855,11 +855,11 @@ fn unknown_removal(id: &str, state_dir: &Path, dry_run: bool) -> Value {
     })
 }
 
-/// A real `<root>.fleet/trash` directory. The caller gets `WORKSPACE_ROOT_CONFLICT` for a
-/// symlinked or non-directory `.fleet`/`trash`; no trash is ever read through a link.
+/// A real `<root>.tug/trash` directory. The caller gets `WORKSPACE_ROOT_CONFLICT` for a
+/// symlinked or non-directory `.tug`/`trash`; no trash is ever read through a link.
 fn existing_trash_dir(root: &Path) -> Result<Option<PathBuf>, PoolError> {
-    workspace::assert_fleet_dir_safe(root).map_err(PoolError::from_message)?;
-    let trash = workspace::fleet_dir(root).join("trash");
+    workspace::assert_tug_dir_safe(root).map_err(PoolError::from_message)?;
+    let trash = workspace::tug_dir(root).join("trash");
     match fs::symlink_metadata(&trash) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(Some(trash)),
         Ok(_) => Err(PoolError::new(
@@ -996,7 +996,7 @@ pub fn evict(
     if !state_dir.is_dir() {
         // No registration. A derived root can still be present; it is reported as a root-only
         // slot and never renamed or deleted. Anywhere else the replica is unknown.
-        workspace::assert_fleet_dir_safe(&root).map_err(PoolError::from_message)?;
+        workspace::assert_tug_dir_safe(&root).map_err(PoolError::from_message)?;
         let remnant = workspace::replica_root(&root, replica_id);
         if fs::symlink_metadata(&remnant).is_ok() {
             return Ok(not_evicted_response(
@@ -1036,7 +1036,7 @@ pub fn evict(
         )
         .with_data(json!({"workspaceId": id, "root": root, "registered": stored_root})));
     }
-    workspace::assert_fleet_dir_safe(&stored_root).map_err(PoolError::from_message)?;
+    workspace::assert_tug_dir_safe(&stored_root).map_err(PoolError::from_message)?;
     workspace::assert_replica_state_dir_safe(&state_dir).map_err(PoolError::from_message)?;
     let target_state = workspace::replica_state(&state_dir, replica_id);
     let target_root = workspace::replica_root(&stored_root, replica_id);
@@ -1125,7 +1125,7 @@ pub fn remove(
 ) -> Result<Value, PoolError> {
     let state_dir = state_dir_of(id);
     if workspace::is_internal_state_name(id) {
-        // A `*.managed-legacy` conversion backup is Fleet bookkeeping, not a workspace. Check it
+        // A `*.managed-legacy` conversion backup is Tug bookkeeping, not a workspace. Check it
         // before id validation, which reserves that suffix.
         return Ok(unknown_removal(id, &state_dir, dry_run));
     }
@@ -1223,7 +1223,7 @@ pub fn remove(
         } else {
             existing_trash_dir(&stored_root)?
         };
-        // Collect every Fleet leftover, whether or not a root is being deleted: crash tombstones
+        // Collect every Tug leftover, whether or not a root is being deleted: crash tombstones
         // for this id, earlier eviction/removal trash under the root, and staged replica state.
         let mut leftovers = leftover_tombstones(&workspace::state_root(), id);
         if let Some(trash) = &trash {
@@ -1328,7 +1328,7 @@ mod tests {
 
     fn temp(name: &str) -> (PathBuf, PathBuf, TestStateRootGuard) {
         let base =
-            std::env::temp_dir().join(format!("fleet-agent-admin-{}-{}", name, std::process::id()));
+            std::env::temp_dir().join(format!("tug-agent-admin-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let state_root = base.join("state");
@@ -1503,7 +1503,7 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().starts_with(".remove-")));
-        let trash = workspace::fleet_dir(&root).join("trash");
+        let trash = workspace::tug_dir(&root).join("trash");
         assert!(
             !trash.exists() || trash.read_dir().unwrap().next().is_none(),
             "successful removal left trash entries"
@@ -1518,7 +1518,7 @@ mod tests {
         let state_dir = state_root.join("ws");
         write_state(&state_dir, &root, Origin::Created);
         seed_derived(&state_dir, &root, 1);
-        let leftover_trash = workspace::fleet_dir(&root).join("trash/leftover");
+        let leftover_trash = workspace::tug_dir(&root).join("trash/leftover");
         fs::create_dir_all(&leftover_trash).unwrap();
         fs::write(leftover_trash.join("old"), "old\n").unwrap();
         let leftover_state = state_dir.join("replicas/.trash-leftover");
@@ -1611,7 +1611,7 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_numeric_directory_under_fleet_replicas_is_retained() {
+    fn a_foreign_numeric_directory_under_tug_replicas_is_retained() {
         let (base, state_root, _guard) = temp("foreign-derived");
         let root = base.join("root");
         fs::create_dir_all(&root).unwrap();
@@ -1839,7 +1839,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let state_dir = state_root.join("ws");
         write_state(&state_dir, &root, Origin::Adopted);
-        let leftover = workspace::fleet_dir(&root).join("trash/leftover");
+        let leftover = workspace::tug_dir(&root).join("trash/leftover");
         fs::create_dir_all(&leftover).unwrap();
         fs::write(leftover.join("old"), "old").unwrap();
         let leftover_state = state_dir.join("replicas/.trash-leftover");
@@ -2061,8 +2061,8 @@ mod tests {
     }
 
     #[test]
-    fn symlinked_fleet_or_replica_state_namespaces_refuse_removal() {
-        for label in ["fleet", "replicas", "trash", "state-replicas"] {
+    fn symlinked_tug_or_replica_state_namespaces_refuse_removal() {
+        for label in ["tug", "replicas", "trash", "state-replicas"] {
             let (base, state_root, _guard) = temp(&format!("symlink-{label}"));
             let root = base.join("root");
             fs::create_dir_all(&root).unwrap();
@@ -2072,20 +2072,17 @@ mod tests {
             fs::create_dir_all(victim.join("trash/precious")).unwrap();
             fs::write(victim.join("trash/precious/data"), "precious").unwrap();
             match label {
-                "fleet" => {
-                    std::os::unix::fs::symlink(&victim, workspace::fleet_dir(&root)).unwrap();
+                "tug" => {
+                    std::os::unix::fs::symlink(&victim, workspace::tug_dir(&root)).unwrap();
                 }
                 "replicas" => {
-                    fs::create_dir_all(workspace::fleet_dir(&root)).unwrap();
-                    std::os::unix::fs::symlink(
-                        &victim,
-                        workspace::fleet_dir(&root).join("replicas"),
-                    )
-                    .unwrap();
+                    fs::create_dir_all(workspace::tug_dir(&root)).unwrap();
+                    std::os::unix::fs::symlink(&victim, workspace::tug_dir(&root).join("replicas"))
+                        .unwrap();
                 }
                 "trash" => {
-                    fs::create_dir_all(workspace::fleet_dir(&root)).unwrap();
-                    std::os::unix::fs::symlink(&victim, workspace::fleet_dir(&root).join("trash"))
+                    fs::create_dir_all(workspace::tug_dir(&root)).unwrap();
+                    std::os::unix::fs::symlink(&victim, workspace::tug_dir(&root).join("trash"))
                         .unwrap();
                 }
                 "state-replicas" => {
@@ -2312,7 +2309,7 @@ mod tests {
         assert!(replica_root.join("marker").exists());
         assert!(replica_state.join("state.json").exists());
         assert!(
-            !workspace::fleet_dir(&root).join("trash").exists(),
+            !workspace::tug_dir(&root).join("trash").exists(),
             "a dry run must not create the trash directory"
         );
 
@@ -2323,7 +2320,7 @@ mod tests {
         assert!(!replica_root.exists());
         assert!(!replica_state.exists());
         assert!(
-            fs::read_dir(workspace::fleet_dir(&root).join("trash"))
+            fs::read_dir(workspace::tug_dir(&root).join("trash"))
                 .map(|entries| entries.count())
                 .unwrap_or(0)
                 == 0,
@@ -2361,7 +2358,7 @@ mod tests {
         let root_clone = root.clone();
         let state_dir_clone = state_dir.clone();
         set_before_evict_lock_hook(move || {
-            let trash = workspace::fleet_dir(&root_clone).join("trash");
+            let trash = workspace::tug_dir(&root_clone).join("trash");
             fs::create_dir_all(&trash).unwrap();
             fs::rename(
                 workspace::replica_root(&root_clone, 1),
@@ -2380,21 +2377,21 @@ mod tests {
     }
 
     #[test]
-    fn evict_refuses_a_symlinked_fleet_or_replica_state_namespace() {
+    fn evict_refuses_a_symlinked_tug_or_replica_state_namespace() {
         let (base, state_root, _guard) = temp("evict-symlink");
         let root = base.join("root");
         fs::create_dir_all(&root).unwrap();
         let state_dir = state_root.join("ws");
         write_state(&state_dir, &root, Origin::Adopted);
         seed_derived(&state_dir, &root, 1);
-        let fleet = workspace::fleet_dir(&root);
-        let aside = base.join("fleet-aside");
-        fs::rename(&fleet, &aside).unwrap();
-        std::os::unix::fs::symlink(&aside, &fleet).unwrap();
+        let tug = workspace::tug_dir(&root);
+        let aside = base.join("tug-aside");
+        fs::rename(&tug, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &tug).unwrap();
         let error = evict("ws", root.to_str().unwrap(), 1, true).unwrap_err();
         assert_eq!(error.code, "WORKSPACE_ROOT_CONFLICT", "{error:?}");
-        fs::remove_file(&fleet).unwrap();
-        fs::rename(&aside, &fleet).unwrap();
+        fs::remove_file(&tug).unwrap();
+        fs::rename(&aside, &tug).unwrap();
 
         let replicas = state_dir.join("replicas");
         let replicas_aside = state_dir.join("replicas-aside");

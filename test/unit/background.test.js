@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 import { backgroundPinTtlMs, prepareBackgroundRun } from '../../dist/run.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
-import { compileMatcherAst } from '../../dist/v1/matcher.js';
+import { scanWorkspace } from '../../dist/protocol/workspace.js';
+import { compileMatcherAst } from '../../dist/protocol/matcher.js';
 import { BackgroundJobs } from '../../dist/plugin/background.js';
 
 function poolClient(calls, { pinError } = {}) {
@@ -42,7 +42,7 @@ function poolClient(calls, { pinError } = {}) {
   return client;
 }
 
-const source = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-background-source-'));
+const source = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-background-source-'));
 fs.writeFileSync(path.join(source, 'file.txt'), 'background\n');
 const config = {
   name: 'background',
@@ -57,7 +57,7 @@ const host = { alias: 'node', transport: { kind: 'ssh', ssh: 'u@h', port: 22 }, 
 function summary(manifestDigest = 'sha256:desired') {
   return {
     planDigest: 'sha256:plan',
-    planToken: 'fleet-plan-v2:test',
+    planToken: 'tug-plan-v2:test',
     changes: [],
     needed: [],
     generation: 3,
@@ -152,7 +152,7 @@ describe('background routing', () => {
       host: { ...host },
       sessionID: 'ses_test',
       argv: ['true'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
       ...extra,
     };
   }
@@ -174,7 +174,7 @@ describe('background routing', () => {
         return { jobId: 'job-1', state: 'running' };
       },
     };
-    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'fleet-agent', {
+    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'tug-agent', {
       supervised,
       inProcess,
       connect: async () => client,
@@ -203,7 +203,7 @@ describe('background routing', () => {
         return { jobId: 'job-fallback', state: 'running' };
       },
     };
-    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'fleet-agent', {
+    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'tug-agent', {
       supervised,
       inProcess,
       connect: async () => client,
@@ -228,7 +228,7 @@ describe('background routing', () => {
     };
     const supervised = { start: async () => { throw new Error('spool unavailable'); } };
     const inProcess = { start: async () => { calls.push(['inProcess', null]); return { jobId: 'unexpected' }; } };
-    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'fleet-agent', {
+    const jobs = new BackgroundJobs({ location: { directory: '/tmp' } }, 'tug-agent', {
       supervised,
       inProcess,
       connect: async () => client,

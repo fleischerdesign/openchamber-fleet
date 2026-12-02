@@ -58,7 +58,7 @@ pub fn object_type(metadata: &fs::Metadata) -> &'static str {
 ///
 /// Regular files and symlinks carry `size` and `mtimeNs`; directories only carry the identity of
 /// the directory itself because writing a child changes their size and mtime. ctime, the link
-/// count, the mode and atime are never part of it: Fleet's own unlink or rename of one hardlink
+/// count, the mode and atime are never part of it: Tug's own unlink or rename of one hardlink
 /// changes the ctime of the other link, and a directory's ctime changes whenever a child changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectIdentity {
@@ -402,7 +402,7 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         let base =
-            std::env::temp_dir().join(format!("fleet-agent-stat-{}-{}", name, std::process::id()));
+            std::env::temp_dir().join(format!("tug-agent-stat-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         base
@@ -592,7 +592,7 @@ mod missing_tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "fleet-agent-stat-missing-{}-{}",
+            "tug-agent-stat-missing-{}-{}",
             name,
             std::process::id()
         ));

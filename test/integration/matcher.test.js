@@ -3,20 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { acquireClaim } from '../../dist/v1/claim.js';
-import { compileMatcherDigest } from '../../dist/v1/operations.js';
+import { acquireClaim } from '../../dist/protocol/claim.js';
+import { compileMatcherDigest } from '../../dist/protocol/operations.js';
 import {
   compileMatcherAst,
   matcherDigestOf,
   parseMatcherAst,
-} from '../../dist/v1/matcher.js';
-import { connectProcess, openWorkspace } from '../../dist/v1/operations.js';
+} from '../../dist/protocol/matcher.js';
+import { connectProcess, openWorkspace } from '../../dist/protocol/operations.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-matcher-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-matcher-'));
 const state = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 
 let client;

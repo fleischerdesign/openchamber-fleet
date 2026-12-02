@@ -1,10 +1,10 @@
 /** Agent-facing run: synchronize when needed, then execute in one operation. */
-import { AgentError } from './v1/errors.js';
-import { compileAgentMatcher, compileMatcherDigest, execCommand, openWorkspace, openWorkspaceReadOnly, openWorkspaceUnmanaged, pinManifest, poolStatus, syncWorkspace, } from './v1/operations.js';
-import { acquireClaim } from './v1/claim.js';
-import { endpointIdentity } from './v1/transport.js';
-import { scanWorkspace } from './v1/workspace.js';
-import { compileMatcherAst } from './v1/matcher.js';
+import { AgentError } from './protocol/errors.js';
+import { compileAgentMatcher, compileMatcherDigest, execCommand, openWorkspace, openWorkspaceReadOnly, openWorkspaceUnmanaged, pinManifest, poolStatus, syncWorkspace, } from './protocol/operations.js';
+import { acquireClaim } from './protocol/claim.js';
+import { endpointIdentity } from './protocol/transport.js';
+import { scanWorkspace } from './protocol/workspace.js';
+import { compileMatcherAst } from './protocol/matcher.js';
 const defaultOperations = {
     sync: syncWorkspace,
     exec: execCommand,

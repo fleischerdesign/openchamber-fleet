@@ -1212,13 +1212,13 @@ fn ensure_blobs(record: &TxnRecord, replica: &Replica) -> Result<(), String> {
     Ok(())
 }
 
-/// Test-only fault injection, selected by FLEET_AGENT_FAULT. Never set in production.
+/// Test-only fault injection, selected by TUG_AGENT_FAULT. Never set in production.
 fn fault_point() -> Result<(), String> {
     fault("applying")
 }
 
 fn fault(name: &str) -> Result<(), String> {
-    match std::env::var("FLEET_AGENT_FAULT").as_deref() {
+    match std::env::var("TUG_AGENT_FAULT").as_deref() {
         Ok(value) if value == format!("crash:{name}") => std::process::abort(),
         Ok(value) if value == format!("disk-full:{name}") => {
             Err("DISK_FULL simulated for fault injection".into())
@@ -1874,10 +1874,10 @@ fn disk_equals_desired(entry: &Entry, metadata: &fs::Metadata, path: &Path) -> b
 ///
 /// A directory is acceptable only when it is a real directory on the root's device and every child
 /// is planned work: a desired path (or an implied parent of one), a delete change, an ownership
-/// path, a retained path, excluded by the journal's policy, or one of Fleet's own
+/// path, a retained path, excluded by the journal's policy, or one of Tug's own
 /// temporary/probe names. The recorded `pre` identity is checked only when `require_pre` is true:
 /// a granted directory/directory overwrite was shown for the recorded foreign object. A desired
-/// directory Fleet creates or recreates is adopted on the remaining rules; adoption never deletes
+/// directory Tug creates or recreates is adopted on the remaining rules; adoption never deletes
 /// the directory or a child and only applies the manifest mode.
 #[allow(clippy::too_many_arguments)]
 fn directory_check(
@@ -1905,7 +1905,7 @@ fn directory_check(
         }
         // A granted dir/dir overwrite keeps the recorded foreign identity the grant was shown
         // for. A CreateDir or a transition to a directory has no directory identity of its own:
-        // Fleet may have created it after the delete pass, and a crash may have recreated it.
+        // Tug may have created it after the delete pass, and a crash may have recreated it.
         if require_pre {
             if let Some(pre) = pre {
                 if pre.identity.kind == "dir" && !pre.matches(&metadata) {
@@ -1943,7 +1943,7 @@ fn directory_check(
         let Some(name) = name.to_str() else {
             return Err(blocked(path, reason));
         };
-        if name.starts_with(".fleet-tmp-") || name.starts_with(".fleet-probe-") {
+        if name.starts_with(".tug-tmp-") || name.starts_with(".tug-probe-") {
             continue;
         }
         let relative = if path.is_empty() {
@@ -2155,7 +2155,7 @@ fn run_engine(
                 let desired_entry = desired_map.get(path).copied();
                 let to_directory = desired_entry.is_some_and(Entry::is_dir);
                 if is_dir && to_directory {
-                    // A transition to a directory is finished by the directory pass: Fleet may
+                    // A transition to a directory is finished by the directory pass: Tug may
                     // already have created the directory before a crash. Its identity is checked
                     // there; the old object is deleted here.
                     continue;
@@ -2183,7 +2183,7 @@ fn run_engine(
                     && desired_entry
                         .is_some_and(|entry| disk_equals_desired(entry, &metadata, &absolute))
                 {
-                    // Fleet's own write is a new object with the desired content.
+                    // Tug's own write is a new object with the desired content.
                     done.insert(path.to_string());
                     continue;
                 }
@@ -2246,7 +2246,7 @@ fn run_engine(
                     return Err(blocked(&entry.path, reason));
                 }
                 // A planned path that must hold an entry and has no recorded identity cannot be
-                // proven to be Fleet's own object. Block instead of adopting a third party's
+                // proven to be Tug's own object. Block instead of adopting a third party's
                 // directory on a journal from an earlier build.
                 if pre.is_none()
                     && matches!(
@@ -2267,7 +2267,7 @@ fn run_engine(
                         return Err(blocked(&entry.path, "replaced"));
                     }
                 }
-                // A desired directory Fleet creates or recreates (an add classified as CreateDir,
+                // A desired directory Tug creates or recreates (an add classified as CreateDir,
                 // a mode update, a transition to a directory, or an absent directory/directory
                 // overwrite) is adopted only when the directory check holds. Adoption never
                 // deletes it or a child and only receives the manifest mode. A granted dir/dir
@@ -2353,7 +2353,7 @@ fn run_engine(
                         }
                     },
                     // A transition or overwrite deletes its planned old object in the delete pass.
-                    // Anything still present is not Fleet's new object.
+                    // Anything still present is not Tug's new object.
                     _ => {
                         if pre_map
                             .get(path)
@@ -2437,7 +2437,7 @@ fn write_file_from_blob(
         .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
         .map(|metadata| stat::mtime_ns(&metadata));
     let temporary = target.with_file_name(format!(
-        ".fleet-tmp-{}-{}",
+        ".tug-tmp-{}-{}",
         std::process::id(),
         relative.rsplit('/').next().unwrap_or("file")
     ));
@@ -2635,7 +2635,7 @@ mod tests {
 
     fn temp_workspace(name: &str) -> (PathBuf, PathBuf, workspace::TestStateRootGuard) {
         let base =
-            std::env::temp_dir().join(format!("fleet-agent-test-{}-{}", name, std::process::id()));
+            std::env::temp_dir().join(format!("tug-agent-test-{}-{}", name, std::process::id()));
         let root = base.join("replica");
         let state = base.join("state");
         let _ = fs::remove_dir_all(&base);
@@ -2655,7 +2655,7 @@ mod tests {
             generation: 0,
             manifest: Manifest::empty(),
             policy_digest: None,
-            // A fresh root that `open_workspace` creates without `adopt` is Fleet-created.
+            // A fresh root that `open_workspace` creates without `adopt` is Tug-created.
             origin: workspace::Origin::Created,
             ownership: None,
             policy: None,
@@ -3028,7 +3028,7 @@ mod tests {
     }
 
     #[test]
-    fn a_created_root_sweeps_a_stray_fleet_temporary_as_foreign() {
+    fn a_created_root_sweeps_a_stray_tug_temporary_as_foreign() {
         let (root, state, _guard) = temp_workspace("temps-created");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
@@ -3040,16 +3040,16 @@ mod tests {
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
-        fs::write(root.join("d/.fleet-tmp-stray"), b"stray").unwrap();
-        fs::write(root.join(".fleet-tmp-root"), b"stray").unwrap();
+        fs::write(root.join("d/.tug-tmp-stray"), b"stray").unwrap();
+        fs::write(root.join(".tug-tmp-root"), b"stray").unwrap();
         let outcome = establish_for_exec(&mut replica, &policy).unwrap();
         assert_eq!(outcome.repaired, 0);
         assert_eq!(outcome.skipped, Vec::<SweepSkip>::new());
-        assert!(!root.join("d/.fleet-tmp-stray").exists());
-        assert!(!root.join(".fleet-tmp-root").exists());
+        assert!(!root.join("d/.tug-tmp-stray").exists());
+        assert!(!root.join(".tug-tmp-root").exists());
 
         // The next commit with a change sweeps a fresh stray the same ordinary way.
-        fs::write(root.join("d/.fleet-tmp-stray"), b"stray").unwrap();
+        fs::write(root.join("d/.tug-tmp-stray"), b"stray").unwrap();
         let (second, second_digest) = file_entry("d/second.txt", "two\n");
         put_blob(&replica, &second_digest, b"two\n").unwrap();
         let mut txn = begin_sweep(&replica, policy.clone(), 1, "temps-2", "lease").unwrap();
@@ -3059,19 +3059,19 @@ mod tests {
             commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
         assert_eq!(generation, 2);
         assert_eq!(skipped, Vec::<SweepSkip>::new());
-        assert!(!root.join("d/.fleet-tmp-stray").exists());
+        assert!(!root.join("d/.tug-tmp-stray").exists());
     }
 
     #[test]
-    fn managed_fleet_temporary_names_are_ordinary_manifest_paths() {
+    fn managed_tug_temporary_names_are_ordinary_manifest_paths() {
         let (root, state, _guard) = temp_workspace("temps-managed");
         let mut replica = replica(&root, &state);
         let policy = managed_policy();
         let dir = dir_entry("d", "0755");
         let (app, app_digest) = file_entry("d/app.txt", "hello\n");
-        let (notes, notes_digest) = file_entry(".fleet-tmp-notes", "managed notes\n");
-        let temp_dir = dir_entry(".fleet-tmp-dir", "0755");
-        let (kept, kept_digest) = file_entry(".fleet-tmp-dir/keep.txt", "keep\n");
+        let (notes, notes_digest) = file_entry(".tug-tmp-notes", "managed notes\n");
+        let temp_dir = dir_entry(".tug-tmp-dir", "0755");
+        let (kept, kept_digest) = file_entry(".tug-tmp-dir/keep.txt", "keep\n");
         for (digest, content) in [
             (&app_digest, &b"hello\n"[..]),
             (&notes_digest, &b"managed notes\n"[..]),
@@ -3095,11 +3095,11 @@ mod tests {
         assert_eq!(outcome.repaired, 0);
         assert_eq!(outcome.skipped, Vec::<SweepSkip>::new());
         assert_eq!(
-            fs::read(root.join(".fleet-tmp-notes")).unwrap(),
+            fs::read(root.join(".tug-tmp-notes")).unwrap(),
             b"managed notes\n"
         );
         assert_eq!(
-            fs::read(root.join(".fleet-tmp-dir/keep.txt")).unwrap(),
+            fs::read(root.join(".tug-tmp-dir/keep.txt")).unwrap(),
             b"keep\n"
         );
 
@@ -3118,11 +3118,11 @@ mod tests {
         assert_eq!(generation, 2);
         assert_eq!(skipped, Vec::<SweepSkip>::new());
         assert_eq!(
-            fs::read(root.join(".fleet-tmp-notes")).unwrap(),
+            fs::read(root.join(".tug-tmp-notes")).unwrap(),
             b"managed notes\n"
         );
         assert_eq!(
-            fs::read(root.join(".fleet-tmp-dir/keep.txt")).unwrap(),
+            fs::read(root.join(".tug-tmp-dir/keep.txt")).unwrap(),
             b"keep\n"
         );
     }
@@ -3141,8 +3141,8 @@ mod tests {
         let planned = plan(&mut txn, &replica).unwrap();
         commit(&mut txn, &mut replica, &planned.plan_digest, None).unwrap();
 
-        fs::create_dir_all(root.join("x/.fleet-tmp-d")).unwrap();
-        fs::write(root.join("x/.fleet-tmp-d/f"), b"foreign\n").unwrap();
+        fs::create_dir_all(root.join("x/.tug-tmp-d")).unwrap();
+        fs::write(root.join("x/.tug-tmp-d/f"), b"foreign\n").unwrap();
         let (replacement, replacement_digest) = file_entry("x", "now a file\n");
         put_blob(&replica, &replacement_digest, b"now a file\n").unwrap();
         let mut txn =
@@ -3158,17 +3158,17 @@ mod tests {
             b"now a file\n",
             "the directory-to-file transition did not complete"
         );
-        assert!(!root.join("x/.fleet-tmp-d").exists());
+        assert!(!root.join("x/.tug-tmp-d").exists());
     }
 
     #[test]
-    fn an_adopted_root_needs_a_grant_for_a_foreign_fleet_temporary() {
+    fn an_adopted_root_needs_a_grant_for_a_foreign_tug_temporary() {
         let (root, state, _guard) = temp_workspace("adopted-tmp");
         let mut replica = adopted_replica(&root, &state, &[("dir/app.txt", "keep\n")]);
         let (_, digest) = file_entry("dir/app.txt", "keep\n");
         put_blob(&replica, &digest, b"keep\n").unwrap();
         let policy = managed_policy();
-        let leftover = root.join("dir/.fleet-tmp-user");
+        let leftover = root.join("dir/.tug-tmp-user");
         fs::write(&leftover, b"user").unwrap();
 
         let desired = replica.manifest.clone();
@@ -3176,7 +3176,7 @@ mod tests {
         let entry = scan
             .entries
             .iter()
-            .find(|entry| entry.path == "dir/.fleet-tmp-user")
+            .find(|entry| entry.path == "dir/.tug-tmp-user")
             .expect("the temporary is an ordinary foreign delete");
         assert_eq!(entry.action, "delete");
         assert!(scan.required);
@@ -4604,7 +4604,7 @@ mod tests {
         let (generation, _, skipped) =
             commit(&mut second, &mut replica, &planned.plan_digest, None).unwrap();
         assert_eq!(generation, 2);
-        assert!(skipped.is_empty(), "both siblings are Fleet's own objects");
+        assert!(skipped.is_empty(), "both siblings are Tug's own objects");
         assert_eq!(fs::read(root.join("a")).unwrap(), b"two\n");
         assert_eq!(
             fs::read(root.join("b")).unwrap(),
@@ -4851,7 +4851,7 @@ mod tests {
         );
         persist_applying(&mut second, &replica);
 
-        // Fleet's directory pass created the directory and crashed before the next resume. The
+        // Tug's directory pass created the directory and crashed before the next resume. The
         // new object has a new inode and birth time, but no third-party child.
         let recorded = applied_journal(&replica)
             .pre
@@ -4951,7 +4951,7 @@ mod tests {
         assert_eq!(planned.transitions.len(), 2);
         persist_applying(&mut second, &replica);
 
-        // Fleet's delete pass ran and its directory pass created both directories before the
+        // Tug's delete pass ran and its directory pass created both directories before the
         // crash. A third party then dropped a child into `full`.
         fs::remove_file(root.join("empty")).unwrap();
         fs::create_dir(root.join("empty")).unwrap();

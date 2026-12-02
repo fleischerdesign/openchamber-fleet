@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { compileMatcherDigest } from '../../dist/v1/operations.js';
+import { compileMatcherDigest } from '../../dist/protocol/operations.js';
 import {
   connectProcess,
   downloadFile,
@@ -15,19 +15,19 @@ import {
   status,
   syncWorkspace,
   uploadFile,
-} from '../../dist/v1/operations.js';
+} from '../../dist/protocol/operations.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-v1-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-v1-'));
 const source = path.join(base, 'source');
 const replica = path.join(base, 'replica');
 const state = path.join(base, 'state');
 
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(source, { recursive: true });
 fs.mkdirSync(state, { recursive: true });
-fs.writeFileSync(path.join(source, 'fleet.json'), JSON.stringify({ name: 'v1-test' }));
+fs.writeFileSync(path.join(source, 'tug.json'), JSON.stringify({ name: 'v1-test' }));
 fs.mkdirSync(path.join(source, 'src'), { recursive: true });
 fs.writeFileSync(path.join(source, 'src/app.txt'), 'hello v1\n');
 fs.mkdirSync(path.join(source, 'target'), { recursive: true });
@@ -44,7 +44,7 @@ after(async () => {
   fs.rmSync(base, { recursive: true, force: true });
 });
 
-describe('fleet.agent.v1 controller', { skip: !available && `agent binary not built at ${binary}` }, () => {
+describe('tug.agent.v1 controller', { skip: !available && `agent binary not built at ${binary}` }, () => {
   test('syncs a workspace over the protocol', async () => {
     const result = await syncWorkspace(client, {
       workspaceId: 'v1-test',

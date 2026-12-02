@@ -1,12 +1,12 @@
-/** Background Fleet jobs owned by one OpenCode plugin runtime. */
+/** Background Tug jobs owned by one OpenCode plugin runtime. */
 
 import path from 'node:path';
 import type { HostConfig, WorkspaceConfig } from '../config.js';
 import { jobKey } from '../jobs/protocol.js';
 import type { StartRequest } from '../jobs/protocol.js';
-import { AgentError } from '../v1/errors.js';
-import { connectSsh, startExecCommand } from '../v1/operations.js';
-import type { ConnectOptions, ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../v1/operations.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectSsh, startExecCommand } from '../protocol/operations.js';
+import type { ConnectOptions, ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../protocol/operations.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 import type { PluginContext, StoredJob } from './types.js';
@@ -95,7 +95,7 @@ export function requestTransportFields(
   };
 }
 
-export class FleetJobRegistry {
+export class InProcessJobRegistry {
   private readonly jobs = new Map<string, ActiveJob>();
   private readonly deletion = new AbortController();
 
@@ -283,7 +283,7 @@ export class FleetJobRegistry {
     record.state = 'cancel-requested';
     await active.handle.cancel(2000);
     if (this.ctx.storage) await this.ctx.storage.set(storageKey(record.key), record).catch((error) => {
-      console.warn('[openchamber-fleet] cancellation succeeded but job state could not be persisted:', error instanceof Error ? error.message : String(error));
+      console.warn('[tug] cancellation succeeded but job state could not be persisted:', error instanceof Error ? error.message : String(error));
     });
     return record;
   }
@@ -310,7 +310,7 @@ export class FleetJobRegistry {
       job.finished = true;
       job.record.state = 'interrupted';
       job.record.endedAt = Date.now();
-      job.record.error = 'The Fleet plugin stopped before the job finished.';
+      job.record.error = 'The Tug plugin stopped before the job finished.';
       job.record.notified = false;
       if (this.ctx.storage) await this.ctx.storage.set(storageKey(job.record.key), job.record).catch(() => {});
       await job.handle.cancel(2000).catch(() => {});
@@ -361,7 +361,7 @@ export class FleetJobRegistry {
         if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
       }
     }
-    console.warn('[openchamber-fleet] could not persist terminal job state:', record.jobId);
+    console.warn('[tug] could not persist terminal job state:', record.jobId);
     return false;
   }
 }

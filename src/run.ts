@@ -1,7 +1,7 @@
 /** Agent-facing run: synchronize when needed, then execute in one operation. */
 
 import type { HostConfig, WorkspaceConfig } from './config.js';
-import { AgentError } from './v1/errors.js';
+import { AgentError } from './protocol/errors.js';
 import {
   compileAgentMatcher,
   compileMatcherDigest,
@@ -12,7 +12,7 @@ import {
   pinManifest,
   poolStatus,
   syncWorkspace,
-} from './v1/operations.js';
+} from './protocol/operations.js';
 import type {
   ExecOptions,
   ExecProgress,
@@ -21,13 +21,13 @@ import type {
   SyncPolicy,
   SyncProgress,
   SyncSummary,
-} from './v1/operations.js';
-import { acquireClaim } from './v1/claim.js';
-import { endpointIdentity } from './v1/transport.js';
-import { scanWorkspace } from './v1/workspace.js';
-import { compileMatcherAst } from './v1/matcher.js';
-import type { ReplicaClaim } from './v1/claim.js';
-import type { AgentClient } from './v1/client.js';
+} from './protocol/operations.js';
+import { acquireClaim } from './protocol/claim.js';
+import { endpointIdentity } from './protocol/transport.js';
+import { scanWorkspace } from './protocol/workspace.js';
+import { compileMatcherAst } from './protocol/matcher.js';
+import type { ReplicaClaim } from './protocol/claim.js';
+import type { AgentClient } from './protocol/client.js';
 
 export type RunSyncMode = 'auto' | 'never' | 'plan' | 'apply';
 

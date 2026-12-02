@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { FleetError } from '../../dist/errors.js';
+import { TugError } from '../../dist/errors.js';
 import { assertRelativePath, assertRemoteRoot, quoteArgv, quoteShell } from '../../dist/paths.js';
 
 describe('path validation (SEC-04, SYNC-18)', () => {
@@ -12,7 +12,7 @@ describe('path validation (SEC-04, SYNC-18)', () => {
 
   test('rejects traversal and absolute paths', () => {
     for (const value of ['../x', 'a/../../x', '/etc/passwd', '..', '']) {
-      assert.throws(() => assertRelativePath(value), (error) => error instanceof FleetError && error.code === 'usage');
+      assert.throws(() => assertRelativePath(value), (error) => error instanceof TugError && error.code === 'usage');
     }
   });
 

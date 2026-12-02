@@ -5,7 +5,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 import { acquireLock } from '../../dist/supervisor/main.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
 import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';
@@ -16,7 +16,7 @@ after(() => {
 });
 
 function root() {
-  const value = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-supervisor-'));
+  const value = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-supervisor-'));
   roots.push(value);
   return value;
 }
@@ -38,7 +38,7 @@ function request(jobId, overrides = {}) {
     host: { alias: 'node', ssh: 'test@127.0.0.1', port: 22, root: '/tmp' },
     argv: ['true'],
     env: {},
-    agentPath: 'fleet-agent',
+    agentPath: 'tug-agent',
     requestedAt: 100,
     ...overrides,
   };

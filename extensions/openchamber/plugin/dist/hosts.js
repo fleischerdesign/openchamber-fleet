@@ -1,6 +1,6 @@
 /** Host selection for agent-facing tools. The agent expresses requirements, not a UI choice. */
 import { hostAllows } from './config.js';
-import { AgentError } from './v1/errors.js';
+import { AgentError } from './protocol/errors.js';
 export function selectHost(config, query = {}) {
     const tags = query.tags ?? [];
     const allowed = (host) => query.operation === undefined || hostAllows(host, query.operation);

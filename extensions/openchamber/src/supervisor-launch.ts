@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { JobStore } from '../../../src/jobs/store.js';
+import { sshPathOverride } from '../../../src/migrate.js';
 import { lockActive, readHealthySupervisor, readLiveSupervisor, supervisorVersionDecision } from '../../../src/jobs/health.js';
 import { SUPERVISOR_PROTOCOL, type SupervisorDiscovery } from '../../../src/jobs/protocol.js';
 
@@ -20,7 +21,7 @@ let inFlight: Promise<SupervisorState> | null = null;
 let deferredPid: number | null = null;
 
 function disabled(): boolean {
-  const value = process.env.FLEET_SUPERVISOR;
+  const value = process.env.TUG_SUPERVISOR;
   return value === 'off' || value === '0' || value === 'false';
 }
 
@@ -139,8 +140,8 @@ async function ensure(options: EnsureSupervisorOptions): Promise<SupervisorState
     'LOGNAME',
     'SHELL',
     'SSH_AUTH_SOCK',
-    'FLEET_SSH_PATH',
-    'FLEET_SUPERVISOR_IDLE_MS',
+    'TUG_SSH_PATH',
+    'TUG_SUPERVISOR_IDLE_MS',
     'XDG_RUNTIME_DIR',
     'SYSTEMROOT',
     'WINDIR',
@@ -152,8 +153,10 @@ async function ensure(options: EnsureSupervisorOptions): Promise<SupervisorState
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;
   }
-  environment.FLEET_STATE_DIR = options.stateRoot;
-  environment.FLEET_SUPERVISOR_VERSION = options.version;
+  const sshPath = sshPathOverride();
+  if (sshPath !== undefined) environment.TUG_SSH_PATH = sshPath;
+  environment.TUG_STATE_DIR = options.stateRoot;
+  environment.TUG_SUPERVISOR_VERSION = options.version;
   environment.ELECTRON_RUN_AS_NODE = '1';
 
   let child;

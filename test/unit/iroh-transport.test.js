@@ -25,25 +25,29 @@ import plugin from '../../dist/plugin/index.js';
 import { SupervisedJobRegistry } from '../../dist/plugin/supervised.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { acquireLock } from '../../dist/supervisor/main.js';
-import { connectHost, syncPlanToken } from '../../dist/v1/operations.js';
+import { connectHost, syncPlanToken } from '../../dist/protocol/operations.js';
 import { scratchIdentity } from '../../dist/scratch.js';import {
   endpointFields,
   endpointIdentity,
   irohArgs,
   irohHelperPath,
   irohKeyPath,
-} from '../../dist/v1/transport.js';
+} from '../../dist/protocol/transport.js';
 
 const roots = [];
 after(() => {
   for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
-function temp(prefix = 'fleet-iroh-') {
+function temp(prefix = 'tug-iroh-') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   roots.push(directory);
   return directory;
 }
+
+// Spawned CLI processes inherit this test's controller directories instead of the user's.
+process.env.TUG_CONFIG_DIR = temp('tug-controller-config-');
+process.env.TUG_STATE_DIR = temp('tug-controller-state-');
 
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -57,8 +61,8 @@ function readJson(file) {
 const NODE = 'ab'.repeat(32);
 const NODE_OTHER = 'cd'.repeat(32);
 const STUB = path.resolve('test/fixtures/iroh-stub.js');
-const CLI = path.resolve('bin/fleet.js');
-const AGENT = path.resolve(process.env.FLEET_AGENT_BIN ?? 'agent/target/debug/fleet-agent');
+const CLI = path.resolve('bin/tug.js');
+const AGENT = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
 const AGENT_READY = fs.existsSync(AGENT);
 
 const SSH_HOST = { alias: 'box', ssh: 'philipp@10.0.0.5', port: 2222, root: '/w' };
@@ -141,8 +145,8 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 
 describe('iroh host configuration', () => {
   test('an iroh host round-trips through the editor documents byte-identically', () => {
-    const workspace = temp('fleet-iroh-config-workspace-');
-    const configDir = temp('fleet-iroh-config-dir-');
+    const workspace = temp('tug-iroh-config-workspace-');
+    const configDir = temp('tug-iroh-config-dir-');
     const hostsFile = path.join(configDir, 'hosts.json');
     writeJson(hostsFile, {
       version: 1,
@@ -184,7 +188,7 @@ describe('iroh host configuration', () => {
   });
 
   test('an uppercase node id is canonicalized to lowercase', () => {
-    const configDir = temp('fleet-iroh-upper-');
+    const configDir = temp('tug-iroh-upper-');
     const hostsFile = path.join(configDir, 'hosts.json');
     writeJson(hostsFile, {
       version: 1,
@@ -207,13 +211,13 @@ describe('iroh host configuration', () => {
       [{ transport: { kind: 'iroh', nodeId: NODE }, extra: true }, /unknown key/],
     ];
     for (const [entry, expected] of cases) {
-      const configDir = temp('fleet-iroh-invalid-');
+      const configDir = temp('tug-iroh-invalid-');
       const file = path.join(configDir, 'hosts.json');
       writeJson(file, { version: 1, hosts: { peer: entry } });
       assert.throws(() => loadHostRegistry(file), expected, JSON.stringify(entry));
     }
 
-    const configDir = temp('fleet-iroh-invalid-top-');
+    const configDir = temp('tug-iroh-invalid-top-');
     const file = path.join(configDir, 'hosts.json');
     writeJson(file, {
       version: 1,
@@ -223,19 +227,19 @@ describe('iroh host configuration', () => {
     assert.throws(() => loadHostRegistry(file), /unknown key/);
   });
 
-  test('the legacy fleet.json stays SSH-only', () => {
-    const workspace = temp('fleet-iroh-legacy-');
-    const configDir = temp('fleet-iroh-legacy-config-');
-    writeJson(path.join(workspace, 'fleet.json'), {
+  test('the legacy tug.json stays SSH-only', () => {
+    const workspace = temp('tug-iroh-legacy-');
+    const configDir = temp('tug-iroh-legacy-config-');
+    writeJson(path.join(workspace, 'tug.json'), {
       name: 'legacy-iroh',
       hosts: { peer: { transport: { kind: 'iroh', nodeId: NODE }, root: '/w' } },
     });
     assert.throws(() => loadConfig(workspace, { configDir }), /unknown key/);
   });
 
-  test('fleet init registers an iroh endpoint and refuses a mixed form', () => {
-    const project = temp('fleet-iroh-init-');
-    const configDir = temp('fleet-iroh-init-config-');
+  test('tug init registers an iroh endpoint and refuses a mixed form', () => {
+    const project = temp('tug-iroh-init-');
+    const configDir = temp('tug-iroh-init-config-');
     const created = spawnSync(process.execPath, [
       CLI, 'init', '--host', 'edge', '--node', NODE.toUpperCase(),
       '--relay', 'disabled',
@@ -344,24 +348,24 @@ describe('iroh endpoint identity, args and paths', () => {
   });
 
   test('helper and key resolution honor the environment and never fall back to SSH', () => {
-    const directory = temp('fleet-iroh-paths-');
-    const helper = path.join(directory, 'fleet-iroh');
+    const directory = temp('tug-iroh-paths-');
+    const helper = path.join(directory, 'tug-iroh');
     fs.writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    assert.equal(irohHelperPath({ FLEET_IROH_BIN: 'fleet-iroh' }, directory), helper);
+    assert.equal(irohHelperPath({ TUG_IROH_BIN: 'tug-iroh' }, directory), helper);
     assert.equal(irohHelperPath({ PATH: directory }, directory), helper);
     assert.throws(
-      () => irohHelperPath({ PATH: temp('fleet-iroh-empty-path-') }, directory),
-      /iroh transport unavailable: fleet-iroh was not found in PATH/,
+      () => irohHelperPath({ PATH: temp('tug-iroh-empty-path-') }, directory),
+      /iroh transport unavailable: tug-iroh was not found in PATH/,
     );
     assert.throws(
-      () => irohHelperPath({ FLEET_IROH_BIN: path.join(directory, 'missing') }, directory),
+      () => irohHelperPath({ TUG_IROH_BIN: path.join(directory, 'missing') }, directory),
       /iroh transport unavailable: .* is not an executable file/,
     );
 
-    assert.equal(irohKeyPath({ FLEET_IROH_KEY: 'keys/iroh.key' }, directory), path.join(directory, 'keys/iroh.key'));
-    assert.equal(irohKeyPath({ FLEET_STATE_DIR: '/state/root' }), '/state/root/iroh.key');
-    assert.ok(irohKeyPath({ FLEET_STATE_DIR: 'relative/state', HOME: '/home/person' }).endsWith('/.local/state/openchamber-fleet/iroh.key'));
-    assert.ok(irohKeyPath({ HOME: '/home/person' }).endsWith('/.local/state/openchamber-fleet/iroh.key'));
+    assert.equal(irohKeyPath({ TUG_IROH_KEY: 'keys/iroh.key' }, directory), path.join(directory, 'keys/iroh.key'));
+    assert.equal(irohKeyPath({ TUG_STATE_DIR: '/state/root' }), '/state/root/iroh.key');
+    assert.ok(irohKeyPath({ TUG_STATE_DIR: 'relative/state', HOME: '/home/person' }).endsWith('/.local/state/tug/iroh.key'));
+    assert.ok(irohKeyPath({ HOME: '/home/person' }).endsWith('/.local/state/tug/iroh.key'));
   });
 });
 
@@ -406,7 +410,7 @@ describe('iroh durable job records', () => {
   });
 
   test('a 0.14 SSH record reads as SSH and rewrites byte-identically', () => {
-    const store = new JobStore(temp('fleet-iroh-old-record-'));
+    const store = new JobStore(temp('tug-iroh-old-record-'));
     store.ensure();
     const oldHost = { alias: 'box', ssh: 'philipp@10.0.0.5', port: 2222, root: '/w' };
     assert.equal(oldIsHost(oldHost), true);
@@ -426,7 +430,7 @@ describe('iroh durable job records', () => {
   });
 
   test('an iroh record is structurally invisible to a 0.14 reader', () => {
-    const store = new JobStore(temp('fleet-iroh-record-'));
+    const store = new JobStore(temp('tug-iroh-record-'));
     store.ensure();
     const host = jobHostOf({
       alias: 'peer',
@@ -450,23 +454,23 @@ describe('iroh durable job records', () => {
       transport: { kind: 'iroh', nodeId: NODE },
       root: '/w',
     });
-    const validSsh = startRequest({ agentPath: 'fleet-agent' });
+    const validSsh = startRequest({ agentPath: 'tug-agent' });
     assert.equal(isStartRequest(validSsh), true);
     assert.equal(isStartRequest({ ...validSsh, agentPath: undefined }), false);
-    assert.equal(isStartRequest({ ...validSsh, helperPath: '/opt/fleet-iroh' }), false);
+    assert.equal(isStartRequest({ ...validSsh, helperPath: '/opt/tug-iroh' }), false);
 
     const validIroh = startRequest({
       host: irohHostRecord,
       agentPath: undefined,
-      helperPath: '/opt/fleet-iroh',
+      helperPath: '/opt/tug-iroh',
       keyPath: '/state/iroh.key',
     });
     assert.equal(isStartRequest(validIroh), true);
     assert.equal(isStartRequest({ ...validIroh, helperPath: undefined }), false);
     assert.equal(isStartRequest({ ...validIroh, keyPath: undefined }), false);
-    assert.equal(isStartRequest({ ...validIroh, helperPath: 'relative/fleet-iroh' }), false);
+    assert.equal(isStartRequest({ ...validIroh, helperPath: 'relative/tug-iroh' }), false);
     assert.equal(isStartRequest({ ...validIroh, keyPath: 'iroh.key' }), false);
-    assert.equal(isStartRequest({ ...validIroh, agentPath: 'fleet-agent' }), false);
+    assert.equal(isStartRequest({ ...validIroh, agentPath: 'tug-agent' }), false);
     assert.equal(isStartRequest({ ...validIroh, sshPath: '/usr/bin/ssh' }), false);
     assert.equal(isStartRequest({ ...validIroh, sshEnv: { SSH_AUTH_SOCK: '/sock' } }), false);
     assert.equal(isStartRequest({
@@ -477,7 +481,7 @@ describe('iroh durable job records', () => {
   });
 
   test('the supervisor starts an iroh request with the helper and key paths', async () => {
-    const store = new JobStore(temp('fleet-iroh-supervisor-'));
+    const store = new JobStore(temp('tug-iroh-supervisor-'));
     store.ensure();
     const calls = { connect: 0, start: 0, host: null, options: null };
     const pending = deferred();
@@ -508,7 +512,7 @@ describe('iroh durable job records', () => {
       jobId,
       host: jobHostOf({ alias: 'peer', transport: { kind: 'iroh', nodeId: NODE }, root: '/w' }),
       agentPath: undefined,
-      helperPath: '/opt/fleet-iroh',
+      helperPath: '/opt/tug-iroh',
       keyPath: '/state/iroh.key',
     }));
     await core.tick();
@@ -517,7 +521,7 @@ describe('iroh durable job records', () => {
     assert.equal(calls.start, 1);
     assert.equal(calls.host.transport.kind, 'iroh');
     assert.equal(calls.host.transport.nodeId, NODE);
-    assert.equal(calls.options.helperPath, '/opt/fleet-iroh');
+    assert.equal(calls.options.helperPath, '/opt/tug-iroh');
     assert.equal(calls.options.keyPath, '/state/iroh.key');
     assert.equal(calls.options.agentPath, undefined);
     assert.equal(store.readJob(jobId).state, 'running');
@@ -538,7 +542,7 @@ describe('iroh durable job records', () => {
 describe('iroh endpoint-bound permission descriptors', () => {
   // sha256(JSON.stringify([])); the descriptor hashes the merged environment.
   const ENV_DIGEST = '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945';
-  const ROOT = '~/.cache/openchamber-fleet/iroh-golden';
+  const ROOT = '~/.cache/tug/iroh-golden';
   const context = {
     sessionID: 'ses_iroh_descriptors',
     agent: 'build',
@@ -546,17 +550,17 @@ describe('iroh endpoint-bound permission descriptors', () => {
     id: 'call_iroh_descriptors',
   };
   const ENDPOINT_ACTIONS = new Set([
-    'fleet.sync',
-    'fleet.exec',
-    'fleet.run',
-    'fleet.download',
-    'fleet.upload',
-    'fleet.recover',
-    'fleet.gc',
+    'tug.sync',
+    'tug.exec',
+    'tug.run',
+    'tug.download',
+    'tug.upload',
+    'tug.recover',
+    'tug.gc',
   ]);
 
   function descriptorWorkspace() {
-    const root = temp('fleet-iroh-descriptors-');
+    const root = temp('tug-iroh-descriptors-');
     const workspace = path.join(root, 'project');
     const configDir = path.join(root, 'config');
     const stateDir = path.join(root, 'state');
@@ -611,10 +615,10 @@ describe('iroh endpoint-bound permission descriptors', () => {
 
   test('all eight iroh descriptors carry the iroh transport and no ssh/port', async () => {
     const env = descriptorWorkspace();
-    const previousConfig = process.env.FLEET_CONFIG_DIR;
-    const previousState = process.env.FLEET_STATE_DIR;
-    process.env.FLEET_CONFIG_DIR = env.configDir;
-    process.env.FLEET_STATE_DIR = env.stateDir;
+    const previousConfig = process.env.TUG_CONFIG_DIR;
+    const previousState = process.env.TUG_STATE_DIR;
+    process.env.TUG_CONFIG_DIR = env.configDir;
+    process.env.TUG_STATE_DIR = env.stateDir;
     const { tools, permissions, cleanup } = await register(env.workspace, env.configDir, env.stateDir);
     try {
       const capture = async (name, input, action) => {
@@ -626,29 +630,29 @@ describe('iroh endpoint-bound permission descriptors', () => {
       };
       const transport = `"transport":{"kind":"iroh","nodeId":"${NODE}"}`;
 
-      const sync = await capture('fleet_sync', { host: 'peer', mode: 'apply' }, 'fleet.sync');
+      const sync = await capture('tug_sync', { host: 'peer', mode: 'apply' }, 'tug.sync');
       const syncGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}`;
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
 
-      const exec = await capture('fleet_exec', { host: 'peer', argv: ['true'] }, 'fleet.exec');
+      const exec = await capture('tug_exec', { host: 'peer', argv: ['true'] }, 'tug.exec');
       const execGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace"}`;
       assert.equal(exec.resources[0], execGolden);
       assert.deepEqual(exec.save, [execGolden]);
 
-      const run = await capture('fleet_run', { host: 'peer', argv: ['true'] }, 'fleet.run');
+      const run = await capture('tug_run', { host: 'peer', argv: ['true'] }, 'tug.run');
       const runGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace","sync":"auto","excludes":[]}`;
       assert.equal(run.resources[0], runGolden);
       assert.deepEqual(run.save, [runGolden]);
 
-      const fetch = await capture('fleet_fetch', { host: 'peer', artifact: 'art.txt', dest: 'out' }, 'fleet.download');
+      const fetch = await capture('tug_fetch', { host: 'peer', artifact: 'art.txt', dest: 'out' }, 'tug.download');
       const fetchTarget = path.join(env.workspace, 'out', 'art.txt');
       assert.equal(fetch.resources[0], `peer@iroh:${NODE}:${ROOT}:art.txt->${fetchTarget}:replica:auto`);
 
       const upload = await capture(
-        'fleet_upload',
+        'tug_upload',
         { host: 'peer', localPath: 'source.txt', remotePath: 'remote.txt' },
-        'fleet.upload',
+        'tug.upload',
       );
       const scratchRoot = scratchIdentity(context.sessionID).root;
       assert.equal(
@@ -657,21 +661,21 @@ describe('iroh endpoint-bound permission descriptors', () => {
       );
 
       const download = await capture(
-        'fleet_download',
+        'tug_download',
         { host: 'peer', remotePath: 'remote.txt', localPath: 'out/downloaded.txt' },
-        'fleet.download',
+        'tug.download',
       );
       assert.equal(
         download.resources[0],
         `peer@iroh:${NODE}:${ROOT}:remote.txt->${path.join(env.workspace, 'out', 'downloaded.txt')}:replica:auto`,
       );
 
-      const recover = await capture('fleet_recover', { host: 'peer', mode: 'recover' }, 'fleet.recover');
+      const recover = await capture('tug_recover', { host: 'peer', mode: 'recover' }, 'tug.recover');
       const recoverGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"recover"}`;
       assert.equal(recover.resources[0], recoverGolden);
       assert.deepEqual(recover.save, [recoverGolden]);
 
-      const gc = await capture('fleet_gc', { host: 'peer' }, 'fleet.gc');
+      const gc = await capture('tug_gc', { host: 'peer' }, 'tug.gc');
       const gcGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","dryRun":true,"minAgeMs":null}`;
       assert.equal(gc.resources[0], gcGolden);
       assert.deepEqual(gc.save, [gcGolden]);
@@ -684,10 +688,10 @@ describe('iroh endpoint-bound permission descriptors', () => {
       }
     } finally {
       await cleanup();
-      if (previousConfig === undefined) delete process.env.FLEET_CONFIG_DIR;
-      else process.env.FLEET_CONFIG_DIR = previousConfig;
-      if (previousState === undefined) delete process.env.FLEET_STATE_DIR;
-      else process.env.FLEET_STATE_DIR = previousState;
+      if (previousConfig === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = previousConfig;
+      if (previousState === undefined) delete process.env.TUG_STATE_DIR;
+      else process.env.TUG_STATE_DIR = previousState;
     }
   });
 });
@@ -695,16 +699,16 @@ describe('iroh endpoint-bound permission descriptors', () => {
 describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `agent binary not built at ${AGENT}` }, () => {
   const ENV_KEYS = [
     'HOME',
-    'FLEET_CONFIG_DIR',
-    'FLEET_STATE_DIR',
-    'FLEET_IROH_BIN',
-    'FLEET_IROH_KEY',
-    'FLEET_AGENT_BIN',
-    'FLEET_AGENT_STATE_DIR',
-    'FLEET_SSH_PATH',
-    'FLEET_SSH_MARKER',
-    'FLEET_IROH_STUB_ARGV',
-    'FLEET_IROH_STUB_FAIL',
+    'TUG_CONFIG_DIR',
+    'TUG_STATE_DIR',
+    'TUG_IROH_BIN',
+    'TUG_IROH_KEY',
+    'TUG_AGENT_BIN',
+    'TUG_AGENT_STATE_DIR',
+    'TUG_SSH_PATH',
+    'TUG_SSH_MARKER',
+    'TUG_IROH_STUB_ARGV',
+    'TUG_IROH_STUB_FAIL',
   ];
 
   function withEnvironment(values) {
@@ -722,7 +726,7 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
   }
 
   function e2eWorkspace() {
-    const root = temp('fleet-iroh-e2e-root-');
+    const root = temp('tug-iroh-e2e-root-');
     const workspace = path.join(root, 'project');
     const configDir = path.join(root, 'config');
     const stateDir = path.join(root, 'state');
@@ -750,7 +754,7 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
       shell: 'bash',
     });
     const sshFail = path.join(root, 'ssh-fail');
-    fs.writeFileSync(sshFail, `#!/bin/sh\nprintf 'ssh was spawned\\n' >> "$FLEET_SSH_MARKER"\nexit 99\n`, { mode: 0o755 });
+    fs.writeFileSync(sshFail, `#!/bin/sh\nprintf 'ssh was spawned\\n' >> "$TUG_SSH_MARKER"\nexit 99\n`, { mode: 0o755 });
     return { root, workspace, configDir, stateDir, home, sshFail };
   }
 
@@ -782,26 +786,26 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
 
   const context = { sessionID: 'ses_iroh_e2e', agent: 'build', messageID: 'msg_iroh_e2e', id: 'call_iroh_e2e' };
 
-  test('fleet_exec reaches a real agent and passes the frozen helper argv', async () => {
+  test('tug_exec reaches a real agent and passes the frozen helper argv', async () => {
     const env = e2eWorkspace();
     const argvFile = path.join(env.root, 'argv.json');
     const marker = path.join(env.root, 'ssh-marker');
     const restore = withEnvironment({
       HOME: env.home,
-      FLEET_CONFIG_DIR: env.configDir,
-      FLEET_STATE_DIR: env.stateDir,
-      FLEET_IROH_BIN: STUB,
-      FLEET_IROH_KEY: path.join(env.root, 'iroh.key'),
-      FLEET_AGENT_BIN: AGENT,
-      FLEET_AGENT_STATE_DIR: path.join(env.root, 'agent-state'),
-      FLEET_SSH_PATH: env.sshFail,
-      FLEET_SSH_MARKER: marker,
-      FLEET_IROH_STUB_ARGV: argvFile,
-      FLEET_IROH_STUB_FAIL: undefined,
+      TUG_CONFIG_DIR: env.configDir,
+      TUG_STATE_DIR: env.stateDir,
+      TUG_IROH_BIN: STUB,
+      TUG_IROH_KEY: path.join(env.root, 'iroh.key'),
+      TUG_AGENT_BIN: AGENT,
+      TUG_AGENT_STATE_DIR: path.join(env.root, 'agent-state'),
+      TUG_SSH_PATH: env.sshFail,
+      TUG_SSH_MARKER: marker,
+      TUG_IROH_STUB_ARGV: argvFile,
+      TUG_IROH_STUB_FAIL: undefined,
     });
     const { tools, cleanup } = await register(env.workspace);
     try {
-      const exec = tools.find((entry) => entry.name === 'fleet_exec');
+      const exec = tools.find((entry) => entry.name === 'tug_exec');
       const result = await exec.execute({ host: 'peer', target: 'scratch', argv: ['sh', '-c', 'printf hello'] }, context);
       assert.equal(result.output.exitCode, 0, result.output.stderr);
       assert.equal(result.output.stdout, 'hello');
@@ -826,13 +830,13 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
     const marker = path.join(env.root, 'ssh-marker');
     const restore = withEnvironment({
       HOME: env.home,
-      FLEET_STATE_DIR: env.stateDir,
-      FLEET_IROH_BIN: STUB,
-      FLEET_IROH_KEY: path.join(env.root, 'iroh.key'),
-      FLEET_AGENT_BIN: AGENT,
-      FLEET_SSH_PATH: env.sshFail,
-      FLEET_SSH_MARKER: marker,
-      FLEET_IROH_STUB_FAIL: 'denied:5',
+      TUG_STATE_DIR: env.stateDir,
+      TUG_IROH_BIN: STUB,
+      TUG_IROH_KEY: path.join(env.root, 'iroh.key'),
+      TUG_AGENT_BIN: AGENT,
+      TUG_SSH_PATH: env.sshFail,
+      TUG_SSH_MARKER: marker,
+      TUG_IROH_STUB_FAIL: 'denied:5',
     });
     try {
       await assert.rejects(
@@ -857,10 +861,10 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
     const marker = path.join(env.root, 'ssh-marker');
     const restore = withEnvironment({
       HOME: env.home,
-      FLEET_STATE_DIR: env.stateDir,
-      FLEET_IROH_BIN: path.join(env.root, 'missing-fleet-iroh'),
-      FLEET_SSH_PATH: env.sshFail,
-      FLEET_SSH_MARKER: marker,
+      TUG_STATE_DIR: env.stateDir,
+      TUG_IROH_BIN: path.join(env.root, 'missing-tug-iroh'),
+      TUG_SSH_PATH: env.sshFail,
+      TUG_SSH_MARKER: marker,
     });
     try {
       await assert.rejects(
@@ -894,7 +898,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     return {
       name: 'iroh-supervised',
       dir: '/tmp/project',
-      file: '/tmp/project/fleet.json',
+      file: '/tmp/project/tug.json',
       hosts: { node: host },
       excludes: [],
       env: {},
@@ -910,8 +914,8 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
       argv: ['true'],
       env: {},
       ...(configValue.hosts.node.transport.kind === 'ssh'
-        ? { agentPath: 'fleet-agent' }
-        : { helperPath: '/opt/fleet-iroh', keyPath: '/state/iroh.key' }),
+        ? { agentPath: 'tug-agent' }
+        : { helperPath: '/opt/tug-iroh', keyPath: '/state/iroh.key' }),
     };
   }
 
@@ -970,16 +974,16 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
   });
 
   test('a live protocol-2 supervisor takes no v3 iroh work: drain, in-process, no request file', async () => {
-    const store = new JobStore(temp('fleet-iroh-handover-'));
+    const store = new JobStore(temp('tug-iroh-handover-'));
     store.ensure();
     discovery(store, { protocol: 2, instance: 'v2' });
     const { ctx } = harness(store);
     const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20, startupWaitMs: 0 });
-    const marker = path.join(temp('fleet-iroh-handover-marker-'), 'ssh-marker');
-    const sshFail = path.join(temp('fleet-iroh-handover-ssh-'), 'ssh-fail');
+    const marker = path.join(temp('tug-iroh-handover-marker-'), 'ssh-marker');
+    const sshFail = path.join(temp('tug-iroh-handover-ssh-'), 'ssh-fail');
     fs.writeFileSync(sshFail, `#!/bin/sh\nprintf 'spawned\\n' >> "${marker}"\nexit 99\n`, { mode: 0o755 });
-    const previousSsh = process.env.FLEET_SSH_PATH;
-    process.env.FLEET_SSH_PATH = sshFail;
+    const previousSsh = process.env.TUG_SSH_PATH;
+    process.env.TUG_SSH_PATH = sshFail;
     try {
       const input = startInput(config({ kind: 'iroh', nodeId: NODE }));
       assert.equal(await supervised.start(input), null);
@@ -987,7 +991,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
       assert.deepEqual(store.listRequestIds(), []);
 
       const calls = [];
-      const background = new BackgroundJobs(ctx, 'fleet-agent', {
+      const background = new BackgroundJobs(ctx, 'tug-agent', {
         supervised,
         inProcess: {
           start: async () => {
@@ -1005,14 +1009,14 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
       assert.equal(fs.existsSync(marker), false);
       assert.deepEqual(store.listRequestIds(), []);
     } finally {
-      if (previousSsh === undefined) delete process.env.FLEET_SSH_PATH;
-      else process.env.FLEET_SSH_PATH = previousSsh;
+      if (previousSsh === undefined) delete process.env.TUG_SSH_PATH;
+      else process.env.TUG_SSH_PATH = previousSsh;
       supervised.cleanup();
     }
   });
 
   test('a protocol-2 SSH job is not grace-interrupted during the v3 handover', async () => {
-    const store = new JobStore(temp('fleet-iroh-v2-job-'));
+    const store = new JobStore(temp('tug-iroh-v2-job-'));
     store.ensure();
     discovery(store, { protocol: 2, instance: 'v2' });
     const jobId = 'job-eeeeeeeeeeeeeeeeeeeeeeee';
@@ -1028,7 +1032,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
   });
 
   test('a live protocol-2 lock without discovery prevents a second supervisor', () => {
-    const store = new JobStore(temp('fleet-iroh-v2-lock-'));
+    const store = new JobStore(temp('tug-iroh-v2-lock-'));
     store.ensure();
     const v2Lock = {
       protocol: 2,
@@ -1053,7 +1057,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
   });
 
   test('a stale protocol-3 lock is invisible to 0.14 and cleared by 0.15', () => {
-    const store = new JobStore(temp('fleet-iroh-rollback-'));
+    const store = new JobStore(temp('tug-iroh-rollback-'));
     store.ensure();
     const stale = {
       protocol: SUPERVISOR_PROTOCOL,

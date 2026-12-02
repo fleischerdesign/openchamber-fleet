@@ -3,7 +3,7 @@
 Measured on `cld-ops-01` (4 vCPU, 15 GB, disk-backed /tmp) with the debug agent binary on the same
 host, so controller and agent share CPU and disk. This is a pessimistic bound, not a tuned number.
 
-Command: `FLEET_AGENT_BIN=agent/target/debug/fleet-agent node bench/workspace.mjs --files 200000`
+Command: `TUG_AGENT_BIN=agent/target/debug/tug-agent node bench/workspace.mjs --files 200000`
 
 | Phase | 20k files | 50k files | 200k files |
 |---|---|---|---|

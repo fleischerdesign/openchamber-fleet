@@ -125,9 +125,9 @@ pub fn cached_or_exact(root: &Path) -> FsProbe {
 }
 
 /// Integration-test hook: pretend the destination folds names without needing a folding
-/// filesystem. Production never sets `FLEET_AGENT_TEST_PROBE`.
+/// filesystem. Production never sets `TUG_AGENT_TEST_PROBE`.
 fn test_env_probe() -> Option<FsProbe> {
-    match std::env::var("FLEET_AGENT_TEST_PROBE").as_deref() {
+    match std::env::var("TUG_AGENT_TEST_PROBE").as_deref() {
         Ok("case") => Some(FsProbe {
             case_insensitive: true,
             normalization_insensitive: false,
@@ -142,21 +142,21 @@ fn test_env_probe() -> Option<FsProbe> {
     }
 }
 
-/// Whether alias confirmation may use the simulated fold from `FLEET_AGENT_TEST_PROBE`.
+/// Whether alias confirmation may use the simulated fold from `TUG_AGENT_TEST_PROBE`.
 pub fn simulated_fold() -> bool {
     test_env_probe().is_some_and(|value| value.folds())
 }
 
 fn run_probe(root: &Path) -> FsProbe {
     let stamp = unique_stamp();
-    let base = format!(".fleet-probe-{stamp}");
+    let base = format!(".tug-probe-{stamp}");
     let mut case_insensitive = true;
     let mut normalization_insensitive = true;
     let mut preserving = true;
 
     let upper = root.join(format!("{base}-Ab"));
     let lower = root.join(format!("{base}-aB"));
-    if fs::write(&upper, b"fleet-probe").is_ok() {
+    if fs::write(&upper, b"tug-probe").is_ok() {
         case_insensitive = fs::symlink_metadata(&lower).is_ok();
         let _ = fs::remove_file(&upper);
         let _ = fs::remove_file(&lower);
@@ -164,7 +164,7 @@ fn run_probe(root: &Path) -> FsProbe {
 
     let nfc = root.join(format!("{base}-\u{e9}"));
     let nfd = root.join(format!("{base}-e\u{301}"));
-    if fs::write(&nfc, b"fleet-probe").is_ok() {
+    if fs::write(&nfc, b"tug-probe").is_ok() {
         normalization_insensitive = fs::symlink_metadata(&nfd).is_ok();
         let written = nfc
             .file_name()
@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn the_probe_recognises_an_exact_temporary_directory() {
         let base = std::env::temp_dir().join(format!(
-            "fleet-agent-probe-{}-{}",
+            "tug-agent-probe-{}-{}",
             std::process::id(),
             unique_stamp()
         ));
@@ -357,7 +357,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".fleet-probe-")
+                    .starts_with(".tug-probe-")
             })
             .collect();
         assert!(leftovers.is_empty(), "probe left {:?}", leftovers);

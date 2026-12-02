@@ -5,19 +5,19 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use fleet_transport::config::ConnectorConfig;
-use fleet_transport::connector::{self, Control};
 use iroh::{EndpointId, SecretKey};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tug_transport::config::ConnectorConfig;
+use tug_transport::connector::{self, Control};
 
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub fn agent_bin() -> Option<PathBuf> {
-    std::env::var_os("FLEET_AGENT_BIN")
+    std::env::var_os("TUG_AGENT_BIN")
         .map(PathBuf::from)
         .filter(|path| path.exists())
 }
@@ -47,8 +47,8 @@ pub fn write_allowlist(path: &Path, ids: &[EndpointId]) {
 
 pub fn write_script(path: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    // The Nix sandbox has no /bin/sh; the transport check sets FLEET_TEST_SHELL to bash.
-    let shell = std::env::var("FLEET_TEST_SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    // The Nix sandbox has no /bin/sh; the transport check sets TUG_TEST_SHELL to bash.
+    let shell = std::env::var("TUG_TEST_SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     std::fs::write(path, format!("#!{shell}\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.to_path_buf()
@@ -141,7 +141,7 @@ pub struct Helper {
 
 impl Helper {
     pub async fn spawn(node: EndpointId, key: &Path, addr: SocketAddr) -> Helper {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fleet-iroh"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tug-iroh"))
             .args([
                 "connect",
                 "--node",
@@ -160,7 +160,7 @@ impl Helper {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .expect("spawn fleet-iroh");
+            .expect("spawn tug-iroh");
         let stdin = child.stdin.take().expect("helper stdin");
         let stdout = BufReader::new(child.stdout.take().expect("helper stdout"));
         let stderr = child.stderr.take();
@@ -185,7 +185,7 @@ impl Helper {
         tokio::time::timeout(TEST_TIMEOUT, self.child.0.wait())
             .await
             .expect("helper exit timed out")
-            .expect("wait fleet-iroh")
+            .expect("wait tug-iroh")
     }
 
     pub async fn wait_code(&mut self) -> i32 {
@@ -323,13 +323,13 @@ pub struct ConnectorProcess {
 
 impl ConnectorProcess {
     pub async fn spawn(config_path: &Path) -> ConnectorProcess {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fleet-connector"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tug-connector"))
             .args(["run", "--config", config_path.to_str().unwrap()])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .expect("spawn fleet-connector");
+            .expect("spawn tug-connector");
         let stdout = child.stdout.take().expect("connector stdout");
         let (sender, receiver) = oneshot::channel();
         let drain = tokio::spawn(async move {

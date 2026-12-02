@@ -1,17 +1,17 @@
-//! `fleet-connector`: the node-side iroh transport service.
+//! `tug-connector`: the node-side iroh transport service.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use fleet_transport::config::ConnectorConfig;
-use fleet_transport::{connector, key};
+use tug_transport::config::ConnectorConfig;
+use tug_transport::{connector, key};
 
 #[derive(Parser)]
 #[command(
-    name = "fleet-connector",
+    name = "tug-connector",
     version,
-    about = "Deliver one fleet-agent stdio session per iroh connection"
+    about = "Deliver one tug-agent stdio session per iroh connection"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -75,7 +75,7 @@ async fn main() -> ExitCode {
             match connector::run(config).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("fleet-connector: {error:#}");
+                    eprintln!("tug-connector: {error:#}");
                     ExitCode::from(1)
                 }
             }
@@ -85,12 +85,12 @@ async fn main() -> ExitCode {
 
 fn load_config(path: &Path) -> Result<ConnectorConfig, ExitCode> {
     ConnectorConfig::load(path).map_err(|error| {
-        eprintln!("fleet-connector: {error:#}");
+        eprintln!("tug-connector: {error:#}");
         ExitCode::from(3)
     })
 }
 
 fn config_error(error: anyhow::Error) -> ExitCode {
-    eprintln!("fleet-connector: {error:#}");
+    eprintln!("tug-connector: {error:#}");
     ExitCode::from(3)
 }

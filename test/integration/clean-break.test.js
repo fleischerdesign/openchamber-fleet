@@ -10,14 +10,14 @@ import {
   compileMatcherDigest,
   connectProcess,
   openWorkspace,
-} from '../../dist/v1/operations.js';
-import { encodeControl, FrameDecoder } from '../../dist/v1/frame.js';
+} from '../../dist/protocol/operations.js';
+import { encodeControl, FrameDecoder } from '../../dist/protocol/frame.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-clean-break-'));
-process.env.FLEET_AGENT_STATE_DIR = path.join(base, 'state');
-fs.mkdirSync(process.env.FLEET_AGENT_STATE_DIR, { recursive: true });
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-clean-break-'));
+process.env.TUG_AGENT_STATE_DIR = path.join(base, 'state');
+fs.mkdirSync(process.env.TUG_AGENT_STATE_DIR, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 async function raceWithTimeout(promise, ms, message) {

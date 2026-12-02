@@ -8,7 +8,7 @@ import {
   matcherEnvelopeJson,
   matchesWithAncestors,
   parseMatcherAst,
-} from '../../dist/v1/matcher.js';
+} from '../../dist/protocol/matcher.js';
 
 const fixture = JSON.parse(fs.readFileSync(
   new URL('../../protocol/fixtures/matcher.json', import.meta.url),

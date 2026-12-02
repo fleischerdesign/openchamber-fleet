@@ -27,7 +27,7 @@ const REQUIRED_CAPABILITIES = [
 ];
 export async function connectHost(host, options = {}) {
     return AgentClient.connect(openTransport(host.transport, {
-        ...(host.transport.kind === 'ssh' ? { agentPath: options.agentPath ?? 'fleet-agent' } : {}),
+        ...(host.transport.kind === 'ssh' ? { agentPath: options.agentPath ?? 'tug-agent' } : {}),
         ...(options.env === undefined ? {} : { env: options.env }),
         ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
         ...(options.helperPath === undefined ? {} : { helperPath: options.helperPath }),
@@ -42,7 +42,7 @@ export function connectProcess(command, args = ['stdio']) {
 }
 function requireCapability(client, name) {
     if (client.info.capabilities[name] !== 1) {
-        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update fleet-agent`);
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update tug-agent`);
     }
 }
 /** Compile excludes through the agent and return the digest it verifies on every transaction. */
@@ -142,7 +142,7 @@ export function checkScratchSpace(space, options = {}) {
         throw new AgentError('DISK_FULL', `the scratch root has ${free} GiB free; at least 1 GiB is required`);
     }
     if (space.totalBytes > 0 && space.freeBytes / space.totalBytes < SCRATCH_FREE_WARN_RATIO) {
-        process.stderr.write(`fleet: warning: the scratch root is ${(100 * space.freeBytes / space.totalBytes).toFixed(1)}% free\n`);
+        process.stderr.write(`tug: warning: the scratch root is ${(100 * space.freeBytes / space.totalBytes).toFixed(1)}% free\n`);
     }
 }
 export async function listWorkspaces(client, options = {}) {
@@ -217,7 +217,7 @@ export function syncPlanToken(input) {
         foreignDigest: input.foreignDigest ?? '',
         desiredManifestDigest: input.desiredManifestDigest,
     });
-    return `fleet-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
+    return `tug-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
 }
 async function fetchPlanPages(client, txnId, kind, signal, claimParams = {}) {
     const items = [];
@@ -321,7 +321,7 @@ async function previewReplicaId(client, options, desiredManifestDigest) {
  * Synchronize a source tree to a replica.
  *
  * The agent is the only exclude compiler: `policy.compile` returns the AST the controller scans
- * with (`src/v1/matcher.ts`) and the digest the agent verifies on every transaction.
+ * with (`src/protocol/matcher.ts`) and the digest the agent verifies on every transaction.
  */
 export async function syncWorkspace(client, options) {
     if (options.mode === 'plan' && options.grantOwnership === true) {
@@ -784,10 +784,10 @@ export async function recoverWorkspace(client, workspaceId, root, mode = 'recove
         return inspected;
     if (!inspected.txnId) {
         if (acceptRoot !== undefined) {
-            throw new AgentError('INVALID_REQUEST', `replica 0 has no journal to recover; re-accept the root with fleet sync --apply --accept-root 0:${acceptRoot}`);
+            throw new AgentError('INVALID_REQUEST', `replica 0 has no journal to recover; re-accept the root with tug sync --apply --accept-root 0:${acceptRoot}`);
         }
         // A derived replica can be blocked while replica 0 has no orphan journal. There is nothing
-        // for `fleet recover` to resume, but the workspace is not READY and the cause is reported.
+        // for `tug recover` to resume, but the workspace is not READY and the cause is reported.
         if ((inspected.blocked?.length ?? 0) > 0)
             return inspected;
         throw new AgentError('OPERATION_UNKNOWN', 'recovery state has no transaction id');
@@ -1252,7 +1252,7 @@ export async function downloadFile(client, options) {
         });
     }
     const parent = path.dirname(target);
-    const temporary = path.join(parent, `.fleet-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
+    const temporary = path.join(parent, `.tug-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
     await report(options.onProgress, { phase: 'opening', bytes: 0 });
     const opened = (await client.request('transfer.get', {
         workspaceId: options.workspaceId,

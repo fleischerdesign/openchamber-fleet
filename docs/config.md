@@ -1,15 +1,15 @@
 # Configuration
 
-Fleet keeps machine definitions and project settings separate:
+Tug keeps machine definitions and project settings separate:
 
 ```text
-$XDG_CONFIG_HOME/openchamber-fleet/
+$XDG_CONFIG_HOME/tug/
   hosts.json                 # machines: SSH or iroh targets and tags, shared by projects
   workspaces/<project-id>.json   # project requirements, roots and excludes
   defaults.json              # optional: project used by projectless chats
 ```
 
-`XDG_CONFIG_HOME` defaults to `~/.config`. `FLEET_CONFIG_DIR` or `--config-dir` can override the
+`XDG_CONFIG_HOME` defaults to `~/.config`. `TUG_CONFIG_DIR` or `--config-dir` can override the
 root. Nothing is written to the repository.
 
 ## Host registry
@@ -37,8 +37,8 @@ root. Nothing is written to the repository.
 | `hosts.<alias>.maxReplicas` | integer | optional pool size, 1–16, default 4; a larger value is a configuration error, never clamped |
 | `hosts.<alias>.replicaIdleHours` | integer | optional idle eviction age for derived replicas, 1–8760, default 168 (7 days) |
 
-Tags are how an agent selects a machine without a UI choice: `fleet_hosts` lists them, and
-`fleet_run` accepts `host: "auto"` plus required tags. They describe capability; they are not
+Tags are how an agent selects a machine without a UI choice: `tug_hosts` lists them, and
+`tug_run` accepts `host: "auto"` plus required tags. They describe capability; they are not
 authorization. `allow` is controller-side policy: a host can be scratch-only or transfer-only
 without becoming a sync target. The operations are independent: `workspace` covers sync, status and
 workspace execution; `scratch` covers scratch execution/status; `transfer` covers upload and
@@ -49,7 +49,7 @@ explicit empty array denies every operation.
 
 The registry must define at least one host. Unknown keys are an error. File mode is `0600`.
 `maxReplicas` and `replicaIdleHours` are the defaults every controller claim carries to
-`replica.claim`; a legacy `fleet.json` may set them on a host entry too. `maxReplicas` is a hard
+`replica.claim`; a legacy `tug.json` may set them on a host entry too. `maxReplicas` is a hard
 bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` is the default
 eviction age; a caller may override it per claim (`idleMs`). Eviction is opportunistic at claim
 time, never a background timer: idle counts from the last recorded claim or release, held replicas
@@ -103,20 +103,20 @@ must not also carry `ssh` or `port`; a mixed entry is a configuration error.
 
 `nodeId` is the endpoint identity: plan tokens, supervisor admission and endpoint-bound approvals
 use `iroh:<nodeId>`. `relay` and `addrs` are routing hints only; changing them never invalidates a
-plan token or an admission key. The legacy `fleet.json` remains SSH-only and rejects a `transport`
-entry. A host that changes between SSH and iroh is a different target and needs `fleet init --force`.
+plan token or an admission key. The legacy `tug.json` remains SSH-only and rejects a `transport`
+entry. A host that changes between SSH and iroh is a different target and needs `tug init --force`.
 
-The controller runs a per-session `fleet-iroh` helper that bridges one QUIC stream to the agent's
-stdio. Resolve it from `FLEET_IROH_BIN` (a relative value is resolved against the working
-directory), otherwise from `fleet-iroh` on `PATH`; there is no SSH fallback. The controller key is
-`FLEET_IROH_KEY`, otherwise `<FLEET_STATE_DIR or ~/.local/state/openchamber-fleet>/iroh.key`.
+The controller runs a per-session `tug-iroh` helper that bridges one QUIC stream to the agent's
+stdio. Resolve it from `TUG_IROH_BIN` (a relative value is resolved against the working
+directory), otherwise from `tug-iroh` on `PATH`; there is no SSH fallback. The controller key is
+`TUG_IROH_KEY`, otherwise `<TUG_STATE_DIR or ~/.local/state/tug>/iroh.key`.
 
 ```bash
-fleet init --host edge --node 0123…cdef --relay disabled --addr 203.0.113.7:41641
-fleet init --host edge --node 0123…cdef --tag linux --root /srv/fleet
+tug init --host edge --node 0123…cdef --relay disabled --addr 203.0.113.7:41641
+tug init --host edge --node 0123…cdef --tag linux --root /srv/tug
 ```
 
-`fleet init` accepts either `--ssh`/`--port` or `--node`/`--relay`/`--addr`, never both. `--addr`
+`tug init` accepts either `--ssh`/`--port` or `--node`/`--relay`/`--addr`, never both. `--addr`
 may be repeated; `--workspace-file` remains the legacy SSH-only form.
 
 ## Project configuration
@@ -125,12 +125,12 @@ Machines belong to the host registry, not to a project. A project describes what
 its excludes and optional replica-root overrides.
 
 A project file is **required**. Without one the controller reports `CONFIG_MISSING` (the wire code
-is `CONFIG_MISSING`); run `fleet init` in the project. There is no synthesized project and no
+is `CONFIG_MISSING`); run `tug init` in the project. There is no synthesized project and no
 default exclude list. The panel's editor view is the exception: it opens a default project form
 with the existing host registry so the first save can create the project file without dropping
 hosts other projects use.
 
-`fleet init` writes `workspaces.json` and the shared host registry in the local XDG configuration
+`tug init` writes `workspaces.json` and the shared host registry in the local XDG configuration
 directory. A fresh project with no legacy configuration and no existing host registry keeps the
 plain `name` scope. A project initialized over an existing host registry, or with
 `--scope checkout`, stores `scope: "checkout"`: the settings file is shared by clones, but each
@@ -178,9 +178,9 @@ must run on one specific machine. An explicit alias must exist in the registry a
 host that survives the selection. `requires` is the preferred restriction: it says what the work
 needs, so a machine added later with the same tags becomes eligible without editing the project.
 
-`fleet init` registers the machine globally and writes no `hosts` allowlist for a new project, so
-the project follows the registry. Migrating a legacy `fleet.json` preserves its explicit host list,
-and `fleet init` in a project that already has an allowlist adds the named machine to it.
+`tug init` registers the machine globally and writes no `hosts` allowlist for a new project, so
+the project follows the registry. Migrating a legacy `tug.json` preserves its explicit host list,
+and `tug init` in a project that already has an allowlist adds the named machine to it.
 
 Adding a host to the registry extends every project without an allowlist; a project with one is
 unchanged. Removing a host is refused while another project names it in `hosts` or `roots`;
@@ -196,8 +196,8 @@ The project settings file is keyed by the repository's `remote.origin.url`, so c
 share the same local project settings. Without a git remote, the canonical workspace path is used.
 Moving a non-git directory therefore creates a new settings identity. A checkout-scoped workspace
 id also includes the canonical checkout path, so two checkouts never share a replica by accident.
-A file written by the panel or `fleet init` over an existing host registry records
-`scope: "checkout"` and keeps that guarantee. An explicit `fleet init --scope name` file uses its
+A file written by the panel or `tug init` over an existing host registry records
+`scope: "checkout"` and keeps that guarantee. An explicit `tug init --scope name` file uses its
 `name` and remains opt-in sharing.
 
 The remote URL is a grouping heuristic, not a global repository identity: SSH and HTTPS spellings of
@@ -208,7 +208,7 @@ checkout-scoped workspace id. Use `--scope name` when a team intentionally wants
 ## Default workspace for projectless chats
 
 OpenChamber can open a chat without a project. Its location is then an internal chat-data
-directory, not a repository. Fleet uses `defaults.json` for that case:
+directory, not a repository. Tug uses `defaults.json` for that case:
 
 ```json
 {
@@ -218,18 +218,18 @@ directory, not a repository. Fleet uses `defaults.json` for that case:
 ```
 
 ```bash
-fleet default /home/philipp/dev/nixfiles   # set it
-fleet default                              # show it
-fleet default --clear                      # remove it
+tug default /home/philipp/dev/nixfiles   # set it
+tug default                              # show it
+tug default --clear                      # remove it
 ```
 
-The default is a real project directory; Fleet loads that project's normal split configuration.
-It is consulted **only** for OpenChamber internal chat directories. A real project without Fleet
-configuration is `CONFIG_MISSING` until `fleet init`; it never borrows another project.
-`fleet_hosts` and `fleet_jobs` also work in a projectless chat without a default.
+The default is a real project directory; Tug loads that project's normal split configuration.
+It is consulted **only** for OpenChamber internal chat directories. A real project without Tug
+configuration is `CONFIG_MISSING` until `tug init`; it never borrows another project.
+`tug_hosts` and `tug_jobs` also work in a projectless chat without a default.
 
-`fleet.json` is not part of this. It remains a legacy fallback for old checkouts and is never
-written by `fleet init`.
+`tug.json` is not part of this. It remains a legacy fallback for old checkouts and is never
+written by `tug init`.
 
 ## Scratch and ad-hoc transfers
 
@@ -237,7 +237,7 @@ A projectless chat can run without any workspace by selecting an explicit scratc
 a private remote directory per session, not a replica:
 
 ```text
-~/.cache/openchamber-fleet/scratch/<session-hash>
+~/.cache/tug/scratch/<session-hash>
 ```
 
 It has no source tree and no normal sync lifecycle. On a replica-pool agent it is registered with
@@ -252,9 +252,9 @@ plugin, not by a separate agent identity. Scratch persists until its directory a
 removed; there is no automatic quota or garbage collection in this release.
 
 ```text
-fleet upload ./report.md --host workstation --to report.md
-fleet run --scratch --host workstation -- python report.py
-fleet download result.json --host workstation --dest ./result.json --scratch
+tug upload ./report.md --host workstation --to report.md
+tug run --scratch --host workstation -- python report.py
+tug download result.json --host workstation --dest ./result.json --scratch
 ```
 
 Transfers are limited to one regular file. Directories, symlinks, devices, FIFOs and sockets are
@@ -274,9 +274,9 @@ replica.
 ## Resolution order
 
 1. `--config <file>` (legacy full configuration)
-2. `FLEET_CONFIG` (legacy full configuration)
+2. `TUG_CONFIG` (legacy full configuration)
 3. the split project configuration above
-4. `fleet.json` in the workspace (legacy full configuration, until a split project config exists)
+4. `tug.json` in the workspace (legacy full configuration, until a split project config exists)
 5. for an OpenChamber internal chat directory only: the default project from `defaults.json`
 
 The legacy shape is accepted for migration:
@@ -295,13 +295,13 @@ The legacy shape is accepted for migration:
 }
 ```
 
-`fleet init` writes the split format. When a legacy `fleet.json` exists and no split project
+`tug init` writes the split format. When a legacy `tug.json` exists and no split project
 configuration does, it migrates instead of replacing: the name, hosts, replica roots, excludes,
 environment and shell are preserved. Selecting an alias that already exists in the shared registry
 only adds it to the project; `--force` replaces its SSH target but preserves an existing
 `allow` list. A legacy alias also inherits the shared allowlist when one exists; if the legacy file
-names a different SSH target than the shared registry, loading refuses until `fleet init --force`
-migrates the conflict. `fleet init --workspace-file` is the
+names a different SSH target than the shared registry, loading refuses until `tug init --force`
+migrates the conflict. `tug init --workspace-file` is the
 explicit opt-in for the legacy file and writes it at the workspace root.
 
 The OpenChamber panel saves the split format locally and never writes to the repository. It loads
@@ -333,12 +333,12 @@ was synced with. Nothing is guessed from the project type; a plan names generate
 to replicate, and the caller decides.
 
 The agent is the single compiler: the controller asks it for the AST (`policy.compile`), scans
-with a direct port of the agent's evaluator, and binds the plan token (`fleet-plan-v2`, including
+with a direct port of the agent's evaluator, and binds the plan token (`tug-plan-v2`, including
 `matcherDigest`) to that AST. The agent recompiles the raw excludes at `sync.begin` and refuses a
 different digest as `POLICY_MISMATCH` before any journal. There is no controller-side matcher in
 protocol 1.3.
 
-Patterns are compiled before `fleet init` or a panel save writes the project. An invalid exclusion
+Patterns are compiled before `tug init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
 
 An excluded path stays out of **every** remote replica, even when it exists in the local checkout.
@@ -349,21 +349,21 @@ during background or foreground `sync:"never"`). A command must therefore not de
 excluded file being present in the replica; the omission is policy, not a sync gap. Include the
 value through the host's `env` or a declared secret when the command genuinely needs it.
 
-A plain `fleet exec`/`fleet_exec` takes no source or sync policy: it verifies the claimed replica and
+A plain `tug exec`/`tug_exec` takes no source or sync policy: it verifies the claimed replica and
 may restore the last committed managed manifest, including a path that the current configuration
 excludes but that manifest still manages. A changed exclusion takes effect on the next sync
-(`fleet_sync`/`fleet_run` with sync) or a `never` run.
+(`tug_sync`/`tug_run` with sync) or a `never` run.
 
 ### Ownership grants
 
-Ownership is not a project setting. A replica that Fleet created owns its whole non-excluded area,
+Ownership is not a project setting. A replica that Tug created owns its whole non-excluded area,
 so ordinary new paths need no consent. An adopted replica owns only what it recorded at adoption
 plus paths that do not exist; anything that appeared later is foreign, and a sync plans it as a
 delete or overwrite. Removing an exclusion can expose an existing local value to an overwrite on
 any replica.
 
-`fleet_sync`/`fleet sync` without a grant reports `OWNERSHIP_REQUIRED` and lists the paths; it never
-deletes or overwrites them. `fleet_sync` has a `grantOwnership` flag, and `fleet workspaces own`
+`tug_sync`/`tug sync` without a grant reports `OWNERSHIP_REQUIRED` and lists the paths; it never
+deletes or overwrites them. `tug_sync` has a `grantOwnership` flag, and `tug workspaces own`
 plans, lists and then grants with `--yes`. The grant is durable per compiled matcher: later foreign
 paths under the same excludes are covered, while a different exclusion set needs a new consent. A
 policy change whose ownership set is empty needs no grant. Every 1.3 sync consults this; there is
@@ -375,7 +375,7 @@ replacement.
 
 ## Replica root
 
-The default is `~/.cache/openchamber-fleet/<project-name>`. A per-project `roots` entry overrides it
+The default is `~/.cache/tug/<project-name>`. A per-project `roots` entry overrides it
 for one host.
 
 The root must be a dedicated directory. The agent refuses `/`, system directories, the node's home
@@ -383,7 +383,7 @@ and any path with fewer than two segments, because commit deletes paths.
 
 ## Agent path
 
-`FLEET_AGENT_PATH` (default `fleet-agent`) or `--agent-path` names the binary on an SSH node. It must
+`TUG_AGENT_PATH` (default `tug-agent`) or `--agent-path` names the binary on an SSH node. It must
 be found in the SSH user's `PATH` or given as an absolute path without spaces. An iroh connector
 fixes the agent argv and environment itself; the controller does not choose the agent path for an
 iroh host.

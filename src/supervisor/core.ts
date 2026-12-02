@@ -1,9 +1,9 @@
 /** The job state machine: claims requests, owns transport handles, writes durable records. */
 
-import { AgentError } from '../v1/errors.js';
-import { connectHost, startExecCommand, unpinManifest } from '../v1/operations.js';
-import type { AgentClient } from '../v1/client.js';
-import type { ExecHandle, ExecOptions, ExecProgress, ExecResult } from '../v1/operations.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectHost, startExecCommand, unpinManifest } from '../protocol/operations.js';
+import type { AgentClient } from '../protocol/client.js';
+import type { ExecHandle, ExecOptions, ExecProgress, ExecResult } from '../protocol/operations.js';
 import { JobStore } from '../jobs/store.js';
 import {
   DEFAULT_MAX_REPLICAS,
@@ -16,7 +16,7 @@ import {
   type JobRecord,
   type StartRequest,
 } from '../jobs/protocol.js';
-import { endpointIdentity } from '../v1/transport.js';
+import { endpointIdentity } from '../protocol/transport.js';
 
 export interface SupervisorExecutor {
   connect: (

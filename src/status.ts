@@ -107,8 +107,8 @@ export function replicaState(input: ReplicaStateInput): ReplicaState {
     return {
       label: 'Recovery needed',
       tone: 'error',
-      nextStep: 'Run fleet_recover before the next sync.',
-      tooltip: 'The last sync was interrupted; open Fleet recovery before syncing again.',
+      nextStep: 'Run tug_recover before the next sync.',
+      tooltip: 'The last sync was interrupted; open Tug recovery before syncing again.',
     };
   }
   if (input.state === 'UNMANAGED') {
@@ -116,14 +116,14 @@ export function replicaState(input: ReplicaStateInput): ReplicaState {
       label: 'Unmanaged',
       tone: 'warning',
       nextStep: 'Adopt the existing root explicitly, or choose a different root.',
-      tooltip: 'The remote root exists but is not managed by Fleet; a normal sync refuses to overwrite it.',
+      tooltip: 'The remote root exists but is not managed by Tug; a normal sync refuses to overwrite it.',
     };
   }
   if (!input.generation || input.generation <= 0) {
     return {
       label: 'Not synced',
       tone: 'warning',
-      nextStep: 'Run fleet_sync plan, then apply.',
+      nextStep: 'Run tug_sync plan, then apply.',
       tooltip: 'No replica has been synced yet.',
     };
   }

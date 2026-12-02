@@ -1,6 +1,6 @@
 /** One error type for the whole tool, with stable codes and exit codes. */
 
-import { AgentError } from './v1/errors.js';
+import { AgentError } from './protocol/errors.js';
 
 export const EXIT = {
   ok: 0,
@@ -19,6 +19,7 @@ export type ErrorCode =
   | 'usage'
   | 'config-missing'
   | 'config-invalid'
+  | 'migration-conflict'
   | 'node-unreachable'
   | 'host-key-mismatch'
   | 'ssh-auth-failed'
@@ -39,6 +40,7 @@ const EXIT_BY_CODE: Record<ErrorCode, number> = {
   usage: EXIT.usage,
   'config-missing': EXIT.config,
   'config-invalid': EXIT.config,
+  'migration-conflict': EXIT.config,
   'node-unreachable': EXIT.unreachable,
   'host-key-mismatch': EXIT.unreachable,
   'ssh-auth-failed': EXIT.unreachable,
@@ -56,35 +58,35 @@ const EXIT_BY_CODE: Record<ErrorCode, number> = {
   internal: EXIT.replica,
 };
 
-export type FleetErrorDetails = Record<string, string | number | boolean | null | undefined>;
+export type TugErrorDetails = Record<string, string | number | boolean | null | undefined>;
 
-export class FleetError extends Error {
+export class TugError extends Error {
   readonly code: ErrorCode;
-  readonly details: FleetErrorDetails;
+  readonly details: TugErrorDetails;
   readonly exitCode: number;
 
-  constructor(code: ErrorCode, message: string, details: FleetErrorDetails = {}) {
+  constructor(code: ErrorCode, message: string, details: TugErrorDetails = {}) {
     super(message);
-    this.name = 'FleetError';
+    this.name = 'TugError';
     this.code = code;
     this.details = details;
     this.exitCode = EXIT_BY_CODE[code];
   }
 }
 
-export function toFleetError(error: unknown): FleetError {
-  if (error instanceof FleetError) return error;
+export function toTugError(error: unknown): TugError {
+  if (error instanceof TugError) return error;
   const message = error instanceof Error ? error.message : String(error);
-  return new FleetError('internal', message);
+  return new TugError('internal', message);
 }
 
 export function formatError(error: unknown): string {
-  const fleet = toFleetError(error);
-  const entries = Object.entries(fleet.details).filter(([, value]) => value !== undefined);
+  const tug = toTugError(error);
+  const entries = Object.entries(tug.details).filter(([, value]) => value !== undefined);
   const suffix = entries.length > 0
     ? ' (' + entries.map(([key, value]) => `${key}: ${String(value)}`).join(', ') + ')'
     : '';
-  return `${fleet.code}: ${fleet.message}${suffix}`;
+  return `${tug.code}: ${tug.message}${suffix}`;
 }
 
 /** Human-facing copy for the agent codes people actually hit. */
@@ -92,21 +94,21 @@ export function friendlyErrorMessage(error: unknown): string {
   if (error instanceof AgentError) {
     switch (error.code) {
       case 'WORKSPACE_BUSY':
-        return 'Another Fleet operation is using this workspace. Wait for it to finish and retry.';
+        return 'Another Tug operation is using this workspace. Wait for it to finish and retry.';
       case 'RECOVERY_REQUIRED':
-        return 'The replica needs recovery before syncing. Run fleet_recover first.';
+        return 'The replica needs recovery before syncing. Run tug_recover first.';
       case 'GENERATION_MISMATCH':
       case 'PLAN_MISMATCH':
-        return 'The replica changed during the operation. Run fleet_sync plan again and review the new plan.';
+        return 'The replica changed during the operation. Run tug_sync plan again and review the new plan.';
       case 'DISK_FULL':
         return 'The target machine ran out of disk space. Free space and retry.';
       case 'INVALID_FRAME':
-        return 'The remote agent rejected a protocol frame. Make sure Fleet is the same version on both ends.';
+        return 'The remote agent rejected a protocol frame. Make sure Tug is the same version on both ends.';
       case 'UNSUPPORTED_PROTOCOL':
       case 'UNSUPPORTED_CAPABILITY':
-        return 'The remote Fleet agent is incompatible. Install a matching fleet-agent.';
+        return 'The remote Tug agent is incompatible. Install a matching tug-agent.';
       case 'OPERATION_UNKNOWN':
-        return 'The remote operation state is unknown. Inspect the job or run fleet_recover before continuing.';
+        return 'The remote operation state is unknown. Inspect the job or run tug_recover before continuing.';
       case 'PERMISSION_DENIED':
         return 'The remote agent denied this operation.';
       case 'REPLICA_REQUIRED':
@@ -114,9 +116,9 @@ export function friendlyErrorMessage(error: unknown): string {
       case 'SYNC_REQUIRED':
         return 'This replica cannot materialize without a source; run a full sync once.';
       case 'STATE_TOO_OLD':
-        return 'The agent state was written before protocol 1.3. Finish or abort it with fleet-agent 0.12 before upgrading, or move the journal and state aside deliberately (SPEC 7.7).';
+        return 'The agent state was written before protocol 1.3. Finish or abort it with tug-agent 0.12 before upgrading, or move the journal and state aside deliberately (SPEC 7.7).';
       case 'STATE_TOO_NEW':
-        return 'The agent state was written by a newer Fleet agent. Upgrade fleet-agent on the host before continuing.';
+        return 'The agent state was written by a newer Tug agent. Upgrade tug-agent on the host before continuing.';
       case 'CANCELLED':
         return 'The operation was cancelled.';
       case 'RESOURCE_EXHAUSTED':
@@ -125,9 +127,9 @@ export function friendlyErrorMessage(error: unknown): string {
         return error.message;
     }
   }
-  if (error instanceof FleetError) {
+  if (error instanceof TugError) {
     if (error.code === 'lease-busy') {
-      return 'Another Fleet operation is using this workspace. Wait for it to finish and retry.';
+      return 'Another Tug operation is using this workspace. Wait for it to finish and retry.';
     }
     const hint = error.details.hint;
     return hint ? `${error.message} (${hint})` : error.message;

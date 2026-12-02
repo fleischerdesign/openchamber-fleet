@@ -61,7 +61,7 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   entries idle longer than 168 h from `lastUsedAt` (falling back to `createdAt`); `idleMs` on that
   open overrides the age. The sweep and `workspace.remove` use one ownership rule: unregister the
   entry, stage a `created` root with a recorded birth time and a `Same`/`Renumbered` identity to
-  `<root>.fleet/trash`, and keep an `adopted` or weak-identity root. A claim-less job whose state
+  `<root>.tug/trash`, and keep an `adopted` or weak-identity root. A claim-less job whose state
   directory is removed by other means keeps running in the surviving root; its later record write
   is dropped, and a new id may adopt that root.
 - `workspace.list` is read-only. A managed entry with a free journal is `RECOVERY`, a held journal
@@ -71,12 +71,12 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   never conflict with each other; an exclusive claim acquisition that collides with a probe retries
   briefly (bounded), so a probe cannot fail a claim or a recovery lease. A probe during a genuinely
   held claim reports `HELD`/`SYNCING`, and the next call sees the settled state. A name starting
-  with `.` or ending in `.managed-legacy` is Fleet-internal and is never a listed workspace.
+  with `.` or ending in `.managed-legacy` is Tug-internal and is never a listed workspace.
 - An unreadable `scratch.json` is listed as `UNREADABLE` but skipped by the root-conflict checks:
   scratch is unmanaged bookkeeping and cannot prove ownership, so it must not block an unrelated
   open. An unreadable `state.json` still blocks, because ownership cannot be proven without it.
 - `workspace.remove` defaults to a dry run and accepts an omitted root: a registered workspace
-  supplies its stored root. It refuses `WORKSPACE_ROOT_CONFLICT` when `<root>.fleet`, its
+  supplies its stored root. It refuses `WORKSPACE_ROOT_CONFLICT` when `<root>.tug`, its
   `replicas`/`trash` children, or `<state>/replicas` is a symlink or not a real directory;
   `ROOT_MISMATCH`, `WORKSPACE_BUSY` with holders, and `RECOVERY_REQUIRED` with journal causes. The
   busy guard probes each claim file exclusively, so a running managed transfer or artifact read
@@ -84,13 +84,13 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   scratch, and is deleted for `created` only when its recorded identity still compares
   `Same`/`Renumbered`; otherwise it stays and the result names `unverifiable`, `replaced` or
   `missing`. A derived root is deleted only with loadable state and manifest at the expected
-  `<root>.fleet/replicas/<k>`, origin `created`, a recorded birth time and a `Same`/`Renumbered`
+  `<root>.tug/replicas/<k>`, origin `created`, a recorded birth time and a `Same`/`Renumbered`
   identity — the same proof idle eviction uses; otherwise it is retained with
   `not-owned`/`weak-root-identity` (or `state-missing`/`state-unreadable`/`root-mismatch`), listed
   with its cause, and left as an orphan while the state entry is removed. All doomed paths are
-  renamed to `<root>.fleet/trash/`/`replicas/.trash-`/`.remove-<id>@` tombstones under the registry
+  renamed to `<root>.tug/trash/`/`replicas/.trash-`/`.remove-<id>@` tombstones under the registry
   lock and deleted outside it. Old `.remove-<workspaceId>@*` tombstones and every
-  `.fleet/trash`/`replicas/.trash-*` leftover are collected under the lock whether or not a root is
+  `.tug/trash`/`replicas/.trash-*` leftover are collected under the lock whether or not a root is
   deleted, and a failed rename rolls back the earlier moves. The state directory is rechecked
   under the lock immediately before staging; if it is gone, the call reports
   `removed:false, reason:"unknown"` and deletes nothing. An unknown id is a successful
@@ -187,20 +187,20 @@ desired path        page type differs from disk -> transition (delete pass), nev
     whose check holds is adopted and receives the manifest mode; anything else blocks `replaced`;
   - granted directory/directory overwrite: absent creates; the planned directory whose `pre`
     identity matches and whose directory check holds is kept; anything else blocks `replaced`;
-  - directory Fleet creates, including a mode update: absent creates; a directory whose check
-    holds is adopted, including one Fleet recreated after a crash; anything else blocks;
+  - directory Tug creates, including a mode update: absent creates; a directory whose check
+    holds is adopted, including one Tug recreated after a crash; anything else blocks;
   - managed delete and foreign sweep delete: absent is done; disk equals `pre` is deleted (`rmdir`
     for a directory); anything else, including a directory that is not the `pre` object, skips
     `changed`.
   - The directory check requires a real directory on the root's device and every child to be a
     desired path, a delete change, an ownership path, a retained path, excluded by the journal's
-    policy, or `.fleet-tmp-*`/`.fleet-probe-*`. It does not require the recorded `pre` identity by
+    policy, or `.tug-tmp-*`/`.tug-probe-*`. It does not require the recorded `pre` identity by
     itself: a granted directory/directory overwrite additionally requires the `pre` identity the
     grant was shown for, and a delete decision removes only an object that matches `pre`.
-  - A desired directory Fleet creates or recreates — an add, a mode update, a transition to a
+  - A desired directory Tug creates or recreates — an add, a mode update, a transition to a
     directory, or an absent directory/directory overwrite — is adopted only when the check holds;
     it receives the manifest mode, is never deleted, and no third-party child is touched. Adoption
-    does not require the `pre` identity, so a directory Fleet itself recreated after a crash is not
+    does not require the `pre` identity, so a directory Tug itself recreated after a crash is not
     blocked. Without a birth time a directory falls back to `(dev, ino)`; inode reuse can then look
     like the recorded directory, but adoption never deletes and no child is touched, and `rmdir`
     removes only an empty directory. A file handle from `name_to_handle_at` would be stronger and
@@ -257,7 +257,7 @@ FREE ─────────────────────────
   └───────────────────────────────┴────────────────────────────────┘
   │
   │ journal + free claim
-  └────────────────────────────▶ STALE (replica 0: RECOVERY, needs fleet_recover)
+  └────────────────────────────▶ STALE (replica 0: RECOVERY, needs tug_recover)
 ```
 
 - `FREE`: claim probe succeeds and no journal exists.
@@ -270,11 +270,11 @@ FREE ─────────────────────────
 - `replica.list` reports a human cause in `recovery` only: a journal from another schema or one
   the agent cannot read, unloadable authoritative state, a stored-root mismatch, a root that is
   `Unverifiable`, `Replaced` or `Missing`, or a root with no journal and no committed state that
-  is not absent or Fleet temporary-only (`ROOT_MISMATCH`,
+  is not absent or Tug temporary-only (`ROOT_MISMATCH`,
   `data:{root,reason:"unrecorded"}`). A readable current-schema journal is described by `state`;
   `SYNCING` and the self-healing `STALE` are not blocked. An otherwise healthy derived replica
   that the idle sweep would refuse carries `evictionHold:"not-owned"|"weak-root-identity"`; replica
-  0 never carries it. `fleet recover` reports `READY` when replica 0 is clean and no human-blocked
+  0 never carries it. `tug recover` reports `READY` when replica 0 is clean and no human-blocked
   replica exists.
 
 Derived healing under a fresh claim:
@@ -282,7 +282,7 @@ Derived healing under a fresh claim:
 | Found | Action |
 |---|---|
 | journal from another schema, unreadable, not JSON or without `matcherDigest` | retained: `STATE_TOO_OLD`, `STATE_TOO_NEW` or `STORE_CORRUPT`; never wiped |
-| no committed `state.json`/`manifest.json`, and no journal, root absent or only `.fleet-tmp-*`/`.fleet-probe-*` | wipe the tree and start empty |
+| no committed `state.json`/`manifest.json`, and no journal, root absent or only `.tug-tmp-*`/`.tug-probe-*` | wipe the tree and start empty |
 | no committed `state.json`/`manifest.json`, and no journal, root holds anything else | retained: `ROOT_MISMATCH` `reason:"unrecorded"`; never wiped |
 | current-schema journal before `applying` | discard the journal, keep the committed generation; nothing was applied |
 | journal `applying` | resume forward; a blocked removal, root mismatch, missing blob or unloadable journal retains it |
@@ -306,7 +306,7 @@ Workspace administration:
 | `scratch.json` | `UNMANAGED`, kind `scratch` | deletes the state entry; deletes a `created`, identity-proven root, keeps an `adopted`/weak-identity root; a held `scratch.lock` is `WORKSPACE_BUSY` |
 | unreadable `scratch.json` | `UNREADABLE` + `error` | refused `STORE_CORRUPT` for that id; skipped by root-conflict checks |
 | state directory without readable state | `UNREADABLE` + `error` | refused `STORE_CORRUPT` until a human inspects it |
-| `*.managed-legacy` conversion backup | absent (Fleet-internal) | `removed:false, reason:"unknown"`; backup untouched |
+| `*.managed-legacy` conversion backup | absent (Tug-internal) | `removed:false, reason:"unknown"`; backup untouched |
 | created replica 0 with weak/missing identity | `RETAINED`/`READY` | root kept with `rootIdentity:"unverifiable"|"replaced"|"missing"` |
 | derived root with missing/unreadable state or weak identity | replica retained | root kept as an orphan, listed in `retained` with `state-missing`/`state-unreadable`/`root-mismatch`/`not-owned`/`weak-root-identity`; state entry removed |
 | no state directory | absent | `removed:false`, `reason:"unknown"`; crashed `.remove-*` tombstone collected |
@@ -393,7 +393,7 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
   root that differs from the replica root or an `Unverifiable`, `Replaced` or `Missing` root is
   retained (see the healing table) and selection moves past it. A readable replica with a current-schema journal is not
   skipped here; its claim heals it. A never-committed materialization (no journal, no state) is
-  wiped and claimed only when its root is absent or holds only `.fleet-tmp-*`/`.fleet-probe-*`;
+  wiped and claimed only when its root is absent or holds only `.tug-tmp-*`/`.tug-probe-*`;
   any other root is retained `ROOT_MISMATCH` `reason:"unrecorded"`. A derived slot exists when its
   state directory or its root path exists, so a root-only slot is listed and counts against
   `maxReplicas`. A root-only slot is never a creation target, even when its root is empty or

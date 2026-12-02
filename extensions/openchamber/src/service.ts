@@ -13,7 +13,8 @@ import {
   workspaceLabel,
 } from '../../../src/config.js';
 import type { HostConfig, HostOperation, WorkspaceConfig } from '../../../src/config.js';
-import { FleetError, friendlyErrorMessage } from '../../../src/errors.js';
+import { TugError, friendlyErrorMessage } from '../../../src/errors.js';
+import { agentPathOverride, migrateControllerState } from '../../../src/migrate.js';
 import {
   configuredStateRoot,
   removeServiceHeartbeat,
@@ -21,8 +22,8 @@ import {
   writeServiceHeartbeat,
 } from '../../../src/jobs/paths.js';
 import { poolSummary, replicaState } from '../../../src/status.js';
-import { AgentError } from '../../../src/v1/errors.js';
-import { endpointIdentity, connectionOptionsFor } from '../../../src/v1/transport.js';
+import { AgentError } from '../../../src/protocol/errors.js';
+import { endpointIdentity, connectionOptionsFor } from '../../../src/protocol/transport.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
 import {
   connectSsh,
@@ -31,7 +32,7 @@ import {
   poolStatus,
   status,
   syncWorkspace,
-} from '../../../src/v1/operations.js';
+} from '../../../src/protocol/operations.js';
 import type { GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
@@ -40,7 +41,7 @@ const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || '';
 const MAX_BODY = 1024 * 1024;
 
 if (!port || !token || !dataDir) {
-  process.stderr.write('openchamber-fleet service: missing service environment\n');
+  process.stderr.write('tug service: missing service environment\n');
   process.exit(1);
 }
 
@@ -59,13 +60,13 @@ function reply(response: http.ServerResponse, statusCode: number, body: unknown)
 
 function errorFields(error: unknown): { code: string; message: string } {
   if (error instanceof AgentError) return { code: error.code, message: friendlyErrorMessage(error) };
-  if (error instanceof FleetError) return { code: error.code, message: friendlyErrorMessage(error) };
+  if (error instanceof TugError) return { code: error.code, message: friendlyErrorMessage(error) };
   if (error instanceof Error) return { code: 'INTERNAL', message: friendlyErrorMessage(error) };
   return { code: 'INTERNAL', message: String(error) };
 }
 
 function errorLabel(error: unknown): string {
-  const code = error instanceof AgentError || error instanceof FleetError ? error.code : 'INTERNAL';
+  const code = error instanceof AgentError || error instanceof TugError ? error.code : 'INTERNAL';
   switch (code) {
     case 'WORKSPACE_BUSY':
     case 'lease-busy':
@@ -76,7 +77,7 @@ function errorLabel(error: unknown): string {
     case 'WORKSPACE_UNKNOWN':
       return 'Not synced';
     case 'config-missing':
-      return 'Run fleet init';
+      return 'Run tug init';
     case 'config-invalid':
       return 'Configuration error';
     case 'node-unreachable':
@@ -131,7 +132,7 @@ function configDirectoryOf(directory: string): string {
   try {
     return loadSessionConfig(directory).config.dir;
   } catch (error) {
-    if (!(error instanceof FleetError)) throw error;
+    if (!(error instanceof TugError)) throw error;
     if (isOpenChamberInternalDirectory(directory)) {
       const defaults = loadDefaults();
       if (defaults.directory) return defaults.directory;
@@ -155,7 +156,7 @@ function hostOf(config: WorkspaceConfig, value: Record<string, unknown>, operati
 }
 
 function agentPath(): string {
-  return process.env.FLEET_AGENT_PATH ?? 'fleet-agent';
+  return agentPathOverride() ?? 'tug-agent';
 }
 
 async function refresh(directory: string): Promise<GuestStatusView> {
@@ -170,13 +171,13 @@ async function refresh(directory: string): Promise<GuestStatusView> {
     const fields = errorFields(error);
     const missing = fields.code === 'config-missing';
     const internal = missing && isOpenChamberInternalDirectory(directory);
-    const defaultFailure = error instanceof FleetError && error.details?.default === true;
+    const defaultFailure = error instanceof TugError && error.details?.default === true;
     const text = defaultFailure
-      ? `The configured Fleet default workspace is unusable: ${fields.message}`
+      ? `The configured Tug default workspace is unusable: ${fields.message}`
       : missing
         ? internal
-          ? 'No project selected. Run `fleet init` in a project, set a default workspace for sync, or use target="scratch" remotely.'
-          : 'Fleet is not configured for this project. Use the Fleet panel or run `fleet init`; a legacy fleet.json is not required.'
+          ? 'No project selected. Run `tug init` in a project, set a default workspace for sync, or use target="scratch" remotely.'
+          : 'Tug is not configured for this project. Use the Tug panel or run `tug init`; a legacy tug.json is not required.'
         : `${fields.code}: ${fields.message}`;
     const view: GuestStatusView = {
       rows: [{ kind: 'note', id: 'config', text, tone: internal && !defaultFailure ? 'muted' : 'warning' }],
@@ -274,7 +275,7 @@ const server = http.createServer(async (request, response) => {
     if (request.method === 'GET' && url.pathname === '/status-view') {
       const directory = url.searchParams.get('directory');
       if (!directory || !path.isAbsolute(directory)) {
-        return reply(response, 200, { rows: [{ kind: 'note', id: 'project', text: 'Open a project to inspect its Fleet hosts.', tone: 'muted' }] });
+        return reply(response, 200, { rows: [{ kind: 'note', id: 'project', text: 'Open a project to inspect its Tug hosts.', tone: 'muted' }] });
       }
       const cached = cache.get(directory);
       const view = cached && Date.now() - cached.at < 15_000 ? cached.view : await refresh(directory);
@@ -407,18 +408,24 @@ function packageVersion(): string {
   }
 }
 
+try {
+  migrateControllerState();
+} catch (error) {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(1);
+}
 const stateRoot = configuredStateRoot();
 const version = packageVersion();
 let lastSupervisor: SupervisorState | null = null;
 const logSupervisor = (message: string): void => {
-  console.warn(`openchamber-fleet supervisor: ${message}`);
+  console.warn(`tug supervisor: ${message}`);
 };
 const ensure = (): void => {
   void ensureSupervisor({ stateRoot, version, log: logSupervisor }).then((state) => {
     if (state === lastSupervisor) return;
     lastSupervisor = state;
     if (state === 'unavailable') logSupervisor('unavailable; background jobs stay bound to the OpenCode runtime');
-    else if (state !== 'disabled') console.log(`openchamber-fleet supervisor: ${state}`);
+    else if (state !== 'disabled') console.log(`tug supervisor: ${state}`);
   }).catch((error: unknown) => {
     logSupervisor(error instanceof Error ? error.message : String(error));
   });

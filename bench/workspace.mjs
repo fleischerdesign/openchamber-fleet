@@ -3,7 +3,7 @@
 
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { connectProcess, syncWorkspace } from '../dist/v1/operations.js';
+import { connectProcess, syncWorkspace } from '../dist/protocol/operations.js';
 import { compileExcludes } from '../dist/config.js';
 
 const args = process.argv.slice(2);
@@ -13,13 +13,13 @@ const option = (name, fallback) => {
 };
 
 const files = Number(option('--files', '200000'));
-const binary = option('--agent', process.env.FLEET_AGENT_BIN ?? 'agent/target/debug/fleet-agent');
-const base = option('--base', '/tmp/fleet-bench');
+const binary = option('--agent', process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
+const base = option('--base', '/tmp/tug-bench');
 const source = path.join(base, 'source');
 const replica = path.join(base, 'replica');
 const state = path.join(base, 'state');
 
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 
 async function buildSource() {
   await fsp.rm(base, { recursive: true, force: true });
@@ -34,14 +34,14 @@ async function buildSource() {
       ),
     );
   }
-  await fsp.writeFile(path.join(source, 'fleet.json'), JSON.stringify({ name: 'bench' }));
+  await fsp.writeFile(path.join(source, 'tug.json'), JSON.stringify({ name: 'bench' }));
 }
 
 const now = () => Number(process.hrtime.bigint() / 1000000n);
 
 await buildSource();
 const startScan = now();
-const { scanWorkspace } = await import('../dist/v1/workspace.js');
+const { scanWorkspace } = await import('../dist/protocol/workspace.js');
 const scanned = await scanWorkspace(source, compileExcludes(['target/']));
 const scanMs = now() - startScan;
 console.log(`files=${files} entries=${scanned.entries.length} scan=${scanMs}ms`);

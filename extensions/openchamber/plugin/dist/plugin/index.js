@@ -1,18 +1,19 @@
-/** Official OpenCode V2 plugin surface over fleet.agent.v1. */
+/** Official OpenCode V2 plugin surface over tug.agent.v1. */
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import { parseDurationMs } from '../duration.js';
-import { FleetError, friendlyErrorMessage } from '../errors.js';
+import { agentPathOverride, migrateControllerState } from '../migrate.js';
+import { TugError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
 import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
-import { AgentError } from '../v1/errors.js';
-import { transferSourceIdentity, transferTargetIdentity, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../v1/operations.js';
-import { endpointFields, endpointIdentity, connectionOptionsFor } from '../v1/transport.js';
+import { AgentError } from '../protocol/errors.js';
+import { transferSourceIdentity, transferTargetIdentity, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
+import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
@@ -39,7 +40,7 @@ function commandText(argv) {
     return argv.map(shellQuote).join(' ');
 }
 function agentPath() {
-    return process.env.FLEET_AGENT_PATH ?? 'fleet-agent';
+    return agentPathOverride() ?? 'tug-agent';
 }
 async function sessionDirectoryOf(ctx, context) {
     const sessionID = context?.sessionID;
@@ -64,7 +65,7 @@ async function sessionDirectoryOf(ctx, context) {
     return directory;
 }
 function configErrorOf(error) {
-    if (error instanceof FleetError) {
+    if (error instanceof TugError) {
         return new AgentError(error.code === 'config-missing' ? 'CONFIG_MISSING' : 'CONFIG_INVALID', [
             error.message,
             error.details?.hint,
@@ -81,14 +82,14 @@ async function workspaceOf(ctx, context) {
         throw configErrorOf(error);
     }
 }
-/** `fleet_hosts` remains useful in a projectless chat without a default workspace. */
+/** `tug_hosts` remains useful in a projectless chat without a default workspace. */
 async function hostsWorkspaceOf(ctx, context) {
     const directory = await sessionDirectoryOf(ctx, context);
     try {
         return loadSessionConfig(directory).config;
     }
     catch (error) {
-        if (error instanceof FleetError && error.code === 'config-missing') {
+        if (error instanceof TugError && error.code === 'config-missing') {
             try {
                 return loadHostsOnlyConfig(directory);
             }
@@ -125,7 +126,7 @@ async function workspaceOfTarget(ctx, context, target) {
     }
     catch (error) {
         if (error instanceof AgentError && error.code === 'CONFIG_MISSING' && target === undefined) {
-            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Run `fleet init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
+            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Run `tug init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
         }
         throw error;
     }
@@ -294,7 +295,7 @@ export function runOutput(config, host, argv, background, state, sync, exec, job
     const exitCode = exec?.exitCode ?? null;
     const signal = exec?.signal ?? null;
     const nextStep = state === 'sync-required'
-        ? 'Review the changes, then run fleet_run with sync=apply or fleet_sync apply.'
+        ? 'Review the changes, then run tug_run with sync=apply or tug_sync apply.'
         : state === 'sync-planned'
             ? 'Plan only: no command ran. Apply the sync when you are ready.'
             : background
@@ -305,7 +306,7 @@ export function runOutput(config, host, argv, background, state, sync, exec, job
                     ? 'No action needed.'
                     : state === 'cancelled'
                         ? 'The job was cancelled.'
-                        : 'Inspect stderr or call fleet_job_status for a background job.';
+                        : 'Inspect stderr or call tug_job_status for a background job.';
     return {
         workspace: workspaceLabel(config),
         workspaceId: config.name,
@@ -414,14 +415,15 @@ export function storedJobOutput(record) {
     };
 }
 export default {
-    id: 'openchamber-fleet',
+    id: 'tug',
     async setup(ctx) {
+        migrateControllerState();
         const registry = new BackgroundJobs(ctx, agentPath());
         await registry.recoverInterrupted();
         registry.watchSessionDeletion();
         await ctx.tool.transform((tools) => {
             tools.add({
-                name: 'fleet_status',
+                name: 'tug_status',
                 description: 'Show the effective workspace and whether a host replica is ready, synchronized, or needs recovery. Read-only: it never creates a workspace.',
                 options: { codemode: false },
                 input: schema({ host: string, target }, ['host']),
@@ -481,7 +483,7 @@ export default {
                         && info.generation === 0
                         && info.recovery !== true
                         && info.state !== 'UNMANAGED'
-                        ? { label: 'Remote-only', nextStep: 'Upload files into scratch or run a command with fleet_exec.' }
+                        ? { label: 'Remote-only', nextStep: 'Upload files into scratch or run a command with tug_exec.' }
                         : replicaState(info);
                     return jsonResult({
                         workspace: workspaceLabel(config),
@@ -503,8 +505,8 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_sync',
-                description: 'Plan or apply workspace replication to a configured Fleet host. Use mode=plan before apply when changes need review. grantOwnership consents to the foreign paths the plan lists.',
+                name: 'tug_sync',
+                description: 'Plan or apply workspace replication to a configured Tug host. Use mode=plan before apply when changes need review. grantOwnership consents to the foreign paths the plan lists.',
                 options: { codemode: false },
                 input: schema({
                     host: string,
@@ -583,7 +585,7 @@ export default {
                             planToken: typeof input.planToken === 'string' ? input.planToken : null,
                             grantOwnership: input.grantOwnership === true,
                         });
-                        await assertPermission(ctx, context, 'fleet.sync', [descriptor], {
+                        await assertPermission(ctx, context, 'tug.sync', [descriptor], {
                             workspace: workspaceLabel(config),
                             host: host.alias,
                             mode,
@@ -609,8 +611,8 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_exec',
-                description: 'Low-level remote execution without syncing. Use target="scratch" in a projectless chat. Prefer fleet_run for normal work; use this only when the replica is intentionally current. background=true returns a jobId, ends the turn, and resumes this session automatically.',
+                name: 'tug_exec',
+                description: 'Low-level remote execution without syncing. Use target="scratch" in a projectless chat. Prefer tug_run for normal work; use this only when the replica is intentionally current. background=true returns a jobId, ends the turn, and resumes this session automatically.',
                 options: { codemode: false, permission: 'shell' },
                 input: schema({
                     host: string,
@@ -657,7 +659,7 @@ export default {
                         root: host.root,
                         target: selected,
                     });
-                    await assertPermission(ctx, context, 'fleet.exec', [descriptor], metadata, [descriptor]);
+                    await assertPermission(ctx, context, 'tug.exec', [descriptor], metadata, [descriptor]);
                     await assertShellPermission(ctx, context, exec, { target: selected, background: input.background === true });
                     if (input.background === true) {
                         const record = await registry.start({
@@ -705,7 +707,7 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_run',
+                name: 'tug_run',
                 description: 'Run argv on a host. With target="workspace" (the default in a project chat) it synchronizes the workspace first when needed. With target="scratch" it runs in a private per-session remote scratch directory without any sync; in a projectless chat without a default, target is required. background=true returns a jobId and resumes this session when the job finishes.',
                 options: { codemode: false, permission: 'shell' },
                 input: schema({
@@ -786,7 +788,7 @@ export default {
                         sync: syncMode,
                         excludes,
                     });
-                    await assertPermission(ctx, context, 'fleet.run', [descriptor], metadata, [descriptor]);
+                    await assertPermission(ctx, context, 'tug.run', [descriptor], metadata, [descriptor]);
                     const progress = progressReporter(context);
                     const common = {
                         ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
@@ -871,8 +873,8 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_hosts',
-                description: 'List configured hosts and their tags. Use it to choose a host or pass tags to fleet_run/host=auto. In a projectless chat this also works without a workspace; target="scratch" lists only hosts allowed for scratch and defaults operation to scratch.',
+                name: 'tug_hosts',
+                description: 'List configured hosts and their tags. Use it to choose a host or pass tags to tug_run/host=auto. In a projectless chat this also works without a workspace; target="scratch" lists only hosts allowed for scratch and defaults operation to scratch.',
                 options: { codemode: false },
                 input: schema({
                     tags: stringArray,
@@ -915,7 +917,7 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_jobs',
+                name: 'tug_jobs',
                 description: 'List background jobs of this session and its child sessions, newest first.',
                 options: { codemode: false },
                 input: schema({}),
@@ -963,8 +965,8 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_fetch',
-                description: 'Copy one artifact from the selected workspace or scratch space to a local directory, verifying its digest before writing. For arbitrary single files use fleet_download.',
+                name: 'tug_fetch',
+                description: 'Copy one artifact from the selected workspace or scratch space to a local directory, verifying its digest before writing. For arbitrary single files use tug_download.',
                 options: { codemode: false, permission: 'edit' },
                 input: schema({
                     host: string,
@@ -1014,7 +1016,7 @@ export default {
                         replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
                     }, [`${path.dirname(target)}/*`]);
                     const endpoint = endpointIdentity(host.transport);
-                    await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+                    await assertPermission(ctx, context, 'tug.download', [`${host.alias}@${endpoint}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
                         workspace: workspaceLabel(config),
                         target: selected,
                         host: host.alias,
@@ -1058,9 +1060,9 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_upload',
+                name: 'tug_upload',
                 description: 'Upload one local regular file into the session scratch space on a host. Use this for files outside the workspace, such as /tmp artifacts. It never needs a project config and never syncs a workspace.',
-                options: { codemode: false, permission: 'fleet.upload' },
+                options: { codemode: false, permission: 'tug.upload' },
                 input: schema({
                     host: string,
                     localPath: string,
@@ -1106,7 +1108,7 @@ export default {
                         destination: remotePath,
                     });
                     const endpoint = endpointIdentity(host.transport);
-                    await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${endpoint}:${host.root}:${source}->${remotePath}`], {
+                    await assertPermission(ctx, context, 'tug.upload', [`${host.alias}@${endpoint}:${host.root}:${source}->${remotePath}`], {
                         workspace: workspaceLabel(config),
                         target: 'scratch',
                         host: host.alias,
@@ -1148,7 +1150,7 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_download',
+                name: 'tug_download',
                 description: 'Download one regular file from the selected workspace or session scratch space to a local path. The remote path must stay below that workspace root or scratch root; use an absolute remote path only through the workspace that owns it.',
                 options: { codemode: false, permission: 'edit' },
                 input: schema({
@@ -1204,7 +1206,7 @@ export default {
                         replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
                     }, [`${path.dirname(destination)}/*`]);
                     const endpoint = endpointIdentity(host.transport);
-                    await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+                    await assertPermission(ctx, context, 'tug.download', [`${host.alias}@${endpoint}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
                         workspace: workspaceLabel(config),
                         target: selected,
                         host: host.alias,
@@ -1250,8 +1252,8 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_job_status',
-                description: 'Show the state and bounded output tail of a background Fleet job. The job must belong to this session or to a session below it.',
+                name: 'tug_job_status',
+                description: 'Show the state and bounded output tail of a background Tug job. The job must belong to this session or to a session below it.',
                 options: { codemode: false },
                 input: schema({ jobId: string }, ['jobId']),
                 output: output({
@@ -1275,9 +1277,9 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_job_cancel',
-                description: 'Request cancellation of a background Fleet job by id. The job must belong to this session or to a session below it.',
-                options: { codemode: false, permission: 'fleet.job.cancel' },
+                name: 'tug_job_cancel',
+                description: 'Request cancellation of a background Tug job by id. The job must belong to this session or to a session below it.',
+                options: { codemode: false, permission: 'tug.job.cancel' },
                 input: schema({ jobId: string }, ['jobId']),
                 output: output({
                     workspace: string, target: string, host: string, jobId: string,
@@ -1296,7 +1298,7 @@ export default {
                     const job = await registry.status(input.jobId, sessionIDOf(context));
                     if (!job)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
-                    await assertPermission(ctx, context, 'fleet.job.cancel', [`${job.workspace}@${job.host}:${input.jobId}`], {
+                    await assertPermission(ctx, context, 'tug.job.cancel', [`${job.workspace}@${job.host}:${input.jobId}`], {
                         workspace: job.workspace,
                         host: job.host,
                         jobId: input.jobId,
@@ -1308,9 +1310,9 @@ export default {
                 },
             });
             tools.add({
-                name: 'fleet_recover',
-                description: 'Inspect and resolve a Fleet workspace left in RECOVERY. Default mode=recover completes an interrupted apply; mode=abort only works before apply.',
-                options: { codemode: false, permission: 'fleet.recover' },
+                name: 'tug_recover',
+                description: 'Inspect and resolve a Tug workspace left in RECOVERY. Default mode=recover completes an interrupted apply; mode=abort only works before apply.',
+                options: { codemode: false, permission: 'tug.recover' },
                 input: schema({ host: string, mode: { type: 'string', enum: ['recover', 'abort'] } }, ['host']),
                 output: output({
                     workspace: string,
@@ -1338,7 +1340,7 @@ export default {
                         root: host.root,
                         mode,
                     });
-                    await assertPermission(ctx, context, 'fleet.recover', [descriptor], {
+                    await assertPermission(ctx, context, 'tug.recover', [descriptor], {
                         workspace: workspaceLabel(config),
                         host: host.alias,
                         mode,
@@ -1362,15 +1364,15 @@ export default {
                         recovered,
                         resultLabel,
                         nextStep: ready
-                            ? recovered ? 'The replica is ready; continue with fleet_sync.' : 'No action needed.'
-                            : 'Inspect the workspace and retry fleet_recover.',
+                            ? recovered ? 'The replica is ready; continue with tug_sync.' : 'No action needed.'
+                            : 'Inspect the workspace and retry tug_recover.',
                     });
                 },
             });
             tools.add({
-                name: 'fleet_gc',
+                name: 'tug_gc',
                 description: 'Collect unreferenced blobs and manifests from the project store on one host. Dry-run by default: it reports what would be deleted unless dryRun=false. minAge accepts a duration such as 30m, 1h or 7d; the agent default is seven days.',
-                options: { codemode: false, permission: 'fleet.gc' },
+                options: { codemode: false, permission: 'tug.gc' },
                 input: schema({
                     host: string,
                     dryRun: boolean,
@@ -1412,7 +1414,7 @@ export default {
                         dryRun,
                         minAgeMs: minAgeMs ?? null,
                     });
-                    await assertPermission(ctx, context, 'fleet.gc', [descriptor], {
+                    await assertPermission(ctx, context, 'tug.gc', [descriptor], {
                         workspace: workspaceLabel(config),
                         host: host.alias,
                         dryRun,

@@ -1,14 +1,19 @@
 /** Routes background work to the detached supervisor when it is available. */
 
 import type { HostConfig, WorkspaceConfig } from '../config.js';
-import { AgentError } from '../v1/errors.js';
-import { connectSsh, unpinManifest } from '../v1/operations.js';
-import { FleetJobRegistry, connectOptionsOf, type JobExecutor, type StartJobInput } from './jobs.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectSsh, unpinManifest } from '../protocol/operations.js';
+import {
+  InProcessJobRegistry,
+  connectOptionsOf,
+  type JobExecutor,
+  type StartJobInput,
+} from './in-process-jobs.js';
 import { SupervisedJobRegistry, type SupervisedJobOptions } from './supervised.js';
 import type { PluginContext, StoredJob } from './types.js';
 
 export interface BackgroundJobsOptions {
-  readonly inProcess?: FleetJobRegistry;
+  readonly inProcess?: InProcessJobRegistry;
   readonly supervised?: SupervisedJobRegistry;
   readonly supervisedOptions?: SupervisedJobOptions;
   readonly executor?: JobExecutor;
@@ -18,7 +23,7 @@ export interface BackgroundJobsOptions {
 }
 
 export class BackgroundJobs {
-  private readonly inProcess: FleetJobRegistry;
+  private readonly inProcess: InProcessJobRegistry;
   private readonly supervised: SupervisedJobRegistry;
   private readonly connect: typeof connectSsh;
   private readonly warn: (message: string) => void;
@@ -29,7 +34,7 @@ export class BackgroundJobs {
     agentPath: string,
     options: BackgroundJobsOptions = {},
   ) {
-    this.inProcess = options.inProcess ?? new FleetJobRegistry(ctx, agentPath, options.executor);
+    this.inProcess = options.inProcess ?? new InProcessJobRegistry(ctx, agentPath, options.executor);
     this.supervised = options.supervised ?? new SupervisedJobRegistry(ctx, options.supervisedOptions);
     this.connect = options.connect ?? connectSsh;
     this.warn = options.warn ?? ((message) => console.warn(message));
@@ -64,7 +69,7 @@ export class BackgroundJobs {
     } catch (error) {
       // Best effort: the pin expires on its own and must not change the job outcome.
       const reason = error instanceof Error ? error.message : String(error);
-      this.warn(`[openchamber-fleet] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
+      this.warn(`[tug] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
     }
   }
 

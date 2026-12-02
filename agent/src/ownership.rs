@@ -413,7 +413,7 @@ fn walk(
     for child in children {
         let name = child.file_name();
         if let Some(name) = name.to_str() {
-            if name.starts_with(".fleet-probe-") {
+            if name.starts_with(".tug-probe-") {
                 continue;
             }
         }

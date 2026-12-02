@@ -1,4 +1,4 @@
-/** Command line interface on top of fleet.agent.v1. */
+/** Command line interface on top of tug.agent.v1. */
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,14 +16,16 @@ import {
 import type { HostConfig, HostOperation, WorkspaceConfig } from './config.js';
 import { parseDurationMs } from './duration.js';
 import { poolSummary } from './status.js';
-import { FleetError, friendlyErrorMessage } from './errors.js';
+import { TugError, friendlyErrorMessage } from './errors.js';
+import { WORKSPACE_FILE, agentPathOverride, migrateControllerState } from './migrate.js';
+import { TUG_VERSION } from './version.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { processOwner } from './v1/claim.js';
+import { processOwner } from './protocol/claim.js';
 import type { RunSyncMode } from './run.js';
 import { scratchConfig } from './scratch.js';
-import { AgentError, exitCodeFor } from './v1/errors.js';
-import { connectionOptionsFor, endpointIdentity } from './v1/transport.js';
+import { AgentError, exitCodeFor } from './protocol/errors.js';
+import { connectionOptionsFor, endpointIdentity } from './protocol/transport.js';
 import {
   connectSsh,
   downloadFile,
@@ -38,7 +40,7 @@ import {
   storeGc,
   syncWorkspace,
   uploadFile,
-} from './v1/operations.js';
+} from './protocol/operations.js';
 
 interface Parsed {
   command: string;
@@ -52,11 +54,16 @@ const REPEATABLE_FLAGS = new Set(['addr']);
 
 export async function main(argv: readonly string[]): Promise<void> {
   try {
+    if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-V')) {
+      process.stdout.write(`tug ${TUG_VERSION}\n`);
+      return;
+    }
     const parsed = parse(argv);
     if (parsed.command === '' || parsed.command === 'help' || flagSet(parsed.flags, 'help')) {
       printHelp();
       return;
     }
+    migrateControllerState();
     switch (parsed.command) {
       case 'init': return cmdInit(parsed);
       case 'default': return cmdDefault(parsed);
@@ -72,7 +79,7 @@ export async function main(argv: readonly string[]): Promise<void> {
       case 'download': return await cmdDownload(parsed);
       case 'hosts': return cmdHosts(parsed);
       case 'workspaces': return await cmdWorkspaces(parsed);
-      default: throw new FleetError('usage', `unknown command ${parsed.command}`);
+      default: throw new TugError('usage', `unknown command ${parsed.command}`);
     }
   } catch (error) {
     if (error instanceof AgentError) {
@@ -82,10 +89,10 @@ export async function main(argv: readonly string[]): Promise<void> {
           process.stderr.write(`  ${String(entry.action ?? 'delete').padEnd(9)} ${String(entry.path ?? '')}\n`);
         }
         if (error.details.truncated === true) process.stderr.write('  …\n');
-        process.stderr.write('run `fleet workspaces own --yes` to review and grant the full list\n');
+        process.stderr.write('run `tug workspaces own --yes` to review and grant the full list\n');
       }
       process.exitCode = exitCodeFor(error.code);
-    } else if (error instanceof FleetError) {
+    } else if (error instanceof TugError) {
       process.stderr.write(`${error.code}: ${friendlyErrorMessage(error)}\n`);
       process.exitCode = error.exitCode;
     } else {
@@ -125,7 +132,7 @@ function parse(argv: readonly string[]): Parsed {
     if (REPEATABLE_FLAGS.has(name)) {
       const value = inline ?? argv[index + 1];
       if (value === undefined || value.length === 0 || (inline === undefined && value.startsWith('--'))) {
-        throw new FleetError('usage', `--${name} needs a value`);
+        throw new TugError('usage', `--${name} needs a value`);
       }
       if (inline === undefined) index += 1;
       const previous = flags.get(name);
@@ -133,13 +140,13 @@ function parse(argv: readonly string[]): Parsed {
       flags.set(name, typeof previous === 'string' ? `${previous},${value}` : value);
       continue;
     }
-    if (seen.has(name)) throw new FleetError('usage', `--${name} is given more than once`);
+    if (seen.has(name)) throw new TugError('usage', `--${name} is given more than once`);
     seen.add(name);
     if (inline !== undefined) {
       if (BOOLEAN_FLAGS.has(name)) {
         if (inline === 'true') flags.set(name, true);
         else if (inline === 'false') flags.set(name, false);
-        else throw new FleetError('usage', `--${name} accepts only true or false`);
+        else throw new TugError('usage', `--${name} accepts only true or false`);
       } else {
         flags.set(name, inline);
       }
@@ -166,7 +173,7 @@ function configOf(flags: Map<string, string | boolean>, hostsOnly = false): Work
   try {
     return loadSessionConfig(process.cwd(), options).config;
   } catch (error) {
-    if (hostsOnly && error instanceof FleetError && error.code === 'config-missing') {
+    if (hostsOnly && error instanceof TugError && error.code === 'config-missing') {
       try {
         return loadHostsOnlyConfig(process.cwd(), options);
       } catch {
@@ -211,19 +218,19 @@ function cmdDefault(parsed: Parsed): void {
 
 function hostOf(config: WorkspaceConfig, flags: Map<string, string | boolean>, operation?: HostOperation): HostConfig {
   const alias = flags.get('host');
-  if (typeof alias !== 'string') throw new FleetError('usage', '--host <alias> is required');
+  if (typeof alias !== 'string') throw new TugError('usage', '--host <alias> is required');
   const host = config.hosts[alias];
   if (!host) {
-    throw new FleetError('usage', `unknown host ${JSON.stringify(alias)}`, { known: Object.keys(config.hosts).join(', ') });
+    throw new TugError('usage', `unknown host ${JSON.stringify(alias)}`, { known: Object.keys(config.hosts).join(', ') });
   }
   if (operation !== undefined && !hostAllows(host, operation)) {
-    throw new FleetError('usage', `host ${JSON.stringify(alias)} is not allowed for ${operation}`);
+    throw new TugError('usage', `host ${JSON.stringify(alias)} is not allowed for ${operation}`);
   }
   return host;
 }
 
 function agentPath(flags: Map<string, string | boolean>): string {
-  const value = flags.get('agent-path') ?? process.env.FLEET_AGENT_PATH ?? 'fleet-agent';
+  const value = flags.get('agent-path') ?? agentPathOverride() ?? 'tug-agent';
   return String(value);
 }
 
@@ -242,19 +249,19 @@ function cmdInit(parsed: Parsed): void {
   const ssh = parsed.flags.get('ssh');
   const node = parsed.flags.get('node');
   if (typeof host !== 'string' || host.length === 0) {
-    throw new FleetError('usage', 'init needs --host <alias>');
+    throw new TugError('usage', 'init needs --host <alias>');
   }
   if (ssh !== undefined && node !== undefined) {
-    throw new FleetError('usage', 'init accepts either --ssh or --node, not both');
+    throw new TugError('usage', 'init accepts either --ssh or --node, not both');
   }
   if (ssh === undefined && node === undefined) {
-    throw new FleetError('usage', 'init needs --host <alias> and --ssh <user@host> or --node <hex64>');
+    throw new TugError('usage', 'init needs --host <alias> and --ssh <user@host> or --node <hex64>');
   }
   if (ssh !== undefined && typeof ssh !== 'string') {
-    throw new FleetError('usage', '--ssh needs a user@host value');
+    throw new TugError('usage', '--ssh needs a user@host value');
   }
   if (node !== undefined && typeof node !== 'string') {
-    throw new FleetError('usage', '--node needs a 64-character hex endpoint id');
+    throw new TugError('usage', '--node needs a 64-character hex endpoint id');
   }
   const configDir = parsed.flags.get('config-dir');
   const portValue = parsed.flags.get('port');
@@ -262,33 +269,33 @@ function cmdInit(parsed: Parsed): void {
   const name = parsed.flags.get('name');
   const scopeValue = parsed.flags.get('scope');
   if (scopeValue !== undefined && scopeValue !== 'name' && scopeValue !== 'checkout') {
-    throw new FleetError('usage', '--scope must be name or checkout');
+    throw new TugError('usage', '--scope must be name or checkout');
   }
   const relayValue = parsed.flags.get('relay');
   if (node !== undefined && portValue !== undefined) {
-    throw new FleetError('usage', '--port is only valid with --ssh; an iroh endpoint uses QUIC');
+    throw new TugError('usage', '--port is only valid with --ssh; an iroh endpoint uses QUIC');
   }
   if (node === undefined && relayValue !== undefined) {
-    throw new FleetError('usage', '--relay needs --node');
+    throw new TugError('usage', '--relay needs --node');
   }
   if (relayValue !== undefined && typeof relayValue !== 'string') {
-    throw new FleetError('usage', '--relay needs n0, disabled or an http(s) URL');
+    throw new TugError('usage', '--relay needs n0, disabled or an http(s) URL');
   }
   const addrs = typeof parsed.flags.get('addr') === 'string'
     ? String(parsed.flags.get('addr')).split(',')
     : [];
   if (node === undefined && addrs.length > 0) {
-    throw new FleetError('usage', '--addr needs --node');
+    throw new TugError('usage', '--addr needs --node');
   }
   const tags = tagsOf(parsed.flags);
 
   if (flagSet(parsed.flags, 'workspace-file')) {
     if (typeof ssh !== 'string') {
-      throw new FleetError('usage', '--workspace-file is the legacy SSH-only form; it needs --ssh');
+      throw new TugError('usage', '--workspace-file is the legacy SSH-only form; it needs --ssh');
     }
-    const file = path.join(configPaths(process.cwd()).workspaceRoot, 'fleet.json');
+    const file = path.join(configPaths(process.cwd()).workspaceRoot, WORKSPACE_FILE);
     if (fs.existsSync(file) && !flagSet(parsed.flags, 'force')) {
-      throw new FleetError('config-invalid', 'fleet.json already exists', { hint: 'pass --force to replace it' });
+      throw new TugError('config-invalid', `${WORKSPACE_FILE} already exists`, { hint: 'pass --force to replace it' });
     }
     const workspaceName = typeof name === 'string' ? name : defaultWorkspaceName(process.cwd());
     const entry: Record<string, unknown> = { ssh };
@@ -326,7 +333,7 @@ async function cmdDoctor(parsed: Parsed): Promise<void> {
   process.stdout.write(`node ${process.version}\n`);
   for (const name of aliases) {
     const host = config.hosts[name];
-    if (!host) throw new FleetError('usage', `unknown host ${name}`);
+    if (!host) throw new TugError('usage', `unknown host ${name}`);
     const client = await connectSsh(host, connectOptions(host, parsed.flags));
     try {
       const info = (await client.request('doctor', {})) as Record<string, unknown>;
@@ -378,23 +385,23 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
 
 async function cmdGc(parsed: Parsed): Promise<void> {
   if (parsed.positional.length > 0) {
-    throw new FleetError('usage', `fleet gc does not take positional arguments: ${parsed.positional.join(' ')}`);
+    throw new TugError('usage', `tug gc does not take positional arguments: ${parsed.positional.join(' ')}`);
   }
   const applyFlag = parsed.flags.get('apply');
   if (applyFlag !== undefined && applyFlag !== true) {
-    throw new FleetError('usage', '--apply is a boolean flag; it is never a fallback to dry-run');
+    throw new TugError('usage', '--apply is a boolean flag; it is never a fallback to dry-run');
   }
   const dryRun = applyFlag !== true;
   const minAgeFlag = parsed.flags.get('min-age');
   let minAgeMs: number | undefined;
   if (minAgeFlag !== undefined) {
     if (typeof minAgeFlag !== 'string' || minAgeFlag.length === 0) {
-      throw new FleetError('usage', '--min-age needs a duration value such as 30m, 1h or 7d');
+      throw new TugError('usage', '--min-age needs a duration value such as 30m, 1h or 7d');
     }
     try {
       minAgeMs = parseDurationMs(minAgeFlag);
     } catch (error) {
-      throw new FleetError('usage', error instanceof Error ? error.message : String(error));
+      throw new TugError('usage', error instanceof Error ? error.message : String(error));
     }
   }
   const config = configOf(parsed.flags);
@@ -439,7 +446,7 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
         const data = error.details as { reaccept?: unknown; consentDigest?: unknown };
         if (data.reaccept === true && typeof data.consentDigest === 'string') {
           process.stderr.write(
-            `  consent: fleet recover --host ${host.alias} --accept-root ${data.consentDigest}\n`,
+            `  consent: tug recover --host ${host.alias} --accept-root ${data.consentDigest}\n`,
           );
         }
       }
@@ -463,8 +470,8 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
       const digest = (replica.data as { consentDigest?: unknown } | undefined)?.consentDigest;
       if (typeof digest === 'string') {
         const command = replica.replicaId === 0 && result.txnId !== undefined
-          ? `fleet recover --host ${host.alias} --accept-root ${digest}`
-          : `fleet sync --host ${host.alias} --apply --accept-root ${replica.replicaId}:${digest}`;
+          ? `tug recover --host ${host.alias} --accept-root ${digest}`
+          : `tug sync --host ${host.alias} --apply --accept-root ${replica.replicaId}:${digest}`;
         process.stdout.write(`  consent: ${command}\n`);
       }
     }
@@ -485,25 +492,25 @@ async function cmdSync(parsed: Parsed): Promise<void> {
   const planFlag = parsed.flags.get('plan');
   const applyFlag = parsed.flags.get('apply');
   if ((planFlag !== undefined && planFlag !== true) || (applyFlag !== undefined && applyFlag !== true)) {
-    throw new FleetError('usage', '--plan and --apply are boolean flags');
+    throw new TugError('usage', '--plan and --apply are boolean flags');
   }
   const plan = planFlag === true;
   const apply = applyFlag === true;
   if (plan === apply) {
-    throw new FleetError('usage', 'sync needs exactly one of --plan or --apply');
+    throw new TugError('usage', 'sync needs exactly one of --plan or --apply');
   }
   const tokenFlag = parsed.flags.get('plan-token');
   if (tokenFlag !== undefined && (typeof tokenFlag !== 'string' || tokenFlag.length === 0)) {
-    throw new FleetError('usage', '--plan-token requires a token value');
+    throw new TugError('usage', '--plan-token requires a token value');
   }
   if (plan && tokenFlag !== undefined) {
-    throw new FleetError('usage', '--plan-token is only valid with sync --apply');
+    throw new TugError('usage', '--plan-token is only valid with sync --apply');
   }
   if (parsed.flags.has('sync')) {
-    throw new FleetError('usage', 'fleet sync uses --plan or --apply, not --sync');
+    throw new TugError('usage', 'tug sync uses --plan or --apply, not --sync');
   }
   if (parsed.positional.length > 0) {
-    throw new FleetError('usage', `fleet sync does not take positional arguments: ${parsed.positional.join(' ')}`);
+    throw new TugError('usage', `tug sync does not take positional arguments: ${parsed.positional.join(' ')}`);
   }
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
@@ -511,10 +518,10 @@ async function cmdSync(parsed: Parsed): Promise<void> {
   const replica = replicaIdOf(parsed.flags);
   const acceptRoot = acceptRootOf(parsed.flags);
   if (acceptRoot !== undefined && replica !== undefined && replica !== acceptRoot.replicaId) {
-    throw new FleetError('usage', '--accept-root and --replica name different replicas');
+    throw new TugError('usage', '--accept-root and --replica name different replicas');
   }
   if (acceptRoot !== undefined && (plan || typeof tokenFlag === 'string')) {
-    throw new FleetError(
+    throw new TugError(
       'usage',
       're-accept the root first, then plan and apply; --accept-root cannot be combined with --plan or --plan-token',
     );
@@ -590,7 +597,7 @@ function replicaIdOf(flags: Map<string, string | boolean>): number | undefined {
   const value = flags.get('replica');
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !/^\d+$/.test(value)) {
-    throw new FleetError('usage', '--replica needs a non-negative integer');
+    throw new TugError('usage', '--replica needs a non-negative integer');
   }
   return Number(value);
 }
@@ -601,13 +608,13 @@ function acceptRootOf(flags: Map<string, string | boolean>): { replicaId: number
   const value = flags.get('accept-root');
   if (value === undefined) return undefined;
   if (typeof value !== 'string') {
-    throw new FleetError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
+    throw new TugError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
   }
   const separator = value.indexOf(':');
   const replica = separator < 0 ? '' : value.slice(0, separator);
   const digest = separator < 0 ? '' : value.slice(separator + 1);
   if (!/^\d+$/.test(replica) || !CONSENT_DIGEST.test(digest)) {
-    throw new FleetError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
+    throw new TugError('usage', '--accept-root needs <replicaId>:sha256:<hex>');
   }
   return { replicaId: Number(replica), consentDigest: digest };
 }
@@ -616,7 +623,7 @@ function acceptRootDigestOf(flags: Map<string, string | boolean>): string | unde
   const value = flags.get('accept-root');
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !CONSENT_DIGEST.test(value)) {
-    throw new FleetError('usage', '--accept-root needs sha256:<hex>');
+    throw new TugError('usage', '--accept-root needs sha256:<hex>');
   }
   return value;
 }
@@ -625,20 +632,20 @@ async function cmdRun(parsed: Parsed): Promise<void> {
   const planFlag = parsed.flags.get('plan');
   const applyFlag = parsed.flags.get('apply');
   if ((planFlag !== undefined && planFlag !== true) || (applyFlag !== undefined && applyFlag !== true)) {
-    throw new FleetError('usage', '--plan and --apply are boolean flags');
+    throw new TugError('usage', '--plan and --apply are boolean flags');
   }
   if (planFlag && applyFlag) {
-    throw new FleetError('usage', '--plan and --apply are mutually exclusive');
+    throw new TugError('usage', '--plan and --apply are mutually exclusive');
   }
   if (parsed.flags.has('plan-token')) {
-    throw new FleetError('usage', '--plan-token is only valid for fleet sync --apply');
+    throw new TugError('usage', '--plan-token is only valid for tug sync --apply');
   }
   const syncFlag = parsed.flags.get('sync');
   if (syncFlag !== undefined && syncFlag !== 'auto' && syncFlag !== 'never' && syncFlag !== 'plan' && syncFlag !== 'apply') {
-    throw new FleetError('usage', '--sync must be one of auto, never, plan or apply');
+    throw new TugError('usage', '--sync must be one of auto, never, plan or apply');
   }
   if (syncFlag !== undefined && (planFlag === true || applyFlag === true)) {
-    throw new FleetError('usage', 'use either --sync or --plan/--apply, not both');
+    throw new TugError('usage', 'use either --sync or --plan/--apply, not both');
   }
   const config = executionConfigOf(parsed.flags);
   const host = selectHost(config, {
@@ -647,7 +654,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
     operation: flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace',
   });
   const argv = parsed.rest.length > 0 ? parsed.rest : parsed.positional;
-  if (argv.length === 0) throw new FleetError('usage', 'run needs a command after --');
+  if (argv.length === 0) throw new TugError('usage', 'run needs a command after --');
   const sync: RunSyncMode = syncFlag === 'never' || syncFlag === 'plan' || syncFlag === 'apply'
     ? syncFlag
     : planFlag === true
@@ -656,10 +663,10 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         ? 'apply'
         : 'auto';
   if (flagSet(parsed.flags, 'scratch') && (sync === 'plan' || sync === 'apply')) {
-    throw new FleetError('usage', '--scratch has no source tree; sync=plan/apply requires a project workspace');
+    throw new TugError('usage', '--scratch has no source tree; sync=plan/apply requires a project workspace');
   }
   if (flagSet(parsed.flags, 'adopt')) {
-    throw new FleetError('usage', '--adopt is only valid for fleet sync --apply');
+    throw new TugError('usage', '--adopt is only valid for tug sync --apply');
   }
   const additions = flagSet(parsed.flags, 'scratch')
     ? []
@@ -749,7 +756,7 @@ async function cmdExec(parsed: Parsed): Promise<void> {
   const config = executionConfigOf(parsed.flags);
   const host = hostOf(config, parsed.flags, flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace');
   const argv = parsed.rest.length > 0 ? parsed.rest : parsed.positional;
-  if (argv.length === 0) throw new FleetError('usage', 'exec needs a command after --');
+  if (argv.length === 0) throw new TugError('usage', 'exec needs a command after --');
   const env = envOf(parsed.flags);
   const timeoutMs = timeoutMsOf(parsed.flags);
   const cwd = typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined;
@@ -789,9 +796,9 @@ async function cmdFetch(parsed: Parsed): Promise<void> {
   const config = executionConfigOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'transfer');
   const dest = parsed.flags.get('dest');
-  if (typeof dest !== 'string') throw new FleetError('usage', '--dest <dir> is required');
+  if (typeof dest !== 'string') throw new TugError('usage', '--dest <dir> is required');
   const artifact = parsed.rest[0] ?? parsed.positional[0];
-  if (!artifact) throw new FleetError('usage', 'fetch needs an artifact path');
+  if (!artifact) throw new TugError('usage', 'fetch needs an artifact path');
   const replicaId = replicaIdOf(parsed.flags);
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
@@ -814,7 +821,7 @@ async function cmdUpload(parsed: Parsed): Promise<void> {
   const source = parsed.positional[0] ?? parsed.rest[0];
   const remote = parsed.flags.get('to');
   if (!source || typeof remote !== 'string') {
-    throw new FleetError('usage', 'upload needs <local-path> and --to <remote-path>');
+    throw new TugError('usage', 'upload needs <local-path> and --to <remote-path>');
   }
   // Uploads always land in the private scratch space, never in a replica root.
   const configDir = parsed.flags.get('config-dir');
@@ -844,7 +851,7 @@ async function cmdDownload(parsed: Parsed): Promise<void> {
   const remote = parsed.positional[0] ?? parsed.rest[0];
   const dest = parsed.flags.get('dest');
   if (!remote || typeof dest !== 'string') {
-    throw new FleetError('usage', 'download needs <remote-path> and --dest <local-path>');
+    throw new TugError('usage', 'download needs <remote-path> and --dest <local-path>');
   }
   const replicaId = replicaIdOf(parsed.flags);
   const config = executionConfigOf(parsed.flags);
@@ -883,7 +890,7 @@ function printWorkspaceEntry(entry: Awaited<ReturnType<typeof listWorkspaces>>['
 
 async function cmdWorkspacesList(parsed: Parsed): Promise<void> {
   if (parsed.positional.length > 1) {
-    throw new FleetError('usage', `fleet workspaces list does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
+    throw new TugError('usage', `tug workspaces list does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
   }
   const config = configOf(parsed.flags, true);
   const host = hostOf(config, parsed.flags, 'workspace');
@@ -923,14 +930,14 @@ function printRemovePlan(plan: Awaited<ReturnType<typeof removeWorkspace>>, host
 
 async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
   if (parsed.positional.length !== 2) {
-    throw new FleetError('usage', 'fleet workspaces remove needs exactly one workspace id: fleet workspaces remove <workspaceId> --host <alias>');
+    throw new TugError('usage', 'tug workspaces remove needs exactly one workspace id: tug workspaces remove <workspaceId> --host <alias>');
   }
   if (parsed.flags.has('dry-run')) {
-    throw new FleetError('usage', 'fleet workspaces remove plans by default; --yes is the only execution switch');
+    throw new TugError('usage', 'tug workspaces remove plans by default; --yes is the only execution switch');
   }
   const id = parsed.positional[1];
   if (id === undefined) {
-    throw new FleetError('usage', 'fleet workspaces remove needs exactly one workspace id: fleet workspaces remove <workspaceId> --host <alias>');
+    throw new TugError('usage', 'tug workspaces remove needs exactly one workspace id: tug workspaces remove <workspaceId> --host <alias>');
   }
   const config = configOf(parsed.flags, true);
   const host = hostOf(config, parsed.flags, 'workspace');
@@ -972,25 +979,25 @@ async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
 }
 
 /**
- * `fleet workspaces evict` plans one derived replica's removal and only executes with --yes. The
+ * `tug workspaces evict` plans one derived replica's removal and only executes with --yes. The
  * root comes from the live list, so the agent compares its stored root with the same value the
  * operator saw. A plan that reports nothing to evict is still a plan; --yes turns that into a
  * non-zero exit because the replica was not removed.
  */
 async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
   if (parsed.positional.length !== 2) {
-    throw new FleetError('usage', 'fleet workspaces evict needs exactly one workspace id: fleet workspaces evict <workspaceId> --replica <k> --host <alias>');
+    throw new TugError('usage', 'tug workspaces evict needs exactly one workspace id: tug workspaces evict <workspaceId> --replica <k> --host <alias>');
   }
   if (parsed.flags.has('dry-run')) {
-    throw new FleetError('usage', 'fleet workspaces evict plans by default; --yes is the only execution switch');
+    throw new TugError('usage', 'tug workspaces evict plans by default; --yes is the only execution switch');
   }
   const id = parsed.positional[1];
   if (id === undefined) {
-    throw new FleetError('usage', 'fleet workspaces evict needs exactly one workspace id: fleet workspaces evict <workspaceId> --replica <k> --host <alias>');
+    throw new TugError('usage', 'tug workspaces evict needs exactly one workspace id: tug workspaces evict <workspaceId> --replica <k> --host <alias>');
   }
   const replicaId = replicaIdOf(parsed.flags);
   if (replicaId === undefined || replicaId === 0) {
-    throw new FleetError('usage', 'fleet workspaces evict needs --replica <k> with k >= 1; replica 0 is never evicted');
+    throw new TugError('usage', 'tug workspaces evict needs --replica <k> with k >= 1; replica 0 is never evicted');
   }
   const config = configOf(parsed.flags, true);
   const host = hostOf(config, parsed.flags, 'workspace');
@@ -999,7 +1006,7 @@ async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
     const listed = await listWorkspaces(client);
     const target = listed.workspaces.find((entry) => entry.workspaceId === id);
     if (!target?.root) {
-      throw new FleetError('replica-missing', `workspace ${id} is not registered on ${host.alias}`);
+      throw new TugError('replica-missing', `workspace ${id} is not registered on ${host.alias}`);
     }
     const root = target.root;
     const plan = await evictReplica(client, id, root, replicaId, true);
@@ -1032,7 +1039,7 @@ async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
       for (const remain of applied.remains ?? []) process.stdout.write(`  remains: ${remain.path} (${remain.error})\n`);
     }
     if (!applied.evicted) {
-      throw new FleetError('replica-stale', `replica ${replicaId} of ${id} was not evicted${applied.reason ? `: ${applied.reason}` : ''}`);
+      throw new TugError('replica-stale', `replica ${replicaId} of ${id} was not evicted${applied.reason ? `: ${applied.reason}` : ''}`);
     }
   } finally {
     client.close();
@@ -1040,7 +1047,7 @@ async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
 }
 
 /**
- * `fleet workspaces own` plans, shows the foreign paths, and only then — with `--yes` — commits
+ * `tug workspaces own` plans, shows the foreign paths, and only then — with `--yes` — commits
  * the grant. The list is never skipped: a grant is consent to the exact set the plan reported.
  */
 async function cmdWorkspaces(parsed: Parsed): Promise<void> {
@@ -1058,10 +1065,10 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
     return;
   }
   if (subcommand !== 'own') {
-    throw new FleetError('usage', 'workspaces supports the list, remove, evict and own subcommands');
+    throw new TugError('usage', 'workspaces supports the list, remove, evict and own subcommands');
   }
   if (parsed.positional.length > 1) {
-    throw new FleetError('usage', `fleet workspaces own does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
+    throw new TugError('usage', `tug workspaces own does not take positionals: ${parsed.positional.slice(1).join(' ')}`);
   }
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
@@ -1134,37 +1141,37 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
 
 function printHelp(): void {
   process.stdout.write([
-    'fleet — run work on a machine that has the cores',
+    'tug — run work on a machine that has the cores',
     '',
     'usage:',
-    '  fleet init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--tag a,b] [--force]',
-    '  fleet init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
+    '  tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--tag a,b] [--force]',
+    '  tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
     '             [--root PATH] [--name NAME] [--tag a,b] [--force]',
-    '               writes $XDG_CONFIG_HOME/openchamber-fleet/ (use --workspace-file for legacy fleet.json)',
-    '  fleet default [<project-dir>] [--clear] [--json]',
+    '               writes $XDG_CONFIG_HOME/tug/ (use --workspace-file for a repository workspace file)',
+    '  tug default [<project-dir>] [--clear] [--json]',
     '               set/show the workspace used by projectless chats',
-    '  fleet doctor [--host <alias>] [--agent-path PATH]',
-    '  fleet hosts [--tag a,b] [--json]',
-    '  fleet status --host <alias> [--json]',
-    '  fleet recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
+    '  tug doctor [--host <alias>] [--agent-path PATH]',
+    '  tug hosts [--tag a,b] [--json]',
+    '  tug status --host <alias> [--json]',
+    '  tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
     '               accept an unverifiable replica-0 root explicitly; the digest comes from status/recover output',
-    '  fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]',
-    '  fleet workspaces list --host <alias> [--sizes] [--json]',
+    '  tug gc --host <alias> [--apply] [--min-age <duration>] [--json]',
+    '  tug workspaces list --host <alias> [--sizes] [--json]',
     '               lists managed and scratch workspaces on the host',
-    '  fleet workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
+    '  tug workspaces remove <workspaceId> --host <alias> [--yes] [--json]',
     '               plans the removal; --yes re-plans on the agent, whose execution plan is authoritative',
-    '  fleet workspaces evict <workspaceId> --replica <k> --host <alias> [--yes] [--json]',
+    '  tug workspaces evict <workspaceId> --replica <k> --host <alias> [--yes] [--json]',
     '               plans one derived replica eviction; --yes re-checks and evicts it',
-    '  fleet workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
+    '  tug workspaces own --host <alias> [--replica N] [--exclude pat,pat] [--yes] [--json]',
     '               plans, lists the foreign paths, and grants them only with --yes',
-    '  fleet sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',
+    '  tug sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...]',
     '               --accept-root accepts an unverifiable root for the preferred replica',
-    '  fleet run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
+    '  tug run [--host <alias|auto>] [--tag a,b] [--cwd P] [--env K=V,...] [--timeout SEC]',
     '            [--sync auto|never|plan|apply] [--exclude pat,pat] [--scratch] [--json] -- <command…>',
-    '  fleet exec --host <alias> [--cwd P] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>',
-    '  fleet fetch --host <alias> --dest <dir> [--replica N] [--overwrite] [--scratch] -- <path>',
-    '  fleet upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]',
-    '  fleet download <remote-path> --host <alias> --dest <local-path> [--replica N] [--scratch] [--overwrite]',
+    '  tug exec --host <alias> [--cwd P] [--env K=V,...] [--timeout SEC] [--scratch] [--json] -- <command…>',
+    '  tug fetch --host <alias> --dest <dir> [--replica N] [--overwrite] [--scratch] -- <path>',
+    '  tug upload <local-path> --host <alias> --to <remote-path> [--scratch] [--overwrite]',
+    '  tug download <remote-path> --host <alias> --dest <local-path> [--replica N] [--scratch] [--overwrite]',
     '  all commands accept --config-dir <dir>; --scratch uses a private remote-only session space',
     '',
   ].join('\n'));

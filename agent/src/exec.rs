@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), "hello");
         let record = job.status();
         let state = std::env::temp_dir().join(format!(
-            "fleet-agent-jobs-{}-{}",
+            "tug-agent-jobs-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn persist_does_not_recreate_a_removed_state_directory() {
         let state = std::env::temp_dir().join(format!(
-            "fleet-agent-jobs-missing-{}-{}",
+            "tug-agent-jobs-missing-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

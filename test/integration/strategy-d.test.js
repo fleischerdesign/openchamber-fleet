@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { compileMatcherAst } from '../../dist/v1/matcher.js';
+import { compileMatcherAst } from '../../dist/protocol/matcher.js';
 import {
   compileMatcherDigest,
   connectProcess,
@@ -16,15 +16,15 @@ import {
   openWorkspace,
   recoverWorkspace,
   syncWorkspace,
-} from '../../dist/v1/operations.js';
+} from '../../dist/protocol/operations.js';
 import { runWorkspace } from '../../dist/run.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
+import { scanWorkspace } from '../../dist/protocol/workspace.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-strategy-d-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-strategy-d-'));
 const stateRoot = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = stateRoot;
+process.env.TUG_AGENT_STATE_DIR = stateRoot;
 fs.mkdirSync(stateRoot, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
@@ -72,10 +72,10 @@ function hostFor(root) {
 }
 
 async function withClient(fault, body) {
-  if (fault === undefined) delete process.env.FLEET_AGENT_FAULT;
-  else process.env.FLEET_AGENT_FAULT = fault;
+  if (fault === undefined) delete process.env.TUG_AGENT_FAULT;
+  else process.env.TUG_AGENT_FAULT = fault;
   const client = await connectProcess(binary);
-  delete process.env.FLEET_AGENT_FAULT;
+  delete process.env.TUG_AGENT_FAULT;
   try {
     return await body(client);
   } finally {
@@ -351,7 +351,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       fs.writeFileSync(path.join(root, 'local.cfg'), 'HOST EDIT\n');
       const matcherDigest = await compileMatcherDigest(client, ['local.cfg']);
       await openWorkspace(client, name, root);
-      const claim = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      const claim = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -448,7 +448,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     try {
       const matcherDigest = await compileMatcherDigest(client, []);
       await openWorkspace(client, name, root, true);
-      const zero = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      const zero = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -456,7 +456,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
         prefer: 0,
         maxReplicas: 2,
       });
-      claim = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      claim = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -470,14 +470,14 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       await claim?.release();
       client.close();
     }
-    const derivedRoot = path.join(base, 'roots', `${name}.fleet`, 'replicas', '1');
+    const derivedRoot = path.join(base, 'roots', `${name}.tug`, 'replicas', '1');
     fs.writeFileSync(path.join(derivedRoot, 'out.txt'), 'old\n');
     const derivedHold = path.join(base, `${name}-derived-hold`);
     fs.linkSync(path.join(derivedRoot, 'out.txt'), derivedHold);
     await withClient('crash:after-delete', async (crashed) => {
       const matcherDigest = await compileMatcherDigest(crashed, []);
       await openWorkspace(crashed, name, root);
-      const fresh = await (await import('../../dist/v1/claim.js')).acquireClaim(crashed, {
+      const fresh = await (await import('../../dist/protocol/claim.js')).acquireClaim(crashed, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -499,7 +499,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       await openWorkspace(fresh, name, root);
       const matcherDigest = await compileMatcherDigest(fresh, []);
       await assert.rejects(
-        (await import('../../dist/v1/claim.js')).acquireClaim(fresh, {
+        (await import('../../dist/protocol/claim.js')).acquireClaim(fresh, {
           workspaceId: name,
           root,
           matcherDigest,
@@ -531,7 +531,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       fs.writeFileSync(path.join(root, 'out.txt'), 'old\n');
       const matcherDigest = await compileMatcherDigest(client, []);
       await openWorkspace(client, name, root);
-      const claim = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      const claim = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -609,7 +609,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
   });
 
   test('alias: preview and claim agree on the foreign set and never delete an alias', { timeout: 60_000 }, async () => {
-    process.env.FLEET_AGENT_TEST_PROBE = 'case';
+    process.env.TUG_AGENT_TEST_PROBE = 'case';
     const name = 'sd-alias';
     const root = rootFor(name);
     const source = sourceTree(name, { 'Dir/app.txt': 'app\n' });
@@ -634,13 +634,13 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       assert.equal(applied.foreignDigest, plan.foreignDigest);
       assert.equal(fs.existsSync(path.join(root, 'dir/foreign.txt')), true);
     } finally {
-      delete process.env.FLEET_AGENT_TEST_PROBE;
+      delete process.env.TUG_AGENT_TEST_PROBE;
       client.close();
     }
   });
 
   test('alias: a foreign folded name and a desired spelling on a folding probe need a grant', { timeout: 60_000 }, async () => {
-    process.env.FLEET_AGENT_TEST_PROBE = 'case';
+    process.env.TUG_AGENT_TEST_PROBE = 'case';
     const name = 'sd-alias-overwrite';
     const root = rootFor(name);
     const source = sourceTree(name, { Foo: 'desired\n' });
@@ -664,7 +664,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       assert.equal(applied.foreignDigest, plan.foreignDigest);
       assert.equal(fs.readFileSync(path.join(root, 'Foo'), 'utf8'), 'desired\n');
     } finally {
-      delete process.env.FLEET_AGENT_TEST_PROBE;
+      delete process.env.TUG_AGENT_TEST_PROBE;
       client.close();
     }
   });

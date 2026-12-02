@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
-import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
+import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import {
   compileMatcherDigest,
   connectProcess,
@@ -18,16 +18,16 @@ import {
   syncWorkspace,
   unpinManifest,
   uploadFile,
-} from '../../dist/v1/operations.js';
-import { manifestDigest, scanWorkspace } from '../../dist/v1/workspace.js';
+} from '../../dist/protocol/operations.js';
+import { manifestDigest, scanWorkspace } from '../../dist/protocol/workspace.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
-import { FleetJobRegistry } from '../../dist/plugin/jobs.js';
+import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-pool-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pool-'));
 const state = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
@@ -627,7 +627,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
           assert.ok(Array.isArray(error.details.holders));
           return true;
         });
-        assert.equal(fs.existsSync(path.join(`${root}.fleet/replicas`, '2')), false);
+        assert.equal(fs.existsSync(path.join(`${root}.tug/replicas`, '2')), false);
       } finally {
         await holderOne.release();
         await holderZeroAgain.release();
@@ -684,7 +684,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         },
         session: { synthetic: async () => ({}) },
       };
-      const registry = new FleetJobRegistry(ctx, binary, {
+      const registry = new InProcessJobRegistry(ctx, binary, {
         connect: async () => connectProcess(binary),
         start: startExecCommand,
       });
@@ -765,7 +765,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         assert.ok(claim, `claim ${attempt} failed under a concurrent probe`);
         await claim.release();
       }
-      assert.equal(fs.existsSync(path.join(`${root}.fleet/replicas`, '1')), false);
+      assert.equal(fs.existsSync(path.join(`${root}.tug/replicas`, '1')), false);
       const listed = await poolStatus(client, workspaceId, root);
       assert.equal(listed.maxReplicas, 1);
     } finally {
@@ -1002,7 +1002,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await holder.release();
       }
       assert.ok(derived.replicaId >= 1);
-      const derivedRoot = `${root}.fleet/replicas/${derived.replicaId}`;
+      const derivedRoot = `${root}.tug/replicas/${derived.replicaId}`;
       const statFile = path.join(state, workspaceId, 'replicas', String(derived.replicaId), 'stat.json');
       fs.writeFileSync(path.join(derivedRoot, 'keep.tmp'), 'keep\n');
       fs.writeFileSync(statFile, 'not json');
@@ -1052,7 +1052,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         await holder.release();
       }
       assert.ok(derived.replicaId >= 1);
-      const derivedRoot = `${root}.fleet/replicas/${derived.replicaId}`;
+      const derivedRoot = `${root}.tug/replicas/${derived.replicaId}`;
       assert.equal(fs.existsSync(derivedRoot), true);
       await new Promise((resolve) => setTimeout(resolve, 1200));
       const evicted = await acquireClaim(client, {
@@ -1093,7 +1093,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         mode: 'apply',
         claim: freshDerived,
       });
-      const freshRoot = `${root}.fleet/replicas/${freshDerived.replicaId}`;
+      const freshRoot = `${root}.tug/replicas/${freshDerived.replicaId}`;
       fs.writeFileSync(path.join(freshRoot, 'keep.tmp'), 'keep\n');
       await new Promise((resolve) => setTimeout(resolve, 1200));
       const other = await acquireClaim(client, {
@@ -1185,7 +1185,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         const root = rootFor(`sweep-identity${suffix}`);
         const stateRoot = path.join(state, workspaceId);
         const stateOne = path.join(stateRoot, 'replicas', '1');
-        const rootOne = `${root}.fleet/replicas/1`;
+        const rootOne = `${root}.tug/replicas/1`;
         fs.mkdirSync(root, { recursive: true });
         fs.mkdirSync(stateOne, { recursive: true });
         writeState(stateRoot, root, 0, emptyDigest, []);

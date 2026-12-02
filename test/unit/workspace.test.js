@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
-import { manifestDigest, scanWorkspace } from '../../dist/v1/workspace.js';
+import { manifestDigest, scanWorkspace } from '../../dist/protocol/workspace.js';
 
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-workspace-unit-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-workspace-unit-'));
 process.on('exit', () => fs.rmSync(base, { recursive: true, force: true }));
 
 function entry(entryPath, type = 'file') {
