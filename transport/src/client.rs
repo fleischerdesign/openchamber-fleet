@@ -166,14 +166,14 @@ pub async fn run_connect(config: ClientConfig) -> HelperResult<()> {
 
     let conn = match tokio::time::timeout(connect_timeout, endpoint.connect(address, ALPN)).await {
         Err(_) => {
-            endpoint.close().await;
+            close_endpoint(&endpoint).await;
             return Err(HelperError::unreachable(format!(
                 "no QUIC connection within {} ms",
                 connect_timeout.as_millis()
             )));
         }
         Ok(Err(error)) => {
-            endpoint.close().await;
+            close_endpoint(&endpoint).await;
             return Err(HelperError::unreachable(format!("connect failed: {error}")));
         }
         Ok(Ok(conn)) => conn,
@@ -182,11 +182,15 @@ pub async fn run_connect(config: ClientConfig) -> HelperResult<()> {
     let interrupted = Arc::new(AtomicBool::new(false));
     spawn_signal_watch(conn.clone(), interrupted.clone());
     let result = bridge(conn).await;
-    endpoint.close().await;
+    close_endpoint(&endpoint).await;
     if interrupted.load(Ordering::SeqCst) {
         return Err(HelperError::new(9, "interrupted by signal"));
     }
     result
+}
+
+async fn close_endpoint(endpoint: &Endpoint) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
 }
 
 async fn bridge(conn: Connection) -> HelperResult<()> {
@@ -432,6 +436,6 @@ mod tests {
         let echoed = recv.read_to_end(1024).await.expect("read");
         assert_eq!(echoed, b"relay");
         assert_eq!(accept.await.expect("join"), b"relay");
-        client.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
     }
 }
