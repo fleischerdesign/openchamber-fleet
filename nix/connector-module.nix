@@ -25,8 +25,6 @@ let
   generatedAllowlist = "/etc/openchamber-fleet/allowlist";
   connectorConfig = "/etc/openchamber-fleet/connector.json";
 
-  # A path literal is copied to the store when it is interpolated; a plain string is left alone.
-  # `allowlistFile` is normally a runtime path (`/var/lib/...`) supplied by a secret manager.
   # A path literal (or a store path string) is copied to the store. Point the connector at the
   # stable /etc path instead, so a switch replaces the file in place and the connector's per-accept
   # re-read sees it; a store path would survive in the previous generation and make revocation
