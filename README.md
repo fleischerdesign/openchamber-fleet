@@ -4,16 +4,17 @@ Run an OpenCode/OpenChamber agent's work on a machine that has the cores, while 
 where it is.
 
 `openchamber-fleet` replicates a workspace to another machine and executes a command there — over
-one versioned protocol, spoken to a small Rust agent through SSH stdio. No listener, no daemon, no
-rsync, no shell-script transport.
+one versioned protocol, spoken to a small Rust agent through SSH stdio or an opt-in iroh connector.
+No rsync, no shell-script transport; SSH needs no listener, and the iroh connector is the only
+optional daemon.
 
 ## How it works
 
 ```
-controller (OpenCode plugin / CLI)          node (any machine with sshd)
+controller (OpenCode plugin / CLI)          node (sshd, or the iroh connector)
         │  fleet.agent.v1 · length-prefixed frames
         ▼
-ssh -T host fleet-agent stdio  ────────────▶  agent process
+SSH stdio or fleet-iroh  ───────────────────▶  agent process
         ├─ workspace.open / lease / generation
         ├─ sync.begin → entries → plan → blobs → commit
         ├─ exec.start → stdout/stderr streams → status/cancel
@@ -42,7 +43,8 @@ ssh -T host fleet-agent stdio  ────────────▶  agent pr
    `openchamber-fleet`.
 3. On the target machine, install the matching `fleet-agent` release binary, or build it with
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
-   there.
+   there. For an iroh host, install `fleet-connector` and enable the NixOS module instead; see
+   [docs/connector.md](docs/connector.md).
 4. Open the Fleet panel, add the host and project, and use the ten tools from any OpenCode session.
    Normal work uses `fleet_run`: it synchronizes the workspace first when it changed, then executes.
 
@@ -138,8 +140,8 @@ owns the transport connection and writes atomic records under `~/.local/state/op
 OpenCode runtime restart or plugin reload therefore leaves the job running, and the next plugin
 instance resumes the session when it finishes. The supervisor holds no listener and needs no new
 credential. On an OpenChamber service stop or machine reboot it is gone, and the job is reported as
-`interrupted`; the remote agent kills its process group when the SSH session closes, so no orphan is
-left behind.
+`interrupted`; the remote agent kills its process group when the transport session closes, so no
+orphan is left behind.
 
 Without the extension service (the npm-only plugin path), background jobs fall back to the 0.5.0
 runtime-bound implementation and report `supervised: false`. `fleet_jobs` and `fleet_job_status` show
@@ -190,13 +192,15 @@ there is no per-run switch in the UI.
 ## Requirements
 
 - OpenChamber ≥ 2.8.0 for the extension; Node.js ≥ 22 for the CLI and the standalone OpenCode plugin.
-- Node: `ssh`, `git` and the `fleet-agent` binary. Nothing else — no rsync, no bash wrapper, no service.
+- Node: `git` and the `fleet-agent` binary, plus `ssh` for SSH hosts. Nothing else — no rsync, no
+  bash wrapper. The iroh connector is the only optional node service.
 - The agent is a Rust binary; the release publishes Linux x86_64/aarch64 builds. On macOS, build it
   from source with `cargo install --path agent` (or `cargo install --git
   https://github.com/fleischerdesign/openchamber-fleet fleet-agent`).
 - Linux is covered by the flake gate. macOS is not covered by CI; it uses Unix APIs only and needs
   a source build of the agent. Release binaries are published for Linux. Windows is unsupported.
-- SSH key authentication, host keys verified (`StrictHostKeyChecking=yes`).
+- SSH key authentication, host keys verified (`StrictHostKeyChecking=yes`). For iroh, both sides
+  pin endpoint IDs; TLS 1.3 with a deny-by-default allowlist and no shared secret.
 
 ## Status
 

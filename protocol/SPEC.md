@@ -8,7 +8,7 @@ The key words MUST, MUST NOT, SHOULD, MAY are used as in RFC 2119.
 
 A controller (the `fleet` CLI or the OpenCode plugin) uses resources of another machine: a
 workspace copy, commands, artifacts. The agent is a **process**, not a service: it is spawned per
-connection over SSH stdio and exits when the connection closes.
+connection over a transport adapter (§2) and exits when the connection closes.
 
 ### 1.1 In scope
 
@@ -21,21 +21,43 @@ connection over SSH stdio and exits when the connection closes.
 
 ### 1.2 Out of scope for v1
 
-Screen, input, browser, devices, PTY, watch mode, multi-node scheduling, network listeners,
-dynamically loaded modules, Windows. The wire protocol reserves no message numbers for them; new
-capabilities are negotiated, not assumed.
+Screen, input, browser, devices, PTY, watch mode, multi-node scheduling, network listeners in the
+agent (a node-side transport adapter may listen; §2), dynamically loaded modules, Windows. The
+wire protocol reserves no message numbers for them; new capabilities are negotiated, not assumed.
 
 ## 2. Transport
 
-The only v1 transport is SSH stdio:
+A connection is exactly one agent session, carried by one of two v1 adapters. The agent and the
+wire format are transport-neutral: an adapter delivers the same authenticated, encrypted, ordered
+byte stream and nothing else. SSH stdio is the default; iroh is opt-in.
+
+SSH stdio:
 
 ```
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes host /absolute/path/fleet-agent stdio
 ```
 
+iroh:
+
+```
+fleet-iroh connect --node <64 lowercase hex> --key <path> [--relay n0|disabled|<url>]
+                   [--addr <ip:port>]... [--connect-timeout-ms 10000]
+```
+
+- One QUIC connection carries exactly one agent session: one bidirectional stream for agent
+  stdin/stdout and one connector→helper unidirectional stream for agent stderr. The ALPN is
+  `openchamber-fleet/agent-stdio/1`; no other ALPN or extra stream is accepted.
+- The node-side `fleet-connector` authenticates the controller endpoint against an allowlist, fixes
+  the agent argv and environment, and spawns exactly `fleet-agent stdio`. The agent gains no
+  listener and never sees transport metadata.
+- A failed connection MUST be a clear transport error and MUST NOT fall back to SSH or another host.
+
+Both adapters:
+
 - No PTY. Protocol bytes on stdin/stdout only; logs go to stderr.
 - The remote command is a **fixed string**; no user-controlled argument is interpolated into it.
-- One SSH connection carries one agent session and any number of requests and streams.
+- One connection carries exactly one agent session; the protocol multiplexes any number of requests
+  and logical streams over it.
 - Connection setup, operation and idle timeouts are distinct.
 
 ## 3. Framing

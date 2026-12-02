@@ -84,8 +84,8 @@ scope itself is stored in the project file.
 - `exec`: argv spawn in a new session, process-group termination, buffered streams.
 - `model`: entries, digest, policy matcher, job states.
 
-A process, not a service: it is spawned over SSH stdio, serves one connection and exits. There is
-no listener, no credential store, no upgrade daemon.
+A process, not a service: it is spawned over SSH stdio or by the iroh connector, serves one
+connection and exits. The agent has no listener, no credential store, no upgrade daemon.
 
 ### Controller (TypeScript, `src/`)
 
