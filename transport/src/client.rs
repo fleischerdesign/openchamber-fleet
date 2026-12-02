@@ -218,26 +218,68 @@ async fn bridge(conn: Connection) -> HelperResult<()> {
     });
 
     let mut recv = recv;
-    let mut stdout = tokio::io::stdout();
-    let copy = tokio::io::copy(&mut recv, &mut stdout).await;
-    let _ = tokio::io::AsyncWriteExt::flush(&mut stdout).await;
+    let mut stdout_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        let result = tokio::io::copy(&mut recv, &mut stdout).await;
+        let _ = tokio::io::AsyncWriteExt::flush(&mut stdout).await;
+        result
+    });
+
+    // A close can arrive before the first controller byte opens the lazy bidi stream. Race the
+    // close against stdout so a denied or busy session never waits on stdin.
+    let mut early_close = None;
+    let mut copy = tokio::select! {
+        result = &mut stdout_task => Some(result),
+        reason = conn.closed() => {
+            early_close = Some(reason);
+            None
+        }
+    };
+
+    if let Some(reason) = early_close.as_ref() {
+        if application_code(reason) == Some(0) {
+            // A normal close may arrive just behind the final stdout bytes; let them drain.
+            copy = match tokio::time::timeout(Duration::from_secs(2), &mut stdout_task).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    stdout_task.abort();
+                    None
+                }
+            };
+        } else {
+            stdout_task.abort();
+        }
+    }
 
     // The helper read the last stdout byte, so it owns the end of the session. Drop the upload
     // side (dropping a SendStream finishes it) and give stderr a moment to drain.
     stdin_task.abort();
     let _ = stdin_task.await;
-    let _ = tokio::time::timeout(Duration::from_millis(750), &mut stderr_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await;
     stderr_task.abort();
 
-    let close = wait_close(&conn).await;
+    let close = match early_close {
+        Some(reason) => Some(reason),
+        None => wait_close(&conn).await,
+    };
     if let Some(reason) = close.as_ref() {
         if let Some(code) = application_code(reason) {
-            return application_result(code, reason);
+            if code != 0 || copy.is_none() {
+                return application_result(code, reason);
+            }
         }
     }
+
     match copy {
-        Ok(_) => Ok(()),
-        Err(error) => Err(HelperError::lost(format!("read agent stream: {error}"))),
+        Some(Ok(Ok(_))) => Ok(()),
+        Some(Ok(Err(error))) => Err(HelperError::lost(format!("read agent stream: {error}"))),
+        Some(Err(error)) => Err(HelperError::lost(format!("stdout task failed: {error}"))),
+        None => match close.as_ref() {
+            Some(reason) => Err(HelperError::lost(format!(
+                "connection closed before stdout ended: {reason}"
+            ))),
+            None => Err(HelperError::lost("stdout ended without a clean close")),
+        },
     }
 }
 

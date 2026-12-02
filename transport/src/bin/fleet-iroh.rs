@@ -6,7 +6,6 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -59,8 +58,24 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
-    let cli = Cli::parse();
+async fn main() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            use clap::error::ErrorKind;
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                print!("{error}");
+                std::process::exit(0);
+            }
+            let message = error.to_string();
+            let first = message.lines().next().unwrap_or("invalid command line");
+            eprintln!("fleet-iroh: usage: {first}");
+            std::process::exit(2);
+        }
+    };
     let result = match cli.command {
         Command::Id { key } => run_id(&key),
         Command::Connect {
@@ -72,10 +87,10 @@ async fn main() -> ExitCode {
         } => run_connect_cli(node, key, relay, addr, connect_timeout_ms).await,
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => std::process::exit(0),
         Err(error) => {
             eprintln!("fleet-iroh: {}: {}", error.slug, error.message);
-            ExitCode::from(error.exit)
+            std::process::exit(i32::from(error.exit));
         }
     }
 }
