@@ -23,6 +23,8 @@ export interface ConnectOptions {
   readonly agentPath?: string;
   readonly env?: Record<string, string>;
   readonly sshPath?: string;
+  readonly helperPath?: string;
+  readonly keyPath?: string;
 }
 
 const PAGE = 5000;
@@ -47,9 +49,11 @@ const REQUIRED_CAPABILITIES = [
 export async function connectHost(host: Host, options: ConnectOptions = {}): Promise<AgentClient> {
   return AgentClient.connect(
     openTransport(host.transport, {
-      agentPath: options.agentPath ?? 'fleet-agent',
+      ...(host.transport.kind === 'ssh' ? { agentPath: options.agentPath ?? 'fleet-agent' } : {}),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
+      ...(options.helperPath === undefined ? {} : { helperPath: options.helperPath }),
+      ...(options.keyPath === undefined ? {} : { keyPath: options.keyPath }),
     }),
     { capabilities: [...REQUIRED_CAPABILITIES] },
   );

@@ -3,7 +3,7 @@
 import type { HostConfig, WorkspaceConfig } from '../config.js';
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, unpinManifest } from '../v1/operations.js';
-import { FleetJobRegistry, type JobExecutor, type StartJobInput } from './jobs.js';
+import { FleetJobRegistry, connectOptionsOf, type JobExecutor, type StartJobInput } from './jobs.js';
 import { SupervisedJobRegistry, type SupervisedJobOptions } from './supervised.js';
 import type { PluginContext, StoredJob } from './types.js';
 
@@ -55,7 +55,7 @@ export class BackgroundJobs {
   private async releasePin(input: StartJobInput): Promise<void> {
     if (input.pinId === undefined) return;
     try {
-      const client = await this.connect(input.host, { agentPath: input.agentPath });
+      const client = await this.connect(input.host, connectOptionsOf(input));
       try {
         await unpinManifest(client, { workspaceId: input.config.name, pinId: input.pinId });
       } finally {

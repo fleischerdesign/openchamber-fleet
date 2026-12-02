@@ -10,6 +10,7 @@ import {
   MAX_ACTIVE_JOBS,
   isStartRequest,
   isTerminal,
+  startTransportOptions,
   transportOfJobHost,
   type JobHost,
   type JobRecord,
@@ -20,7 +21,13 @@ import { endpointIdentity } from '../v1/transport.js';
 export interface SupervisorExecutor {
   connect: (
     host: JobHost,
-    options: { agentPath: string; env?: Record<string, string>; sshPath?: string },
+    options: {
+      agentPath?: string;
+      env?: Record<string, string>;
+      sshPath?: string;
+      helperPath?: string;
+      keyPath?: string;
+    },
   ) => Promise<AgentClient>;
   start: (client: AgentClient, options: ExecOptions) => Promise<ExecHandle>;
 }
@@ -428,11 +435,7 @@ export class SupervisorCore {
     let client: AgentClient | undefined;
     let handle: ExecHandle | undefined;
     try {
-      client = await this.executor.connect(record.host, {
-        agentPath: request.agentPath,
-        ...(request.sshEnv === undefined ? {} : { env: request.sshEnv }),
-        ...(request.sshPath === undefined ? {} : { sshPath: request.sshPath }),
-      });
+      client = await this.executor.connect(record.host, startTransportOptions(request));
       if (this.stopping || (this.requireLock && !this.store.ownsLock(this.supervisor.instance))) {
         await this.releasePin(request, client);
         client.close();
@@ -709,17 +712,13 @@ export class SupervisorCore {
 
   /** Best effort and never part of the job outcome; the pin expires on its own if this fails. */
   private async releasePin(
-    request: Pick<StartRequest, 'pinId' | 'workspace' | 'host' | 'agentPath' | 'sshEnv' | 'sshPath'>,
+    request: Pick<StartRequest, 'pinId' | 'workspace' | 'host' | 'agentPath' | 'sshEnv' | 'sshPath' | 'helperPath' | 'keyPath'>,
     client?: AgentClient,
   ): Promise<void> {
     if (request.pinId === undefined) return;
     let owned: AgentClient | undefined;
     try {
-      owned = client ?? await this.executor.connect(request.host, {
-        agentPath: request.agentPath,
-        ...(request.sshEnv === undefined ? {} : { env: request.sshEnv }),
-        ...(request.sshPath === undefined ? {} : { sshPath: request.sshPath }),
-      });
+      owned = client ?? await this.executor.connect(request.host, startTransportOptions(request));
       await unpinManifest(owned, { workspaceId: request.workspace, pinId: request.pinId });
     } catch (error) {
       this.log(`unpin ${request.pinId} failed: ${messageOf(error)}`);

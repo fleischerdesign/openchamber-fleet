@@ -1,10 +1,12 @@
 /** Background Fleet jobs owned by one OpenCode plugin runtime. */
 
+import path from 'node:path';
 import type { HostConfig, WorkspaceConfig } from '../config.js';
 import { jobKey } from '../jobs/protocol.js';
+import type { StartRequest } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, startExecCommand } from '../v1/operations.js';
-import type { ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../v1/operations.js';
+import type { ConnectOptions, ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../v1/operations.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import type { PluginContext, StoredJob } from './types.js';
 
@@ -39,7 +41,11 @@ export interface StartJobInput {
   pinExpiresAt?: number;
   startupSignal?: AbortSignal;
   onProgress?: (progress: ExecProgress) => void | Promise<void>;
-  agentPath: string;
+  /** SSH only. */
+  agentPath?: string;
+  /** iroh only: resolved absolute helper and key paths. */
+  helperPath?: string;
+  keyPath?: string;
 }
 
 export interface JobExecutor {
@@ -48,6 +54,45 @@ export interface JobExecutor {
 }
 
 const defaultExecutor: JobExecutor = { connect: connectSsh, start: startExecCommand };
+
+type JobTransportInput = Pick<StartJobInput, 'host' | 'agentPath' | 'helperPath' | 'keyPath'>;
+
+function requireAbsolute(value: string | undefined, name: string): string {
+  if (value === undefined || value.length === 0 || !path.isAbsolute(value)) {
+    throw new AgentError('INVALID_REQUEST', `an iroh background job needs an absolute ${name}`);
+  }
+  return value;
+}
+
+/** Connection options for an in-process job; the supervisor uses the same request fields. */
+export function connectOptionsOf(input: JobTransportInput): ConnectOptions {
+  if (input.host.transport.kind === 'ssh') {
+    if (input.agentPath === undefined || input.agentPath.length === 0) {
+      throw new AgentError('INVALID_REQUEST', 'an SSH background job needs an agent path');
+    }
+    return { agentPath: input.agentPath };
+  }
+  return {
+    helperPath: requireAbsolute(input.helperPath, 'helperPath'),
+    keyPath: requireAbsolute(input.keyPath, 'keyPath'),
+  };
+}
+
+/** The transport fields a StartRequest carries; SSH and iroh never mix. */
+export function requestTransportFields(
+  input: JobTransportInput,
+): Pick<StartRequest, 'agentPath' | 'helperPath' | 'keyPath'> {
+  if (input.host.transport.kind === 'ssh') {
+    if (input.agentPath === undefined || input.agentPath.length === 0) {
+      throw new AgentError('INVALID_REQUEST', 'an SSH background job needs an agent path');
+    }
+    return { agentPath: input.agentPath };
+  }
+  return {
+    helperPath: requireAbsolute(input.helperPath, 'helperPath'),
+    keyPath: requireAbsolute(input.keyPath, 'keyPath'),
+  };
+}
 
 export class FleetJobRegistry {
   private readonly jobs = new Map<string, ActiveJob>();
@@ -110,7 +155,7 @@ export class FleetJobRegistry {
     input.startupSignal?.addEventListener('abort', onAbort, { once: true });
     if (input.startupSignal?.aborted) startup.abort();
 
-    const client = await this.executor.connect(input.host, { agentPath: input.agentPath });
+    const client = await this.executor.connect(input.host, connectOptionsOf(input));
     let handle: ExecHandle;
     try {
       handle = await this.executor.start(client, {
