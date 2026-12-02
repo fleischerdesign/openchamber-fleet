@@ -161,22 +161,42 @@
           # Any broken option, assertion or serialization step fails `nix flake check`.
           connector-module =
             let
-              evaluated = nixpkgs.lib.nixosSystem {
-                inherit (pkgs.stdenv.hostPlatform) system;
-                modules = [
-                  self.nixosModules.fleet-connector
-                  {
-                    services.openchamber-fleet-connector = {
-                      enable = true;
-                      allowlist = [
-                        "0000000000000000000000000000000000000000000000000000000000000000 controller"
-                      ];
-                    };
-                    system.stateVersion = "24.11";
-                  }
+              mkConfig =
+                connector:
+                nixpkgs.lib.nixosSystem {
+                  inherit (pkgs.stdenv.hostPlatform) system;
+                  modules = [
+                    self.nixosModules.fleet-connector
+                    {
+                      services.openchamber-fleet-connector = {
+                        enable = true;
+                      } // connector;
+                      system.stateVersion = "24.11";
+                    }
+                  ];
+                };
+              evaluated = mkConfig {
+                allowlist = [
+                  "0000000000000000000000000000000000000000000000000000000000000000 controller"
                 ];
               };
+              fileEvaluated = mkConfig {
+                allowlistFile = self.outPath + "/README.md";
+              };
+              configOf =
+                system:
+                builtins.fromJSON (
+                  builtins.unsafeDiscardStringContext
+                    system.config.environment.etc."openchamber-fleet/connector.json".text
+                );
+              inlineConfig = configOf evaluated;
+              fileConfig = configOf fileEvaluated;
             in
+            # A path literal must still point the connector at the stable /etc path, so a switch
+            # replaces the file in place and revocation does not depend on a manual restart.
+            assert inlineConfig.allowlist == "/etc/openchamber-fleet/allowlist";
+            assert fileConfig.allowlist == "/etc/openchamber-fleet/allowlist";
+            assert fileEvaluated.config.environment.etc ? "openchamber-fleet/allowlist";
             pkgs.writeText "connector-module-check.json" (
               # `fromJSON` refuses strings with store-path context and this check is an evaluation
               # smoke test, not a build of the packages, so drop the context here.
@@ -184,15 +204,13 @@
                 unit =
                   builtins.unsafeDiscardStringContext
                     evaluated.config.systemd.units."fleet-connector.service".text;
-                config = builtins.fromJSON (
-                  builtins.unsafeDiscardStringContext
-                    evaluated.config.environment.etc."openchamber-fleet/connector.json".text
-                );
+                config = inlineConfig;
                 allowlist = evaluated.config.environment.etc."openchamber-fleet/allowlist".text;
                 tmpfiles = evaluated.config.systemd.tmpfiles.rules;
                 firewall = evaluated.config.networking.firewall.allowedUDPPorts;
                 restartIfChanged = evaluated.config.systemd.services.fleet-connector.restartIfChanged;
                 user = evaluated.config.users.users.fleet-connector;
+                fileAllowlist = fileConfig.allowlist;
               }
             );
         }

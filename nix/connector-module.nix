@@ -27,11 +27,20 @@ let
 
   # A path literal is copied to the store when it is interpolated; a plain string is left alone.
   # `allowlistFile` is normally a runtime path (`/var/lib/...`) supplied by a secret manager.
+  # A path literal (or a store path string) is copied to the store. Point the connector at the
+  # stable /etc path instead, so a switch replaces the file in place and the connector's per-accept
+  # re-read sees it; a store path would survive in the previous generation and make revocation
+  # ineffective.
+  allowlistManaged =
+    cfg.allowlistFile != null
+    && (
+      builtins.isPath cfg.allowlistFile
+      || lib.hasPrefix "${builtins.storeDir}/" (toString cfg.allowlistFile)
+    );
+
   allowlistPath =
-    if cfg.allowlistFile == null then
+    if cfg.allowlistFile == null || allowlistManaged then
       generatedAllowlist
-    else if builtins.isPath cfg.allowlistFile then
-      "${cfg.allowlistFile}"
     else
       toString cfg.allowlistFile;
 
@@ -42,12 +51,16 @@ let
   isAllowlistKeyLine =
     line: builtins.match "[[:space:]]*[0-9a-fA-F]{64}([[:space:]].*)?" line != null;
   isCommentOrBlank = line: builtins.match "[[:space:]]*(#.*)?" line != null;
-  isAllowlistLine = line: isAllowlistKeyLine line || isCommentOrBlank line;
+  isAllowlistLine =
+    line:
+    !(lib.hasInfix "\n" line)
+    && !(lib.hasInfix "\r" line)
+    && (isAllowlistKeyLine line || isCommentOrBlank line);
 
   relayValid =
     cfg.relay == "n0"
     || cfg.relay == "disabled"
-    || builtins.match "https?://[^/?#[:space:]]+(/.*)?" cfg.relay != null;
+    || builtins.match "https?://[^:/?#[:space:]]+([:/?#].*)?" cfg.relay != null;
 
   ipv4HostValid =
     host:
@@ -114,17 +127,25 @@ let
           && portOf (builtins.elemAt bracketed 1) >= 1
           && portOf (builtins.elemAt bracketed 1) <= 65535;
         port = portOf (builtins.elemAt bracketed 1);
+        host = builtins.elemAt bracketed 0;
       }
     else if plainHost != null then
       {
         valid = ipv4HostValid plainHost && portOf plainPort >= 1 && portOf plainPort <= 65535;
         port = portOf plainPort;
+        host = plainHost;
       }
     else
       {
         valid = false;
         port = 0;
+        host = "";
       };
+
+  loopbackBind =
+    bindParts.host == "::1"
+    || bindParts.host == "0:0:0:0:0:0:0:1"
+    || builtins.match "127\\..*" bindParts.host != null;
 in
 {
   options.services.openchamber-fleet-connector = {
@@ -159,11 +180,11 @@ in
     };
 
     keyFile = mkOption {
-      type = types.path;
+      type = types.str;
       default = defaultKeyFile;
       description = ''
-        Connector endpoint key. Created with mode 0600 on first start; the state directory is
-        0700 and owned by the service user.
+        Absolute connector endpoint key path outside the Nix store. Created with mode 0600 on first
+        start; the state directory is 0700 and owned by the service user.
       '';
     };
 
@@ -250,7 +271,12 @@ in
     agentEnv = mkOption {
       type = types.attrsOf types.str;
       default = { };
-      description = "Extra environment for every spawned agent. The connector fixes PATH/HOME/LANG.";
+      description = ''
+        Extra environment for every spawned agent, applied after the connector's fixed
+        PATH/HOME/LANG. The default PATH is the systemd unit's minimal path; set `agentEnv.PATH`
+        when projects need tools from the system profile. Values are visible in
+        /etc/openchamber-fleet/connector.json; do not put secrets here.
+      '';
     };
   };
 
@@ -267,6 +293,16 @@ in
       {
         assertion = cfg.allowlistFile != null || builtins.any isAllowlistKeyLine cfg.allowlist;
         message = "services.openchamber-fleet-connector.allowlist: the list contains no controller endpoint ID.";
+      }
+      {
+        assertion = lib.hasPrefix "/" cfg.keyFile && !(lib.hasPrefix "${builtins.storeDir}/" cfg.keyFile);
+        message = "services.openchamber-fleet-connector.keyFile: use an absolute runtime path outside the Nix store.";
+      }
+      {
+        assertion = builtins.all (name: name != "" && !(lib.hasInfix "=" name)) (
+          builtins.attrNames cfg.agentEnv
+        );
+        message = "services.openchamber-fleet-connector.agentEnv: names must be non-empty and contain no `=`.";
       }
       {
         assertion = relayValid;
@@ -315,12 +351,22 @@ in
       };
     };
 
-    environment.etc."openchamber-fleet/allowlist" = mkIf (cfg.allowlistFile == null) {
-      mode = "0644";
-      text = lib.concatStringsSep "\n" cfg.allowlist + "\n";
-    };
+    environment.etc."openchamber-fleet/allowlist" =
+      mkIf (cfg.allowlistFile == null || allowlistManaged)
+        (
+          if cfg.allowlistFile == null then
+            {
+              mode = "0644";
+              text = lib.concatStringsSep "\n" cfg.allowlist + "\n";
+            }
+          else
+            {
+              mode = "0644";
+              source = cfg.allowlistFile;
+            }
+        );
 
-    networking.firewall.allowedUDPPorts = mkIf cfg.openFirewall [ bindParts.port ];
+    networking.firewall.allowedUDPPorts = mkIf (cfg.openFirewall && !loopbackBind) [ bindParts.port ];
 
     systemd.services.fleet-connector = {
       description = "fleet-connector iroh transport";
@@ -337,8 +383,9 @@ in
         Group = cfg.group;
         Restart = "on-failure";
         RestartSec = 2;
-        # SIGHUP revalidates the allowlist without restarting the service or its sessions.
-        ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+        # No ExecReload: the connector installs its SIGHUP handler only after the endpoint has
+        # bound, and a reload during startup would terminate a Type=simple service for good.
+        # Allowlist edits are re-read per accept and every revocationCheckMs.
         StateDirectory = stateDirectory;
         StateDirectoryMode = "0700";
         NoNewPrivileges = true;

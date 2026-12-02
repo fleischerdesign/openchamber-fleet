@@ -58,20 +58,22 @@ exactly one of the two. The module writes the inline list to
 must not be group/other writable.
 
 The connector re-reads the file for every accept and revalidates live sessions every
-`revocationCheckMs` (default 30 s); `systemctl reload fleet-connector` (SIGHUP) asks for an
-immediate revalidation. A missing, malformed, empty or group/other-writable file denies everyone.
-Removing an entry tears the affected sessions down through the normal stdin-EOF path.
+`revocationCheckMs` (default 30 s). A missing, malformed, empty, group/other-writable or wrongly
+owned file denies everyone. Removing an entry tears the affected sessions down through the normal
+stdin-EOF path within one revocation interval.
 
 ## Relay, direct addresses and firewall
 
 - `relay = "n0"` (default) uses the n0 relay and discovery, so NAT works without a VPN. Payload is
-  end-to-end encrypted; the relay sees endpoint IDs, addresses, timing and volume.
+  end-to-end encrypted; the relay sees endpoint IDs, addresses, timing and volume. The connector
+  publishes its endpoint ID and addresses to n0 discovery; use `disabled` to opt out.
 - `relay = "disabled"` disables relay and discovery and requires a reachable UDP path. Give the
   controller one or more `addrs` (`ip:port`) for the node.
 - `relay = "https://relay.example/"` uses a custom relay.
 
-`openFirewall = true` (default) opens the `bind` port as UDP. If you manage the firewall yourself,
-open that UDP port, or set `openFirewall = false` and do it in your own rules. A network that
+`openFirewall = true` (default) opens the `bind` port as UDP; a loopback `bind` does not open it.
+If you manage the firewall yourself, open that UDP port, or set `openFirewall = false` and do it in
+your own rules. A network that
 permits TCP/22 may still block QUIC; test the UDP path before relying on direct mode.
 
 ## Trust boundary
@@ -83,6 +85,11 @@ can do. Run one connector instance per Unix user when controllers must not share
 The unit sets `NoNewPrivileges`, kernel/module/control-group protections, `LimitNOFILE = 65536` and
 `TasksMax = 4096`. It deliberately does not set `ProtectSystem=strict` or `PrivateTmp`: agent
 sessions run arbitrary user work, and the Unix user is the authority boundary (ADR-0011).
+
+The connector starts each agent with a fixed environment and adds `agentEnv`. The service's default
+PATH is the systemd unit path, not a login shell's PATH; set `agentEnv.PATH` when project commands
+need tools from the system profile. `agentEnv` is stored in the world-readable connector config;
+keep secrets out of it.
 
 ## Rollback after a crash-downgrade
 
