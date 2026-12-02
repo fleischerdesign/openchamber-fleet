@@ -10,6 +10,7 @@ import { runWorkspace } from './run.js';
 import { processOwner } from './v1/claim.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
+import { endpointIdentity } from './v1/transport.js';
 import { connectSsh, downloadFile, evictReplica, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
 const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes']);
 export async function main(argv) {
@@ -450,7 +451,7 @@ async function cmdSync(parsed) {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,
-            hostIdentity: `${host.ssh}:${host.port}`,
+            hostIdentity: endpointIdentity(host.transport),
             excludes,
             mode: plan ? 'plan' : 'apply',
             adopt: flagSet(parsed.flags, 'adopt'),
@@ -1023,7 +1024,7 @@ async function cmdWorkspaces(parsed) {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,
-            hostIdentity: `${host.ssh}:${host.port}`,
+            hostIdentity: endpointIdentity(host.transport),
             excludes,
             mode: 'plan',
             owner: processOwner(),
@@ -1062,7 +1063,7 @@ async function cmdWorkspaces(parsed) {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,
-            hostIdentity: `${host.ssh}:${host.port}`,
+            hostIdentity: endpointIdentity(host.transport),
             excludes,
             mode: 'apply',
             owner: processOwner(),

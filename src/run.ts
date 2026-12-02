@@ -23,6 +23,7 @@ import type {
   SyncSummary,
 } from './v1/operations.js';
 import { acquireClaim } from './v1/claim.js';
+import { endpointIdentity } from './v1/transport.js';
 import { scanWorkspace } from './v1/workspace.js';
 import { compileMatcherAst } from './v1/matcher.js';
 import type { ReplicaClaim } from './v1/claim.js';
@@ -157,7 +158,7 @@ export async function syncForRun(
         workspaceId: config.name,
         source: config.dir,
         root: host.root,
-        hostIdentity: `${host.ssh}:${host.port}`,
+        hostIdentity: endpointIdentity(host.transport),
         excludes,
         mode,
         ...(claim === undefined ? {} : { claim }),

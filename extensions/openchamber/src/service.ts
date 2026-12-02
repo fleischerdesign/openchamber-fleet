@@ -22,6 +22,7 @@ import {
 } from '../../../src/jobs/paths.js';
 import { poolSummary, replicaState } from '../../../src/status.js';
 import { AgentError } from '../../../src/v1/errors.js';
+import { endpointIdentity } from '../../../src/v1/transport.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
 import {
   connectSsh,
@@ -353,7 +354,7 @@ const server = http.createServer(async (request, response) => {
           workspaceId: config.name,
           source: config.dir,
           root: host.root,
-          hostIdentity: `${host.ssh}:${host.port}`,
+          hostIdentity: endpointIdentity(host.transport),
           excludes,
           mode: 'plan',
         });

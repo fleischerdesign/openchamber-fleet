@@ -5,12 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { loadConfig, loadConfigDocuments, saveConfigDocuments } from '../../dist/config.js';
-import { isStartRequest } from '../../dist/jobs/protocol.js';
+import { isStartRequest, jobHostOf, transportOfJobHost } from '../../dist/jobs/protocol.js';
 import { JobStore } from '../../dist/jobs/store.js';
 import plugin from '../../dist/plugin/index.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { syncPlanToken } from '../../dist/v1/operations.js';
-import { sshArgs } from '../../dist/v1/transport.js';
+import { endpointFields, endpointIdentity, sshArgs } from '../../dist/v1/transport.js';
 
 const roots = [];
 after(() => {
@@ -184,7 +184,11 @@ describe('host endpoint identity and plan tokens', () => {
   test('the endpoint identity is ssh:port, not the alias', () => {
     const workspace = legacyWorkspace();
     const host = loadConfig(workspace, { configDir: CONFIG_DIR }).hosts.box;
-    assert.equal(`${host.ssh}:${host.port}`, 'philipp@10.0.0.5:2222');
+    assert.equal(host.transport.kind, 'ssh');
+    assert.equal(endpointIdentity(host.transport), 'philipp@10.0.0.5:2222');
+    const fields = endpointFields(host.transport);
+    assert.deepEqual(Object.keys(fields), ['ssh', 'port']);
+    assert.deepEqual(fields, { ssh: 'philipp@10.0.0.5', port: 2222 });
   });
 
   test('a plan token is bound to the endpoint identity and desired state', () => {
@@ -288,8 +292,8 @@ describe('configuration documents keep the on-disk grammar', () => {
     });
     assert.equal(fs.readFileSync(hostsFile, 'utf8'), generated);
     const resolved = loadConfig(workspace, { configDir });
-    assert.equal(resolved.hosts.box.ssh, 'philipp@10.0.0.5');
-    assert.equal(resolved.hosts.box.port, 2222);
+    assert.equal(resolved.hosts.box.transport.ssh, 'philipp@10.0.0.5');
+    assert.equal(resolved.hosts.box.transport.port, 2222);
     // The saved project is checkout-scoped, so the configured base root gains the checkout identity.
     assert.ok(resolved.hosts.box.root.startsWith('/w/'));
   });
@@ -321,6 +325,18 @@ describe('detached job records keep the JobHost shape', () => {
     const parsed = JSON.parse(raw);
     assert.equal(JSON.stringify(parsed.host), '{"alias":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w"}');
     assert.equal(isStartRequest(parsed), true);
+    assert.equal(
+      JSON.stringify(jobHostOf({
+        alias: 'box',
+        transport: { kind: 'ssh', ssh: 'philipp@10.0.0.5', port: 2222 },
+        root: '/w',
+      })),
+      JSON.stringify(parsed.host),
+    );
+    assert.deepEqual(
+      transportOfJobHost(parsed.host),
+      { kind: 'ssh', ssh: 'philipp@10.0.0.5', port: 2222 },
+    );
   });
 });
 
@@ -421,22 +437,11 @@ describe('ssh argv', () => {
 
 describe('transport seam architecture', () => {
   // Endpoint fields belong to the transport, the config resolver and the durable job record.
-  const ENDPOINT_OWNERS = new Set([
+  const allowed = new Set([
     'src/v1/transport.ts',
     'src/config.ts',
     'src/jobs/protocol.ts',
   ]);
-  // Step 1 baseline: these sites still read HostConfig endpoint fields directly and are removed
-  // by the transport-seam cut. The final list must be ENDPOINT_OWNERS only.
-  const REFACTOR_PENDING = new Set([
-    'src/cli.ts',
-    'src/plugin/index.ts',
-    'src/plugin/supervised.ts',
-    'src/run.ts',
-    'src/supervisor/core.ts',
-    'extensions/openchamber/src/service.ts',
-  ]);
-  const allowed = new Set([...ENDPOINT_OWNERS, ...REFACTOR_PENDING]);
 
   function sourceFiles(directory) {
     const files = [];

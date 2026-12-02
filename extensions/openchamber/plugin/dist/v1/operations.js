@@ -7,7 +7,7 @@ import { acquireClaim } from './claim.js';
 import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
-import { spawnTransport, sshTransport } from './transport.js';
+import { openTransport, spawnTransport } from './transport.js';
 const PAGE = 5000;
 const CHANGE_PAGE = 50;
 const MAX_ENTRY_BYTES = 700 * 1024;
@@ -25,9 +25,15 @@ const REQUIRED_CAPABILITIES = [
     'artifact@1',
     'transfer@1',
 ];
-export async function connectSsh(host, options = {}) {
-    return AgentClient.connect(sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath), { capabilities: [...REQUIRED_CAPABILITIES] });
+export async function connectHost(host, options = {}) {
+    return AgentClient.connect(openTransport(host.transport, {
+        agentPath: options.agentPath ?? 'fleet-agent',
+        ...(options.env === undefined ? {} : { env: options.env }),
+        ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
+    }), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
+/** The SSH adapter kept as a public alias; the seam itself is `connectHost`. */
+export const connectSsh = connectHost;
 /** Test/in-process transport: run the agent binary directly. */
 export function connectProcess(command, args = ['stdio']) {
     return AgentClient.connect(spawnTransport(command, args), { capabilities: [...REQUIRED_CAPABILITIES] });

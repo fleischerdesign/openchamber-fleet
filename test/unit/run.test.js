@@ -13,8 +13,8 @@ function workspace() {
     dir: fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-run-')),
     file: '/config/project.json',
     hosts: {
-      a: { alias: 'a', ssh: 'u@a', port: 22, root: '/replica/a', tags: ['linux', 'gpu'] },
-      b: { alias: 'b', ssh: 'u@b', port: 22, root: '/replica/b', tags: ['linux'] },
+      a: { alias: 'a', transport: { kind: 'ssh', ssh: 'u@a', port: 22 }, root: '/replica/a', tags: ['linux', 'gpu'] },
+      b: { alias: 'b', transport: { kind: 'ssh', ssh: 'u@b', port: 22 }, root: '/replica/b', tags: ['linux'] },
     },
     excludes: ['.git'],
     env: {},

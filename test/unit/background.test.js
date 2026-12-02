@@ -52,7 +52,7 @@ const config = {
   env: {},
   shell: 'bash',
 };
-const host = { alias: 'node', ssh: 'u@h', port: 22, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
+const host = { alias: 'node', transport: { kind: 'ssh', ssh: 'u@h', port: 22 }, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
 
 function summary(manifestDigest = 'sha256:desired') {
   return {

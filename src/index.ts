@@ -40,6 +40,7 @@ export { AgentError, exitCodeFor } from './v1/errors.js';
 export {
   artifactTarget,
   canonicalArtifactTarget,
+  connectHost,
   connectProcess,
   connectSsh,
   execCommand,
@@ -104,7 +105,20 @@ export {
   encodeFrame,
 } from './v1/frame.js';
 export type { DataHeader, Frame } from './v1/frame.js';
-export { sshArgs, spawnTransport, sshTransport } from './v1/transport.js';
-export type { AgentTransport, SshTarget } from './v1/transport.js';
+export {
+  endpointFields,
+  endpointIdentity,
+  openTransport,
+  sshArgs,
+  spawnTransport,
+  sshTransport,
+} from './v1/transport.js';
+export type {
+  AgentTransport,
+  HostTransport,
+  OpenTransportOptions,
+  SshTarget,
+  SshTransport,
+} from './v1/transport.js';
 export { manifestDigest, scanWorkspace, sha256File } from './v1/workspace.js';
 export type { Entry, ScannedWorkspace } from './v1/workspace.js';

@@ -1,6 +1,7 @@
 /** Shared types and validation for detached Fleet jobs. */
 
 import crypto from 'node:crypto';
+import type { SshTransport } from '../v1/transport.js';
 
 export const SUPERVISOR_PROTOCOL = 2;
 export const JOB_RECORD_VERSION = 1;
@@ -36,6 +37,20 @@ export interface JobHost {
   readonly ssh: string;
   readonly port: number;
   readonly root: string;
+}
+
+/** Serialize a resolved host for the durable job record; the JSON shape never changes. */
+export function jobHostOf(host: {
+  readonly alias: string;
+  readonly transport: SshTransport;
+  readonly root: string;
+}): JobHost {
+  return { alias: host.alias, ssh: host.transport.ssh, port: host.transport.port, root: host.root };
+}
+
+/** Rebuild the live transport from a durable record. */
+export function transportOfJobHost(jobHost: JobHost): SshTransport {
+  return { kind: 'ssh', ssh: jobHost.ssh, port: jobHost.port };
 }
 
 export interface JobSupervisor {

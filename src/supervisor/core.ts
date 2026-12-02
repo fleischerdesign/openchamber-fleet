@@ -1,7 +1,7 @@
 /** The job state machine: claims requests, owns SSH handles, writes durable records. */
 
 import { AgentError } from '../v1/errors.js';
-import { connectSsh, startExecCommand, unpinManifest } from '../v1/operations.js';
+import { connectHost, startExecCommand, unpinManifest } from '../v1/operations.js';
 import type { AgentClient } from '../v1/client.js';
 import type { ExecHandle, ExecOptions, ExecProgress, ExecResult } from '../v1/operations.js';
 import { JobStore } from '../jobs/store.js';
@@ -10,10 +10,12 @@ import {
   MAX_ACTIVE_JOBS,
   isStartRequest,
   isTerminal,
+  transportOfJobHost,
   type JobHost,
   type JobRecord,
   type StartRequest,
 } from '../jobs/protocol.js';
+import { endpointIdentity } from '../v1/transport.js';
 
 export interface SupervisorExecutor {
   connect: (
@@ -54,7 +56,7 @@ interface RequeueState {
 }
 
 const defaultExecutor: SupervisorExecutor = {
-  connect: (host, options) => connectSsh(host, options),
+  connect: (host, options) => connectHost({ transport: transportOfJobHost(host), root: host.root }, options),
   start: startExecCommand,
 };
 
@@ -328,7 +330,7 @@ export class SupervisorCore {
   }
 
   private jobKey(record: Pick<JobRecord, 'host' | 'workspace'>): string {
-    return `${record.host.ssh}:${record.host.port}\0${record.workspace}`;
+    return `${endpointIdentity(transportOfJobHost(record.host))}\0${record.workspace}`;
   }
 
   /** `starting + active` for one host/workspace key. Scratch jobs never consume a replica slot. */

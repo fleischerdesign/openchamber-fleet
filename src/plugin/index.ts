@@ -17,7 +17,7 @@ import { AgentError } from '../v1/errors.js';
 import {
   transferSourceIdentity,
   transferTargetIdentity,
-  connectSsh,
+  connectHost,
   downloadFile,
   openWorkspaceReadOnly,
   execCommand,
@@ -29,6 +29,7 @@ import {
   uploadFile,
 } from '../v1/operations.js';
 import type { ExecProgress, SyncProgress, TransferProgress } from '../v1/operations.js';
+import { endpointFields, endpointIdentity } from '../v1/transport.js';
 import { BackgroundJobs } from './background.js';
 import type { PermissionInput, PluginContext, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
@@ -216,10 +217,10 @@ function progressReporter(context?: ToolContext): (update: Record<string, unknow
 async function withClient<T>(
   host: HostConfig,
   context: ToolContext | undefined,
-  run: (client: Awaited<ReturnType<typeof connectSsh>>) => Promise<T>,
+  run: (client: Awaited<ReturnType<typeof connectHost>>) => Promise<T>,
   options: { closeOnAbort?: boolean } = {},
 ): Promise<T> {
-  const client = await connectSsh(host, { agentPath: agentPath() });
+  const client = await connectHost(host, { agentPath: agentPath() });
   if (context?.signal?.aborted) {
     client.close();
     throw new AgentError('CANCELLED', 'operation cancelled');
@@ -661,8 +662,7 @@ export default {
             const descriptor = JSON.stringify({
               workspaceId: config.name,
               host: host.alias,
-              ssh: host.ssh,
-              port: host.port,
+              ...endpointFields(host.transport),
               root: host.root,
               mode,
               excludes,
@@ -681,7 +681,7 @@ export default {
             workspaceId: config.name,
             source: config.dir,
             root: host.root,
-            hostIdentity: `${host.ssh}:${host.port}`,
+            hostIdentity: endpointIdentity(host.transport),
             excludes,
             mode,
             owner: ownerOf(context),
@@ -740,8 +740,7 @@ export default {
           const descriptor = JSON.stringify({
             ...JSON.parse(exec.descriptor),
             workspaceId: config.name,
-            ssh: host.ssh,
-            port: host.port,
+            ...endpointFields(host.transport),
             root: host.root,
             target: selected,
           });
@@ -871,8 +870,7 @@ export default {
           const descriptor = JSON.stringify({
             ...JSON.parse(exec.descriptor),
             workspaceId: config.name,
-            ssh: host.ssh,
-            port: host.port,
+            ...endpointFields(host.transport),
             root: host.root,
             target: selected,
             sync: syncMode,
@@ -1129,7 +1127,8 @@ export default {
             destination: target,
             replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           }, [`${path.dirname(target)}/*`]);
-          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+          const endpoint = endpointFields(host.transport);
+          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
             workspace: workspaceLabel(config),
             target: selected,
             host: host.alias,
@@ -1219,7 +1218,8 @@ export default {
             source,
             destination: remotePath,
           });
-          await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${source}->${remotePath}`], {
+          const endpoint = endpointFields(host.transport);
+          await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${source}->${remotePath}`], {
             workspace: workspaceLabel(config),
             target: 'scratch',
             host: host.alias,
@@ -1315,7 +1315,8 @@ export default {
             destination,
             replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           }, [`${path.dirname(destination)}/*`]);
-          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${host.ssh}:${host.port}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+          const endpoint = endpointFields(host.transport);
+          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
             workspace: workspaceLabel(config),
             target: selected,
             host: host.alias,
@@ -1443,8 +1444,7 @@ export default {
           const descriptor = JSON.stringify({
             workspaceId: config.name,
             host: host.alias,
-            ssh: host.ssh,
-            port: host.port,
+            ...endpointFields(host.transport),
             root: host.root,
             mode,
           });
@@ -1523,8 +1523,7 @@ export default {
           const descriptor = JSON.stringify({
             workspaceId: config.name,
             host: host.alias,
-            ssh: host.ssh,
-            port: host.port,
+            ...endpointFields(host.transport),
             root: host.root,
             dryRun,
             minAgeMs: minAgeMs ?? null,

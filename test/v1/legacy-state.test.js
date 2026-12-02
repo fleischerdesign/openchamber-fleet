@@ -68,7 +68,7 @@ function workspaceConfig(name, dir) {
 }
 
 function hostFor(root) {
-  return { alias: 'local', ssh: 'local', port: 0, root };
+  return { alias: 'local', transport: { kind: 'ssh', ssh: 'local', port: 0 }, root };
 }
 
 function stateOf(workspaceId) {

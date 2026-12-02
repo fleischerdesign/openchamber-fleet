@@ -43,7 +43,7 @@ function workspaceConfig(name, dir) {
 }
 
 function hostFor(root) {
-  return { alias: 'local', ssh: 'local', port: 0, root };
+  return { alias: 'local', transport: { kind: 'ssh', ssh: 'local', port: 0 }, root };
 }
 
 describe('invariant core controller', { skip: !available && `agent binary not built at ${binary}` }, () => {
