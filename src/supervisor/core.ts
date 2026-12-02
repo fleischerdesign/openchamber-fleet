@@ -1,4 +1,4 @@
-/** The job state machine: claims requests, owns SSH handles, writes durable records. */
+/** The job state machine: claims requests, owns transport handles, writes durable records. */
 
 import { AgentError } from '../v1/errors.js';
 import { connectHost, startExecCommand, unpinManifest } from '../v1/operations.js';

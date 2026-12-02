@@ -134,7 +134,7 @@ re-notified once after a plugin restart.
 
 When the OpenChamber extension service is available, background jobs run in a **detached local
 supervisor**, not in the OpenCode plugin runtime. The service launches it with the app runtime; it
-owns the SSH connection and writes atomic records under `~/.local/state/openchamber-fleet`. An
+owns the transport connection and writes atomic records under `~/.local/state/openchamber-fleet`. An
 OpenCode runtime restart or plugin reload therefore leaves the job running, and the next plugin
 instance resumes the session when it finishes. The supervisor holds no listener and needs no new
 credential. On an OpenChamber service stop or machine reboot it is gone, and the job is reported as

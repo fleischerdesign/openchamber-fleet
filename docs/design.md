@@ -298,7 +298,7 @@ at handshake; there is no fallback to `workspace.lease`.
 
 The OpenCode plugin's background jobs can outlive an OpenCode runtime restart without turning Fleet
 into a remote daemon. The extension service launches a local supervisor with the app runtime; the
-supervisor owns the SSH connection and writes atomic job records under
+supervisor owns the transport connection and writes atomic job records under
 `~/.local/state/openchamber-fleet`. The plugin writes start/cancel requests and reads records through
 the same directory. There is no listener and no new credential.
 

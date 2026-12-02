@@ -83,9 +83,10 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   environment.
 - The `fleet.run` / `fleet.exec` / `shell` approvals are evaluated before the request is written.
   The supervisor executes only that approved argv; it is not a second policy engine.
-- Plan tokens and supervisor admission bind the endpoint identity (`ssh:port`). Endpoint-bound
-  approvals always carry the endpoint and never identify a machine by the alias alone; where the
-  pattern includes the alias, it is an additional discriminator.
+- Plan tokens and supervisor admission bind the endpoint identity (`ssh:port` or
+  `iroh:<nodeId>`). Endpoint-bound approvals always carry the endpoint and never identify a
+  machine by the alias alone; where the pattern includes the alias, it is an additional
+  discriminator.
 - A supervisor of another version is drained, not killed: it stops claiming new requests, finishes
   accepted work and exits; the successor starts afterwards. During drain it is alive but not
   advertised for new jobs, so the plugin falls back instead of spooling into a closed window. An older supervisor without drain
@@ -100,7 +101,7 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   not honest computation.
 - The canonical tree crosses the wire under SSH's transport encryption only; it is not encrypted at
   rest on the node.
-- Commands run with the SSH user's full privileges. Use a dedicated user if that matters.
+- Commands run with the remote user's full privileges. Use a dedicated user if that matters.
 - Secrets inside the workspace are replicated. Exclude them or keep them out of the tree.
 - OpenCode permissions are policy checks, not a sandbox. `fleet_exec` evaluates a host/cwd/env-key
   descriptor under `fleet.exec` and the exact argv under `shell`; execution-sensitive environment

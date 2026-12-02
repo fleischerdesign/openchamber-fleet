@@ -435,7 +435,7 @@ export interface SyncOptions {
   readonly unmanaged?: boolean;
   /** Token returned by a plan; an apply refuses to use a different desired state. */
   readonly planToken?: string;
-  /** Endpoint identity (`ssh:port`); binds a plan token to the machine, never to the alias. */
+  /** Endpoint identity (`ssh:port` or `iroh:<nodeId>`); binds a plan token to the machine, never to the alias. */
   readonly hostIdentity?: string;
   /** Pool policy for a self-owned claim; a supplied claim already carries one. */
   readonly maxReplicas?: number;

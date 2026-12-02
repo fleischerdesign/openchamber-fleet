@@ -44,7 +44,7 @@ without becoming a sync target. The operations are independent: `workspace` cove
 workspace execution; `scratch` covers scratch execution/status; `transfer` covers upload and
 download. A host that may only receive files therefore needs `transfer`, while a scratch-only host
 needs `scratch` and, for uploads, `transfer`. It is not a sandbox — an allowed `exec` still runs with
-the SSH user's full rights. Omitting `allow` keeps the compatibility default of every operation; an
+the remote user's full rights. Omitting `allow` keeps the compatibility default of every operation; an
 explicit empty array denies every operation.
 
 The registry must define at least one host. Unknown keys are an error. File mode is `0600`.
@@ -383,5 +383,7 @@ and any path with fewer than two segments, because commit deletes paths.
 
 ## Agent path
 
-`FLEET_AGENT_PATH` (default `fleet-agent`) or `--agent-path` names the binary on the node. It must
-be found in the SSH user's `PATH` or given as an absolute path without spaces.
+`FLEET_AGENT_PATH` (default `fleet-agent`) or `--agent-path` names the binary on an SSH node. It must
+be found in the SSH user's `PATH` or given as an absolute path without spaces. An iroh connector
+fixes the agent argv and environment itself; the controller does not choose the agent path for an
+iroh host.
