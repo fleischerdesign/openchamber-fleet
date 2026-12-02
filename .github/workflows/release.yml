@@ -93,7 +93,9 @@ jobs:
             cross: true
             bins: "fleet-connector fleet-iroh"
           - target: aarch64-apple-darwin
-            os: macos-14
+            # macos-14 was retired on 2026-11-02; jobs on that label are
+            # cancelled before a runner is assigned. macos-15 is the arm64 successor.
+            os: macos-15
             cross: false
             bins: "fleet-iroh"
     runs-on: ${{ matrix.os }}
