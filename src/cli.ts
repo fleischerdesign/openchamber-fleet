@@ -23,7 +23,7 @@ import { processOwner } from './v1/claim.js';
 import type { RunSyncMode } from './run.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
-import { endpointIdentity } from './v1/transport.js';
+import { connectionOptionsFor, endpointIdentity } from './v1/transport.js';
 import {
   connectSsh,
   downloadFile,
@@ -48,6 +48,7 @@ interface Parsed {
 }
 
 const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes']);
+const REPEATABLE_FLAGS = new Set(['addr']);
 
 export async function main(argv: readonly string[]): Promise<void> {
   try {
@@ -121,6 +122,17 @@ function parse(argv: readonly string[]): Parsed {
     const equals = token.indexOf('=');
     const name = (equals === -1 ? token.slice(2) : token.slice(2, equals)) as string;
     const inline = equals === -1 ? undefined : token.slice(equals + 1);
+    if (REPEATABLE_FLAGS.has(name)) {
+      const value = inline ?? argv[index + 1];
+      if (value === undefined || value.length === 0 || (inline === undefined && value.startsWith('--'))) {
+        throw new FleetError('usage', `--${name} needs a value`);
+      }
+      if (inline === undefined) index += 1;
+      const previous = flags.get(name);
+      // These values are comma-free (ip:port literals), so the list can stay a flat flag.
+      flags.set(name, typeof previous === 'string' ? `${previous},${value}` : value);
+      continue;
+    }
     if (seen.has(name)) throw new FleetError('usage', `--${name} is given more than once`);
     seen.add(name);
     if (inline !== undefined) {
@@ -215,6 +227,10 @@ function agentPath(flags: Map<string, string | boolean>): string {
   return String(value);
 }
 
+function connectOptions(host: HostConfig, flags: Map<string, string | boolean>) {
+  return connectionOptionsFor(host.transport, agentPath(flags));
+}
+
 function tagsOf(flags: Map<string, string | boolean>): string[] {
   const value = flags.get('tag');
   if (typeof value !== 'string') return [];
@@ -224,8 +240,21 @@ function tagsOf(flags: Map<string, string | boolean>): string[] {
 function cmdInit(parsed: Parsed): void {
   const host = parsed.flags.get('host');
   const ssh = parsed.flags.get('ssh');
-  if (typeof host !== 'string' || typeof ssh !== 'string') {
-    throw new FleetError('usage', 'init needs --host <alias> and --ssh <user@host>');
+  const node = parsed.flags.get('node');
+  if (typeof host !== 'string' || host.length === 0) {
+    throw new FleetError('usage', 'init needs --host <alias>');
+  }
+  if (ssh !== undefined && node !== undefined) {
+    throw new FleetError('usage', 'init accepts either --ssh or --node, not both');
+  }
+  if (ssh === undefined && node === undefined) {
+    throw new FleetError('usage', 'init needs --host <alias> and --ssh <user@host> or --node <hex64>');
+  }
+  if (ssh !== undefined && typeof ssh !== 'string') {
+    throw new FleetError('usage', '--ssh needs a user@host value');
+  }
+  if (node !== undefined && typeof node !== 'string') {
+    throw new FleetError('usage', '--node needs a 64-character hex endpoint id');
   }
   const configDir = parsed.flags.get('config-dir');
   const portValue = parsed.flags.get('port');
@@ -235,9 +264,28 @@ function cmdInit(parsed: Parsed): void {
   if (scopeValue !== undefined && scopeValue !== 'name' && scopeValue !== 'checkout') {
     throw new FleetError('usage', '--scope must be name or checkout');
   }
+  const relayValue = parsed.flags.get('relay');
+  if (node !== undefined && portValue !== undefined) {
+    throw new FleetError('usage', '--port is only valid with --ssh; an iroh endpoint uses QUIC');
+  }
+  if (node === undefined && relayValue !== undefined) {
+    throw new FleetError('usage', '--relay needs --node');
+  }
+  if (relayValue !== undefined && typeof relayValue !== 'string') {
+    throw new FleetError('usage', '--relay needs n0, disabled or an http(s) URL');
+  }
+  const addrs = typeof parsed.flags.get('addr') === 'string'
+    ? String(parsed.flags.get('addr')).split(',')
+    : [];
+  if (node === undefined && addrs.length > 0) {
+    throw new FleetError('usage', '--addr needs --node');
+  }
   const tags = tagsOf(parsed.flags);
 
   if (flagSet(parsed.flags, 'workspace-file')) {
+    if (typeof ssh !== 'string') {
+      throw new FleetError('usage', '--workspace-file is the legacy SSH-only form; it needs --ssh');
+    }
     const file = path.join(configPaths(process.cwd()).workspaceRoot, 'fleet.json');
     if (fs.existsSync(file) && !flagSet(parsed.flags, 'force')) {
       throw new FleetError('config-invalid', 'fleet.json already exists', { hint: 'pass --force to replace it' });
@@ -255,7 +303,10 @@ function cmdInit(parsed: Parsed): void {
 
   const documents = initProjectConfig(process.cwd(), {
     alias: host,
-    ssh,
+    ...(typeof ssh === 'string' ? { ssh } : {}),
+    ...(node !== undefined ? { node } : {}),
+    ...(typeof relayValue === 'string' ? { relay: relayValue } : {}),
+    ...(addrs.length > 0 ? { addrs } : {}),
     ...(typeof portValue === 'string' ? { port: Number(portValue) } : {}),
     ...(typeof root === 'string' ? { root } : {}),
     ...(typeof name === 'string' ? { name } : {}),
@@ -276,7 +327,7 @@ async function cmdDoctor(parsed: Parsed): Promise<void> {
   for (const name of aliases) {
     const host = config.hosts[name];
     if (!host) throw new FleetError('usage', `unknown host ${name}`);
-    const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+    const client = await connectSsh(host, connectOptions(host, parsed.flags));
     try {
       const info = (await client.request('doctor', {})) as Record<string, unknown>;
       const agent = info.agent as { version?: string } | undefined;
@@ -290,7 +341,7 @@ async function cmdDoctor(parsed: Parsed): Promise<void> {
 async function cmdStatus(parsed: Parsed): Promise<void> {
   const config = executionConfigOf(parsed.flags);
   const host = hostOf(config, parsed.flags, flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const info = await status(client, config.name, host.root);
     let pool = null;
@@ -348,7 +399,7 @@ async function cmdGc(parsed: Parsed): Promise<void> {
   }
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await storeGc(client, {
       workspaceId: config.name,
@@ -371,7 +422,7 @@ async function cmdRecover(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'workspace');
   const acceptRoot = acceptRootDigestOf(parsed.flags);
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     let result;
     try {
@@ -468,7 +519,7 @@ async function cmdSync(parsed: Parsed): Promise<void> {
       're-accept the root first, then plan and apply; --accept-root cannot be combined with --plan or --plan-token',
     );
   }
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await syncWorkspace(client, {
       workspaceId: config.name,
@@ -613,7 +664,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
   const additions = flagSet(parsed.flags, 'scratch')
     ? []
     : excludesOf(config, parsed.flags).filter((pattern) => !config.excludes.includes(pattern));
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = flagSet(parsed.flags, 'scratch')
       ? await execCommand(client, {
@@ -702,7 +753,7 @@ async function cmdExec(parsed: Parsed): Promise<void> {
   const env = envOf(parsed.flags);
   const timeoutMs = timeoutMsOf(parsed.flags);
   const cwd = typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined;
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await execCommand(client, {
       workspaceId: config.name,
@@ -742,7 +793,7 @@ async function cmdFetch(parsed: Parsed): Promise<void> {
   const artifact = parsed.rest[0] ?? parsed.positional[0];
   if (!artifact) throw new FleetError('usage', 'fetch needs an artifact path');
   const replicaId = replicaIdOf(parsed.flags);
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await downloadFile(client, {
       workspaceId: config.name,
@@ -773,7 +824,7 @@ async function cmdUpload(parsed: Parsed): Promise<void> {
     ...(typeof configDir === 'string' ? { configDir } : {}),
   });
   const host = hostOf(config, parsed.flags, 'transfer');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await uploadFile(client, {
       workspaceId: config.name,
@@ -798,7 +849,7 @@ async function cmdDownload(parsed: Parsed): Promise<void> {
   const replicaId = replicaIdOf(parsed.flags);
   const config = executionConfigOf(parsed.flags);
   const host = hostOf(config, parsed.flags, 'transfer');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await downloadFile(client, {
       workspaceId: config.name,
@@ -837,7 +888,7 @@ async function cmdWorkspacesList(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags, true);
   const host = hostOf(config, parsed.flags, 'workspace');
   const sizes = flagSet(parsed.flags, 'sizes');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = await listWorkspaces(client, { sizes });
     if (flagSet(parsed.flags, 'json')) {
@@ -883,7 +934,7 @@ async function cmdWorkspacesRemove(parsed: Parsed): Promise<void> {
   }
   const config = configOf(parsed.flags, true);
   const host = hostOf(config, parsed.flags, 'workspace');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const listed = await listWorkspaces(client);
     const target = listed.workspaces.find((entry) => entry.workspaceId === id);
@@ -943,7 +994,7 @@ async function cmdWorkspacesEvict(parsed: Parsed): Promise<void> {
   }
   const config = configOf(parsed.flags, true);
   const host = hostOf(config, parsed.flags, 'workspace');
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const listed = await listWorkspaces(client);
     const target = listed.workspaces.find((entry) => entry.workspaceId === id);
@@ -1016,7 +1067,7 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
   const host = hostOf(config, parsed.flags, 'workspace');
   const excludes = excludesOf(config, parsed.flags);
   const replica = replicaIdOf(parsed.flags);
-  const client = await connectSsh(host, { agentPath: agentPath(parsed.flags) });
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const plan = await syncWorkspace(client, {
       workspaceId: config.name,
@@ -1087,6 +1138,8 @@ function printHelp(): void {
     '',
     'usage:',
     '  fleet init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--tag a,b] [--force]',
+    '  fleet init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
+    '             [--root PATH] [--name NAME] [--tag a,b] [--force]',
     '               writes $XDG_CONFIG_HOME/openchamber-fleet/ (use --workspace-file for legacy fleet.json)',
     '  fleet default [<project-dir>] [--clear] [--json]',
     '               set/show the workspace used by projectless chats',

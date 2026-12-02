@@ -4,6 +4,7 @@ import { readHealthySupervisor, readLiveSupervisor } from '../jobs/health.js';
 import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
 import { DEFAULT_POLL_MS, RECONCILE_GRACE_MS, SUPERVISOR_PROTOCOL, isTerminal, jobHostOf, jobKey, newJobId, } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
+import { requestTransportFields } from './jobs.js';
 import { isStoredJob, markNotified, notificationID, notifyJob, storageKey } from './notify.js';
 function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -94,9 +95,9 @@ export class SupervisedJobRegistry {
             ...(input.syncPolicy === undefined ? {} : { syncPolicy: input.syncPolicy }),
             ...(input.pinId === undefined ? {} : { pinId: input.pinId }),
             ...(input.pinExpiresAt === undefined ? {} : { pinExpiresAt: input.pinExpiresAt }),
-            agentPath: input.agentPath,
-            ...(process.env.FLEET_SSH_PATH ? { sshPath: process.env.FLEET_SSH_PATH } : {}),
-            ...(Object.keys(sshEnv).length === 0 ? {} : { sshEnv }),
+            ...requestTransportFields(input),
+            ...(input.host.transport.kind === 'ssh' && process.env.FLEET_SSH_PATH ? { sshPath: process.env.FLEET_SSH_PATH } : {}),
+            ...(input.host.transport.kind === 'ssh' && Object.keys(sshEnv).length !== 0 ? { sshEnv } : {}),
             requestedAt,
         };
         try {

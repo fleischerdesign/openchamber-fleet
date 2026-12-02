@@ -22,7 +22,7 @@ import {
 } from '../../../src/jobs/paths.js';
 import { poolSummary, replicaState } from '../../../src/status.js';
 import { AgentError } from '../../../src/v1/errors.js';
-import { endpointIdentity } from '../../../src/v1/transport.js';
+import { endpointIdentity, connectionOptionsFor } from '../../../src/v1/transport.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
 import {
   connectSsh,
@@ -196,7 +196,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
   }
   const results = await Promise.allSettled(aliases.map(async (alias) => {
     const host = config.hosts[alias]!;
-    const client = await connectSsh(host, { agentPath: agentPath() });
+    const client = await connectSsh(host, connectionOptionsFor(host.transport, agentPath()));
     try {
       const info = await status(client, config.name, host.root);
       let pool = null;
@@ -337,7 +337,7 @@ const server = http.createServer(async (request, response) => {
     const host = hostOf(config, body, 'workspace');
 
     if (url.pathname === '/status') {
-      const client = await connectSsh(host, { agentPath: agentPath() });
+      const client = await connectSsh(host, connectionOptionsFor(host.transport, agentPath()));
       try {
         const info = await status(client, config.name, host.root);
         cache.delete(directory);
@@ -348,7 +348,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname === '/plan') {
       const excludes = [...new Set([...config.excludes, ...(Array.isArray(body.excludes) ? body.excludes.map(String) : [])])];
-      const client = await connectSsh(host, { agentPath: agentPath() });
+      const client = await connectSsh(host, connectionOptionsFor(host.transport, agentPath()));
       try {
         const result = await syncWorkspace(client, {
           workspaceId: config.name,
@@ -378,7 +378,7 @@ const server = http.createServer(async (request, response) => {
       }
     }
     if (url.pathname === '/recovery') {
-      const client = await connectSsh(host, { agentPath: agentPath() });
+      const client = await connectSsh(host, connectionOptionsFor(host.transport, agentPath()));
       try {
         const result = await inspectRecovery(client, config.name, host.root);
         return reply(response, 200, { ok: true, result: { workspace: workspaceLabel(config), host: host.alias, ...result } });

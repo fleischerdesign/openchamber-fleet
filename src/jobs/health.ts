@@ -5,6 +5,7 @@ import type { JobStore } from './store.js';
 import {
   HEARTBEAT_STALE_MS,
   SUPERVISOR_PROTOCOL,
+  SUPERVISOR_PROTOCOLS,
   type SupervisorDiscovery,
   type SupervisorLock,
 } from './protocol.js';
@@ -30,9 +31,9 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-/** Any live supervisor, including protocol 1, which this build must coexist with. */
+/** Any live supervisor this build recognises (protocols 1, 2 or 3). */
 export function supervisorAlive(record: SupervisorDiscovery | null, now = Date.now()): record is SupervisorDiscovery {
-  if (!record || (record.protocol !== 1 && record.protocol !== SUPERVISOR_PROTOCOL)) return false;
+  if (!record || !SUPERVISOR_PROTOCOLS.has(record.protocol)) return false;
   if (!sameBoot(record.bootTime, currentBootTime(now))) return false;
   if (record.updatedAt > now + CLOCK_SKEW_MS) return false;
   if (now - record.updatedAt > HEARTBEAT_STALE_MS) return false;
@@ -70,7 +71,7 @@ export function supervisorVersionDecision(
 
 /** A lock without discovery is a supervisor that is still starting; do not spawn a second. */
 export function lockActive(lock: SupervisorLock | null, now = Date.now()): lock is SupervisorLock {
-  if (!lock || (lock.protocol !== 1 && lock.protocol !== SUPERVISOR_PROTOCOL)) return false;
+  if (!lock || !SUPERVISOR_PROTOCOLS.has(lock.protocol)) return false;
   if (!sameBoot(lock.bootTime, currentBootTime(now))) return false;
   return pidAlive(lock.pid);
 }

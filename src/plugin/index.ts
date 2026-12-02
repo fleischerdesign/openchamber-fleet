@@ -29,7 +29,7 @@ import {
   uploadFile,
 } from '../v1/operations.js';
 import type { ExecProgress, SyncProgress, TransferProgress } from '../v1/operations.js';
-import { endpointFields, endpointIdentity } from '../v1/transport.js';
+import { endpointFields, endpointIdentity, connectionOptionsFor } from '../v1/transport.js';
 import { BackgroundJobs } from './background.js';
 import type { PermissionInput, PluginContext, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
@@ -220,7 +220,7 @@ async function withClient<T>(
   run: (client: Awaited<ReturnType<typeof connectHost>>) => Promise<T>,
   options: { closeOnAbort?: boolean } = {},
 ): Promise<T> {
-  const client = await connectHost(host, { agentPath: agentPath() });
+  const client = await connectHost(host, connectionOptionsFor(host.transport, agentPath()));
   if (context?.signal?.aborted) {
     client.close();
     throw new AgentError('CANCELLED', 'operation cancelled');
@@ -760,7 +760,7 @@ export default {
               owner: ownerOf(context),
               ...hostPolicy(host),
               startupSignal: context?.signal,
-              agentPath: agentPath(),
+              ...connectionOptionsFor(host.transport, agentPath()),
             });
             return jsonResult(backgroundExecOutput(config, host, exec.argv, record), {
               host: host.alias,
@@ -933,7 +933,7 @@ export default {
               ...hostPolicy(host),
               target: selected,
               startupSignal: context?.signal,
-              agentPath: agentPath(),
+              ...connectionOptionsFor(host.transport, agentPath()),
             });
             return jsonResult(runOutput(
               config,
@@ -1127,8 +1127,8 @@ export default {
             destination: target,
             replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           }, [`${path.dirname(target)}/*`]);
-          const endpoint = endpointFields(host.transport);
-          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+          const endpoint = endpointIdentity(host.transport);
+          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint}:${host.root}:${artifact}->${target}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
             workspace: workspaceLabel(config),
             target: selected,
             host: host.alias,
@@ -1218,8 +1218,8 @@ export default {
             source,
             destination: remotePath,
           });
-          const endpoint = endpointFields(host.transport);
-          await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${source}->${remotePath}`], {
+          const endpoint = endpointIdentity(host.transport);
+          await assertPermission(ctx, context, 'fleet.upload', [`${host.alias}@${endpoint}:${host.root}:${source}->${remotePath}`], {
             workspace: workspaceLabel(config),
             target: 'scratch',
             host: host.alias,
@@ -1315,8 +1315,8 @@ export default {
             destination,
             replicaId: typeof input.replicaId === 'number' ? input.replicaId : null,
           }, [`${path.dirname(destination)}/*`]);
-          const endpoint = endpointFields(host.transport);
-          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint.ssh}:${endpoint.port}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
+          const endpoint = endpointIdentity(host.transport);
+          await assertPermission(ctx, context, 'fleet.download', [`${host.alias}@${endpoint}:${host.root}:${remotePath}->${destination}:replica:${typeof input.replicaId === 'number' ? input.replicaId : 'auto'}`], {
             workspace: workspaceLabel(config),
             target: selected,
             host: host.alias,

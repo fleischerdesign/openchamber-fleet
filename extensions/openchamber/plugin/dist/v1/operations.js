@@ -27,9 +27,11 @@ const REQUIRED_CAPABILITIES = [
 ];
 export async function connectHost(host, options = {}) {
     return AgentClient.connect(openTransport(host.transport, {
-        agentPath: options.agentPath ?? 'fleet-agent',
+        ...(host.transport.kind === 'ssh' ? { agentPath: options.agentPath ?? 'fleet-agent' } : {}),
         ...(options.env === undefined ? {} : { env: options.env }),
         ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
+        ...(options.helperPath === undefined ? {} : { helperPath: options.helperPath }),
+        ...(options.keyPath === undefined ? {} : { keyPath: options.keyPath }),
     }), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
 /** The SSH adapter kept as a public alias; the seam itself is `connectHost`. */

@@ -29,8 +29,9 @@ root. Nothing is written to the repository.
 | Key | Type | Meaning |
 |---|---|---|
 | `version` | `1` | configuration format |
-| `hosts.<alias>.ssh` | `user@host` | required |
-| `hosts.<alias>.port` | integer | default 22 |
+| `hosts.<alias>.ssh` | `user@host` | required for an SSH entry; absent when `transport` is used |
+| `hosts.<alias>.port` | integer | SSH only; default 22 |
+| `hosts.<alias>.transport` | object | iroh endpoint; mutually exclusive with `ssh`/`port`, see below |
 | `hosts.<alias>.tags` | string[] | optional capabilities such as `linux`, `gpu`, `large`; lowercase identifiers, at most 20 |
 | `hosts.<alias>.allow` | string[] | optional operations: `workspace`, `scratch`, `transfer`; omitted means all, an explicit empty array denies all |
 | `hosts.<alias>.maxReplicas` | integer | optional pool size, 1–16, default 4; a larger value is a configuration error, never clamped |
@@ -43,7 +44,7 @@ without becoming a sync target. The operations are independent: `workspace` cove
 workspace execution; `scratch` covers scratch execution/status; `transfer` covers upload and
 download. A host that may only receive files therefore needs `transfer`, while a scratch-only host
 needs `scratch` and, for uploads, `transfer`. It is not a sandbox — an allowed `exec` still runs with
-the SSH user's full rights. Omitting `allow` keeps the compatibility default of every operation; an
+the remote user's full rights. Omitting `allow` keeps the compatibility default of every operation; an
 explicit empty array denies every operation.
 
 The registry must define at least one host. Unknown keys are an error. File mode is `0600`.
@@ -59,6 +60,64 @@ connection ends in EOF and records the release normally. Replicas above a lowere
 by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a later
 sweep. Reusing an existing registry
 alias in a legacy file keeps the registry's policy unless the legacy entry names its own value.
+
+### iroh endpoints
+
+A host can use the iroh QUIC transport instead of SSH. The entry carries a `transport` object and
+must not also carry `ssh` or `port`; a mixed entry is a configuration error.
+
+```json
+{
+  "version": 1,
+  "hosts": {
+    "edge": {
+      "transport": {
+        "kind": "iroh",
+        "nodeId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "relay": "https://relay.example/",
+        "addrs": ["203.0.113.7:41641", "[2001:db8::7]:41641"]
+      },
+      "tags": ["linux"],
+      "allow": ["workspace", "transfer"],
+      "maxReplicas": 4,
+      "replicaIdleHours": 168
+    },
+    "direct": {
+      "transport": {
+        "kind": "iroh",
+        "nodeId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "relay": "disabled",
+        "addrs": ["203.0.113.7:41641"]
+      }
+    }
+  }
+}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `hosts.<alias>.transport.kind` | `"iroh"` | required when `ssh` is absent; the only other kind is the SSH shorthand |
+| `hosts.<alias>.transport.nodeId` | 64 hex characters | required endpoint id; input is lowercased, anything else is rejected |
+| `hosts.<alias>.transport.relay` | `n0` \| `disabled` \| http(s) URL | optional; default `n0`. `disabled` means no relay and no discovery, direct UDP only |
+| `hosts.<alias>.transport.addrs` | string[] | optional direct UDP hints, `ip:port` with IPv4 or bracketed IPv6 |
+
+`nodeId` is the endpoint identity: plan tokens, supervisor admission and endpoint-bound approvals
+use `iroh:<nodeId>`. `relay` and `addrs` are routing hints only; changing them never invalidates a
+plan token or an admission key. The legacy `fleet.json` remains SSH-only and rejects a `transport`
+entry. A host that changes between SSH and iroh is a different target and needs `fleet init --force`.
+
+The controller runs a per-session `fleet-iroh` helper that bridges one QUIC stream to the agent's
+stdio. Resolve it from `FLEET_IROH_BIN` (a relative value is resolved against the working
+directory), otherwise from `fleet-iroh` on `PATH`; there is no SSH fallback. The controller key is
+`FLEET_IROH_KEY`, otherwise `<FLEET_STATE_DIR or ~/.local/state/openchamber-fleet>/iroh.key`.
+
+```bash
+fleet init --host edge --node 0123…cdef --relay disabled --addr 203.0.113.7:41641
+fleet init --host edge --node 0123…cdef --tag linux --root /srv/fleet
+```
+
+`fleet init` accepts either `--ssh`/`--port` or `--node`/`--relay`/`--addr`, never both. `--addr`
+may be repeated; `--workspace-file` remains the legacy SSH-only form.
 
 ## Project configuration
 
@@ -324,5 +383,7 @@ and any path with fewer than two segments, because commit deletes paths.
 
 ## Agent path
 
-`FLEET_AGENT_PATH` (default `fleet-agent`) or `--agent-path` names the binary on the node. It must
-be found in the SSH user's `PATH` or given as an absolute path without spaces.
+`FLEET_AGENT_PATH` (default `fleet-agent`) or `--agent-path` names the binary on an SSH node. It must
+be found in the SSH user's `PATH` or given as an absolute path without spaces. An iroh connector
+fixes the agent argv and environment itself; the controller does not choose the agent path for an
+iroh host.

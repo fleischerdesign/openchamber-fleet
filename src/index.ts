@@ -106,8 +106,16 @@ export {
 } from './v1/frame.js';
 export type { DataHeader, Frame } from './v1/frame.js';
 export {
+  IROH_CONNECT_TIMEOUT_MS,
+  IROH_DEFAULT_RELAY,
+  connectionOptionsFor,
   endpointFields,
   endpointIdentity,
+  irohArgs,
+  irohHelperPath,
+  irohKeyPath,
+  irohTransport,
+  irohTransportPaths,
   openTransport,
   sshArgs,
   spawnTransport,
@@ -116,6 +124,7 @@ export {
 export type {
   AgentTransport,
   HostTransport,
+  IrohTransport,
   OpenTransportOptions,
   SshTarget,
   SshTransport,

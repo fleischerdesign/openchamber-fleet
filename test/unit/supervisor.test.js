@@ -8,6 +8,7 @@ import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { AgentError } from '../../dist/v1/errors.js';
 import { acquireLock } from '../../dist/supervisor/main.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
+import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';
 
 const roots = [];
 after(() => {
@@ -744,13 +745,13 @@ describe('supervisor protocol coexistence', () => {
     };
   }
 
-  test('a dead protocol-1 lock is cleared and replaced by protocol 2', () => {
+  test('a dead protocol-1 lock is cleared and replaced by the current protocol', () => {
     const store = new JobStore(root());
     store.ensure();
     const old = lock(1, 2_147_483_647);
     assert.equal(store.createLock(old), true);
-    assert.equal(acquireLock(store, lock(2, process.pid), Date.now()), true);
-    assert.equal(store.readLock().protocol, 2);
+    assert.equal(acquireLock(store, lock(SUPERVISOR_PROTOCOL, process.pid), Date.now()), true);
+    assert.equal(store.readLock().protocol, SUPERVISOR_PROTOCOL);
   });
 
   test('a live protocol-1 lock is left in place', () => {
@@ -758,7 +759,7 @@ describe('supervisor protocol coexistence', () => {
     store.ensure();
     const old = lock(1, process.pid);
     assert.equal(store.createLock(old), true);
-    assert.equal(acquireLock(store, lock(2, process.pid), Date.now()), false);
+    assert.equal(acquireLock(store, lock(SUPERVISOR_PROTOCOL, process.pid), Date.now()), false);
     assert.equal(store.readLock().protocol, 1);
   });
 });

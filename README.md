@@ -134,7 +134,7 @@ re-notified once after a plugin restart.
 
 When the OpenChamber extension service is available, background jobs run in a **detached local
 supervisor**, not in the OpenCode plugin runtime. The service launches it with the app runtime; it
-owns the SSH connection and writes atomic records under `~/.local/state/openchamber-fleet`. An
+owns the transport connection and writes atomic records under `~/.local/state/openchamber-fleet`. An
 OpenCode runtime restart or plugin reload therefore leaves the job running, and the next plugin
 instance resumes the session when it finishes. The supervisor holds no listener and needs no new
 credential. On an OpenChamber service stop or machine reboot it is gone, and the job is reported as
@@ -162,7 +162,9 @@ The directory is `0700`, the files are `0600`. A runtime pointer in the OS temp 
 plugin find the service's state root even if `HOME` differs. `FLEET_STATE_DIR` overrides the root for
 tests and advanced setups, and `FLEET_SUPERVISOR=off` keeps jobs runtime-bound. The supervisor stays
 resident while the extension service is alive; it exits after the service heartbeat has been gone
-for 90 seconds and no job is active.
+for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.14, remove
+`supervisor.lock` from the state root by hand: 0.14 cannot read a protocol-3 lock and cannot clear
+it itself.
 
 Permissions follow OpenCode rules: `fleet_run` evaluates the combined sync-and-run descriptor under
 `fleet.run` and the exact command under `shell`; raw `fleet_exec` uses `fleet.exec` and `shell`.

@@ -48,13 +48,15 @@ not compatibility.
 | Baseline recovery, store completion, adopt and old state-data load | CTL-22 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
 | Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/v1/pin-lifecycle.test.js`, `agent/src/session.rs` |
 | Scratch state migration and CLI scratch fetch | CTL-24 | `test/v1/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
-| Supervisor protocol-1 lock/discovery coexistence | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js` |
+| Supervisor protocol-1/2 lock/discovery coexistence with protocol 3 | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
 | Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
 | Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/v1/pool.test.js` |
 | Never snapshot materialization and ghost deletion | CTL-29 | `test/v1/pin-lifecycle.test.js` |
 | Stale-baseline content hashing | CTL-30 | `test/v1/legacy-state.test.js`, `agent/src/stat.rs` |
-| Protocol-1 drain handover | CTL-31 | `test/unit/supervised.test.js` |
+| Protocol-1/2 drain handover while protocol 3 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| iroh host configuration, endpoint identity and helper argv | CTL-50 | `test/unit/iroh-transport.test.js` |
+| iroh durable records, StartRequest shape and stub E2E | CTL-51 | `test/unit/iroh-transport.test.js` |
 | Running job actual replica and output schemas | CTL-32 | `test/v1/pool.test.js`, `test/unit/plugin.test.js` |
 | Old-agent explicit replica, unpin logging, lowered-cap visibility, read guarantees | CTL-33 | `test/v1/pool.test.js`, `test/unit/background.test.js`, `agent/src/pool.rs` |
 | Commit hashing without a baseline, corrupt stat rebuild, corrupt authoritative files | CTL-34 | `test/v1/legacy-state.test.js`, `agent/src/sync.rs` |

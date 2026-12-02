@@ -1,9 +1,13 @@
 /** Shared types and validation for detached Fleet jobs. */
 
 import crypto from 'node:crypto';
-import type { SshTransport } from '../v1/transport.js';
+import path from 'node:path';
+import { isIrohAddr, isIrohRelay } from '../v1/transport.js';
+import type { HostTransport, IrohTransport } from '../v1/transport.js';
 
-export const SUPERVISOR_PROTOCOL = 2;
+export const SUPERVISOR_PROTOCOL = 3;
+/** Protocol versions this build can recognise and coexist with; only 3 accepts new work. */
+export const SUPERVISOR_PROTOCOLS: ReadonlySet<number> = new Set([1, 2, SUPERVISOR_PROTOCOL]);
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -32,24 +36,53 @@ export type JobState =
   | 'interrupted'
   | 'unknown';
 
-export interface JobHost {
+export interface SshJobHost {
   readonly alias: string;
   readonly ssh: string;
   readonly port: number;
   readonly root: string;
 }
 
-/** Serialize a resolved host for the durable job record; the JSON shape never changes. */
+/** An iroh record never carries `ssh`/`port`; a 0.14 reader rejects it structurally. */
+export interface IrohJobHost {
+  readonly alias: string;
+  readonly root: string;
+  readonly transport: IrohTransport;
+}
+
+export type JobHost = SshJobHost | IrohJobHost;
+
+/** Serialize a resolved host for the durable job record; the SSH JSON shape never changes. */
 export function jobHostOf(host: {
   readonly alias: string;
-  readonly transport: SshTransport;
+  readonly transport: HostTransport;
   readonly root: string;
 }): JobHost {
+  if (host.transport.kind === 'iroh') {
+    return {
+      alias: host.alias,
+      root: host.root,
+      transport: {
+        kind: 'iroh',
+        nodeId: host.transport.nodeId.toLowerCase(),
+        ...(host.transport.relay === undefined ? {} : { relay: host.transport.relay }),
+        ...(host.transport.addrs === undefined ? {} : { addrs: [...host.transport.addrs] }),
+      },
+    };
+  }
   return { alias: host.alias, ssh: host.transport.ssh, port: host.transport.port, root: host.root };
 }
 
 /** Rebuild the live transport from a durable record. */
-export function transportOfJobHost(jobHost: JobHost): SshTransport {
+export function transportOfJobHost(jobHost: JobHost): HostTransport {
+  if ('transport' in jobHost) {
+    return {
+      kind: 'iroh',
+      nodeId: jobHost.transport.nodeId,
+      ...(jobHost.transport.relay === undefined ? {} : { relay: jobHost.transport.relay }),
+      ...(jobHost.transport.addrs === undefined ? {} : { addrs: [...jobHost.transport.addrs] }),
+    };
+  }
   return { kind: 'ssh', ssh: jobHost.ssh, port: jobHost.port };
 }
 
@@ -133,9 +166,13 @@ export interface StartRequest {
   /** Manifest pin from the preparing claim; released after the job starts. */
   readonly pinId?: string;
   readonly pinExpiresAt?: number;
-  readonly agentPath: string;
+  /** SSH only. */
+  readonly agentPath?: string;
   readonly sshPath?: string;
   readonly sshEnv?: Record<string, string>;
+  /** iroh only: absolute helper and controller key paths, resolved by the plugin or CLI. */
+  readonly helperPath?: string;
+  readonly keyPath?: string;
   readonly requestedAt: number;
 }
 
@@ -210,12 +247,23 @@ function isInteger(value: unknown): value is number {
 
 function isHost(value: unknown): value is JobHost {
   if (!isRecord(value)) return false;
-  return isNonEmptyString(value.alias)
-    && isNonEmptyString(value.ssh)
+  if (!isNonEmptyString(value.alias) || !isNonEmptyString(value.root)) return false;
+  if (value.transport !== undefined) {
+    // An iroh host must not carry the SSH endpoint fields.
+    if (value.ssh !== undefined || value.port !== undefined) return false;
+    const transport = value.transport;
+    if (!isRecord(transport) || transport.kind !== 'iroh') return false;
+    return typeof transport.nodeId === 'string'
+      && /^[0-9a-f]{64}$/.test(transport.nodeId)
+      && (transport.relay === undefined || isIrohRelay(transport.relay))
+      && (transport.addrs === undefined
+        || (Array.isArray(transport.addrs) && transport.addrs.every((addr) => isIrohAddr(addr))));
+  }
+  // An SSH host must not carry a transport.
+  return isNonEmptyString(value.ssh)
     && isInteger(value.port)
     && value.port >= 1
-    && value.port <= 65535
-    && isNonEmptyString(value.root);
+    && value.port <= 65535;
 }
 
 function isSupervisor(value: unknown): value is JobSupervisor {
@@ -303,16 +351,53 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && (value.syncPolicy === undefined || isSyncPolicy(value.syncPolicy))
     && (value.pinId === undefined || isNonEmptyString(value.pinId))
     && (value.pinExpiresAt === undefined || isInteger(value.pinExpiresAt))
-    && isNonEmptyString(value.agentPath)
-    && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
-    && (value.sshEnv === undefined || isEnv(value.sshEnv))
+    && isStartTransport(value.host, value)
     && isInteger(value.requestedAt);
 }
 
+function isAbsolutePath(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && path.isAbsolute(value);
+}
+
+/** SSH keeps today's fields; an iroh request carries only the resolved helper and key paths. */
+function isStartTransport(host: JobHost, value: Record<string, unknown>): boolean {
+  if ('transport' in host) {
+    return value.agentPath === undefined
+      && value.sshPath === undefined
+      && value.sshEnv === undefined
+      && isAbsolutePath(value.helperPath)
+      && isAbsolutePath(value.keyPath);
+  }
+  return isNonEmptyString(value.agentPath)
+    && (value.sshPath === undefined || isNonEmptyString(value.sshPath))
+    && (value.sshEnv === undefined || isEnv(value.sshEnv))
+    && value.helperPath === undefined
+    && value.keyPath === undefined;
+}
+
+/** The connection options a start request carries; it never synthesizes missing fields. */
+export function startTransportOptions(
+  request: Pick<StartRequest, 'agentPath' | 'sshPath' | 'sshEnv' | 'helperPath' | 'keyPath'>,
+): {
+  agentPath?: string;
+  env?: Record<string, string>;
+  sshPath?: string;
+  helperPath?: string;
+  keyPath?: string;
+} {
+  return {
+    ...(request.agentPath === undefined ? {} : { agentPath: request.agentPath }),
+    ...(request.sshEnv === undefined ? {} : { env: request.sshEnv }),
+    ...(request.sshPath === undefined ? {} : { sshPath: request.sshPath }),
+    ...(request.helperPath === undefined ? {} : { helperPath: request.helperPath }),
+    ...(request.keyPath === undefined ? {} : { keyPath: request.keyPath }),
+  };
+}
+
 function supportedSupervisorProtocol(value: unknown): boolean {
-  // Protocol 1 is structurally readable so a live foreign supervisor can be recognised and left
-  // alone. Only protocol 2 is admitted for new work.
-  return value === 1 || value === SUPERVISOR_PROTOCOL;
+  // Protocols 1 and 2 are structurally readable so a live older supervisor can be recognised and
+  // left alone (or drained). Only protocol 3 is admitted for new work.
+  return typeof value === 'number' && SUPERVISOR_PROTOCOLS.has(value);
 }
 
 export function isSupervisorDiscovery(value: unknown): value is SupervisorDiscovery {

@@ -9,6 +9,6 @@ export { acquireClaim, processOwner } from './v1/claim.js';
 export { AgentError, exitCodeFor } from './v1/errors.js';
 export { artifactTarget, canonicalArtifactTarget, connectHost, connectProcess, connectSsh, execCommand, fetchArtifact, ensureReplica, inspectRecovery, listWorkspaces, localDigest, openWorkspace, openWorkspaceUnmanaged, ownershipDigest, pinManifest, poolStatus, recoverWorkspace, removeWorkspace, resolveReadReplica, startExecCommand, status, storeGc, syncWorkspace, unpinManifest, } from './v1/operations.js';
 export { CONTROL, DATA, DATA_HEADER_BYTES, MAX_CONTROL, MAX_DATA, MAX_DATA_BYTES, FrameDecoder, decodeData, encodeControl, encodeData, encodeFrame, } from './v1/frame.js';
-export { endpointFields, endpointIdentity, openTransport, sshArgs, spawnTransport, sshTransport, } from './v1/transport.js';
+export { IROH_CONNECT_TIMEOUT_MS, IROH_DEFAULT_RELAY, connectionOptionsFor, endpointFields, endpointIdentity, irohArgs, irohHelperPath, irohKeyPath, irohTransport, irohTransportPaths, openTransport, sshArgs, spawnTransport, sshTransport, } from './v1/transport.js';
 export { manifestDigest, scanWorkspace, sha256File } from './v1/workspace.js';
 //# sourceMappingURL=index.js.map

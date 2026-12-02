@@ -15,6 +15,8 @@ export class AgentClient {
     collectStderr;
     stderrChunks = [];
     stderrBytes = 0;
+    stderrEnded = false;
+    stderrWaiters = [];
     info;
     constructor(transport, info, collectStderr = false) {
         this.transport = transport;
@@ -46,6 +48,26 @@ export class AgentClient {
             this.stderrChunks.push(part);
             this.stderrBytes += part.length;
         });
+        const markStderrEnded = () => {
+            this.stderrEnded = true;
+            for (const resolve of this.stderrWaiters)
+                resolve();
+            this.stderrWaiters = [];
+        };
+        this.transport.stderr.on('end', markStderrEnded);
+        this.transport.stderr.on('close', markStderrEnded);
+    }
+    /** Wait briefly for pending stderr bytes; a helper can exit before its pipe is drained. */
+    async waitForStderr(timeoutMs) {
+        if (this.stderrEnded)
+            return;
+        await new Promise((resolve) => {
+            const timer = setTimeout(resolve, timeoutMs);
+            this.stderrWaiters.push(() => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
     }
     /** Transport stderr, capped and stripped of control characters. */
     stderrSummary() {
@@ -72,6 +94,11 @@ export class AgentClient {
             }, options.timeoutMs ?? 15_000));
         }
         catch (error) {
+            if (error instanceof AgentError && error.code === 'INVALID_FRAME' && provisional.stderrBytes === 0) {
+                // The helper may exit before the controller has drained its stderr pipe. Without this
+                // wait a fast denial reaches the caller as a bare "agent closed the connection".
+                await provisional.waitForStderr(100);
+            }
             const detail = provisional.stderrSummary();
             provisional.close();
             if (error instanceof AgentError && error.code === 'INVALID_FRAME') {

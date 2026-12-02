@@ -11,11 +11,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { FleetError } from './errors.js';
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
-import { endpointFields } from './v1/transport.js';
+import { endpointFields, normalizeIrohAddr, normalizeIrohNodeId, normalizeIrohRelay, } from './v1/transport.js';
 const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
 const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
-const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours']);
+const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours']);
+const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
 const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'excludes', 'env', 'shell']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
@@ -28,9 +29,18 @@ export function workspaceLabel(config) {
     return config.label ?? config.name;
 }
 function resolveHost(alias, entry, root) {
+    let transport;
+    if (entry.transport !== undefined) {
+        transport = entry.transport;
+    }
+    else {
+        if (entry.ssh === undefined)
+            throw new FleetError('config-invalid', `host ${JSON.stringify(alias)} needs ssh or transport`);
+        transport = { kind: 'ssh', ssh: entry.ssh, port: entry.port ?? 22 };
+    }
     return {
         alias,
-        transport: { kind: 'ssh', ssh: entry.ssh, port: entry.port ?? 22 },
+        transport,
         root,
         tags: entry.tags ?? [],
         ...(entry.allow === undefined ? {} : { allow: entry.allow }),
@@ -304,8 +314,25 @@ export function saveConfigDocuments(cwd, hosts, project, options = {}) {
 export function initProjectConfig(cwd, options) {
     const paths = configPaths(cwd, options);
     const alias = assertAlias(options.alias);
-    const ssh = assertSshTarget(options.ssh);
+    const hasSsh = options.ssh !== undefined || options.port !== undefined;
+    const hasNode = options.node !== undefined || options.relay !== undefined || options.addrs !== undefined;
+    if (hasSsh && hasNode) {
+        throw new FleetError('usage', 'init needs either --ssh/--port or --node/--relay/--addr, not both');
+    }
+    if (!hasSsh && !hasNode) {
+        throw new FleetError('usage', 'init needs --ssh <user@host> or --node <hex64>');
+    }
+    if (hasSsh && options.ssh === undefined) {
+        throw new FleetError('usage', '--port needs --ssh');
+    }
+    if (hasNode && options.node === undefined) {
+        throw new FleetError('usage', '--relay and --addr need --node');
+    }
+    const ssh = options.ssh === undefined ? undefined : assertSshTarget(options.ssh);
     const port = options.port === undefined ? 22 : requirePort(options.port, 'port');
+    const node = options.node === undefined ? undefined : normalizeIrohNodeId(options.node);
+    const relay = options.relay === undefined ? undefined : normalizeIrohRelay(options.relay);
+    const addrs = options.addrs === undefined ? undefined : options.addrs.map((addr) => normalizeIrohAddr(addr));
     const root = options.root === undefined ? undefined : assertRemoteRoot(options.root);
     const name = options.name === undefined ? defaultWorkspaceName(cwd) : assertWorkspaceName(options.name);
     const tags = options.tags === undefined ? undefined : readTags(options.tags, 'tags');
@@ -347,6 +374,9 @@ export function initProjectConfig(cwd, options) {
             for (const [legacyAlias, legacyHost] of Object.entries(legacyConfig.hosts)) {
                 const entry = registryHosts[legacyAlias];
                 const legacyEndpoint = endpointFields(legacyHost.transport);
+                if (!('ssh' in legacyEndpoint)) {
+                    throw new FleetError('config-invalid', 'a legacy fleet.json host must be an SSH target');
+                }
                 const legacyPort = legacyEndpoint.port === 22 ? undefined : legacyEndpoint.port;
                 const merged = {
                     ssh: legacyEndpoint.ssh,
@@ -365,7 +395,9 @@ export function initProjectConfig(cwd, options) {
                 if (!entry) {
                     registryHosts[legacyAlias] = merged;
                 }
-                else if (entry.ssh !== legacyEndpoint.ssh || (entry.port ?? 22) !== legacyEndpoint.port) {
+                else if (!('ssh' in entry)
+                    || entry.ssh !== legacyEndpoint.ssh
+                    || (entry.port ?? 22) !== legacyEndpoint.port) {
                     if (!options.force) {
                         throw new FleetError('config-invalid', `legacy host ${JSON.stringify(legacyAlias)} conflicts with the shared registry`, {
                             file: paths.hostsFile,
@@ -390,23 +422,47 @@ export function initProjectConfig(cwd, options) {
     if (options.scope !== undefined)
         project = { ...project, scope: options.scope };
     const existing = registryHosts[alias];
-    const requested = {
-        ssh,
-        ...(port === 22 ? {} : { port }),
-        ...(tags === undefined || tags.length === 0 ? {} : { tags: [...tags] }),
-        // There is no `init --allow`; changing tags, a target or --force must not
-        // erase a deliberate host policy.
-        ...(existing?.allow === undefined ? {} : { allow: [...existing.allow] }),
-    };
-    const sameTarget = existing !== undefined && existing.ssh === ssh && (existing.port ?? 22) === port;
+    const tagFields = tags === undefined || tags.length === 0 ? {} : { tags: [...tags] };
+    // There is no `init --allow`; changing tags, a target or --force must not
+    // erase a deliberate host policy.
+    const allowFields = existing?.allow === undefined ? {} : { allow: [...existing.allow] };
+    const requested = node !== undefined
+        ? {
+            transport: {
+                kind: 'iroh',
+                nodeId: node,
+                ...(relay === undefined ? {} : { relay }),
+                ...(addrs === undefined ? {} : { addrs }),
+            },
+            ...tagFields,
+            ...allowFields,
+        }
+        : {
+            ssh: ssh,
+            ...(port === 22 ? {} : { port }),
+            ...tagFields,
+            ...allowFields,
+        };
+    const sameTarget = existing !== undefined && (node !== undefined
+        ? 'transport' in existing && existing.transport.nodeId === node
+        : 'ssh' in existing && existing.ssh === ssh && (existing.port ?? 22) === port);
     if (existing && !sameTarget && !options.force) {
-        throw new FleetError('config-invalid', `host ${JSON.stringify(alias)} already exists with a different SSH target`, {
+        const target = node === undefined ? 'SSH target' : 'iroh node';
+        throw new FleetError('config-invalid', `host ${JSON.stringify(alias)} already exists with a different ${target}`, {
             file: paths.hostsFile,
-            hint: 'pass --force to replace the shared SSH target',
+            hint: `pass --force to replace the shared ${target}`,
         });
     }
-    if (!sameTarget || options.force || tags !== undefined)
+    if (!sameTarget || options.force || tags !== undefined) {
         registryHosts[alias] = requested;
+    }
+    else if (node !== undefined && existing !== undefined && 'transport' in existing && 'transport' in requested) {
+        // Relay and direct addresses are routing hints, not identity: refresh them
+        // without resetting the pool policy the registry already carries.
+        const changed = JSON.stringify(existing.transport) !== JSON.stringify(requested.transport);
+        if (changed)
+            registryHosts[alias] = { ...existing, transport: requested.transport };
+    }
     const hosts = { version: CONFIG_VERSION, hosts: registryHosts };
     // Keep an existing allowlist explicit and extend it; a project that follows
     // the whole registry stays implicit. A legacy migration keeps its host list.
@@ -599,7 +655,9 @@ function loadLegacyConfig(file, options = {}, allowConflict = false) {
             : assertRemoteRoot(requireString(entry, 'root', `hosts.${alias}`));
         const tags = readTags(entry.tags, `hosts.${alias}.tags`);
         const registered = registry.hosts[alias];
-        if (registered && (registered.ssh !== ssh || (registered.port ?? 22) !== port) && !allowConflict) {
+        if (registered
+            && (!('ssh' in registered) || registered.ssh !== ssh || (registered.port ?? 22) !== port)
+            && !allowConflict) {
             throw new FleetError('config-invalid', `legacy host ${JSON.stringify(alias)} conflicts with the shared registry target`, {
                 file,
                 hint: 'run `fleet init --force` to migrate the legacy target, or align the shared registry entry first',
@@ -665,31 +723,91 @@ function parseHostRegistry(value, file) {
         assertAlias(alias);
         const entry = asRecord(hostsRaw[alias], `hosts.${alias}`);
         rejectUnknown(entry, HOST_ENTRY_KEYS, `hosts.${alias}`);
+        const common = resolveRegistryCommon(entry, `hosts.${alias}`);
+        const hasTransport = entry.transport !== undefined;
+        const hasSsh = entry.ssh !== undefined || entry.port !== undefined;
+        if (hasTransport && hasSsh) {
+            throw new FleetError('config-invalid', `hosts.${alias} must have either ssh/port or transport, never both`);
+        }
+        if (hasTransport) {
+            hosts[alias] = { transport: readIrohTransport(entry.transport, `hosts.${alias}.transport`), ...common };
+            continue;
+        }
         const ssh = assertSshTarget(requireString(entry, 'ssh', `hosts.${alias}`));
         const port = entry.port === undefined ? undefined : requirePort(entry.port, `hosts.${alias}.port`);
-        const tags = readTags(entry.tags, `hosts.${alias}.tags`);
-        const allow = readAllow(entry.allow, `hosts.${alias}.allow`);
-        const maxReplicas = entry.maxReplicas === undefined
-            ? undefined
-            : requireMaxReplicas(entry.maxReplicas, `hosts.${alias}.maxReplicas`);
-        const replicaIdleHours = entry.replicaIdleHours === undefined
-            ? undefined
-            : requireReplicaIdleHours(entry.replicaIdleHours, `hosts.${alias}.replicaIdleHours`);
         hosts[alias] = {
             ssh,
             ...(port === undefined ? {} : { port }),
-            ...(tags.length === 0 ? {} : { tags }),
-            // An explicit empty array denies every operation; an absent key keeps the
-            // compatibility default of allowing all operations.
-            ...(allow === undefined ? {} : { allow }),
-            ...(maxReplicas === undefined ? {} : { maxReplicas }),
-            ...(replicaIdleHours === undefined ? {} : { replicaIdleHours }),
+            ...common,
         };
     }
     if (Object.keys(hosts).length === 0) {
         throw new FleetError('config-invalid', `${file} must declare at least one host`);
     }
     return { version, hosts };
+}
+function resolveRegistryCommon(entry, where) {
+    const tags = readTags(entry.tags, `${where}.tags`);
+    const allow = readAllow(entry.allow, `${where}.allow`);
+    const maxReplicas = entry.maxReplicas === undefined
+        ? undefined
+        : requireMaxReplicas(entry.maxReplicas, `${where}.maxReplicas`);
+    const replicaIdleHours = entry.replicaIdleHours === undefined
+        ? undefined
+        : requireReplicaIdleHours(entry.replicaIdleHours, `${where}.replicaIdleHours`);
+    return {
+        ...(tags.length === 0 ? {} : { tags }),
+        // An explicit empty array denies every operation; an absent key keeps the
+        // compatibility default of allowing all operations.
+        ...(allow === undefined ? {} : { allow }),
+        ...(maxReplicas === undefined ? {} : { maxReplicas }),
+        ...(replicaIdleHours === undefined ? {} : { replicaIdleHours }),
+    };
+}
+function readIrohTransport(value, where) {
+    const entry = asRecord(value, where);
+    rejectUnknown(entry, IROH_KEYS, where);
+    if (entry.kind !== 'iroh') {
+        throw new FleetError('config-invalid', `${where}.kind must be "iroh"`);
+    }
+    let nodeId;
+    try {
+        nodeId = normalizeIrohNodeId(requireString(entry, 'nodeId', where));
+    }
+    catch (error) {
+        throw new FleetError('config-invalid', `${where}.nodeId must be exactly 64 hexadecimal characters`, {
+            detail: error instanceof Error ? error.message : String(error),
+        });
+    }
+    let relay;
+    if (entry.relay !== undefined) {
+        try {
+            relay = normalizeIrohRelay(requireString(entry, 'relay', where));
+        }
+        catch (error) {
+            throw new FleetError('config-invalid', `${where}.relay must be n0, disabled or an http(s) URL`, {
+                detail: error instanceof Error ? error.message : String(error),
+            });
+        }
+    }
+    let addrs;
+    if (entry.addrs !== undefined) {
+        if (!Array.isArray(entry.addrs)) {
+            throw new FleetError('config-invalid', `${where}.addrs must be an array`);
+        }
+        addrs = entry.addrs.map((addr, index) => {
+            if (typeof addr !== 'string') {
+                throw new FleetError('config-invalid', `${where}.addrs[${index}] must be a string`);
+            }
+            return normalizeIrohAddr(addr);
+        });
+    }
+    return {
+        kind: 'iroh',
+        nodeId,
+        ...(relay === undefined ? {} : { relay }),
+        ...(addrs === undefined ? {} : { addrs }),
+    };
 }
 function parseProjectConfig(value, file, nameFallback) {
     const top = asRecord(value, 'workspaces.json');
@@ -805,14 +923,19 @@ function documentsFromConfig(config, paths, sourceFile) {
     const roots = {};
     for (const [alias, host] of Object.entries(config.hosts)) {
         const endpoint = endpointFields(host.transport);
-        hosts[alias] = {
-            ssh: endpoint.ssh,
-            ...(endpoint.port === 22 ? {} : { port: endpoint.port }),
+        const common = {
             ...(host.tags.length === 0 ? {} : { tags: [...host.tags] }),
             ...(host.allow === undefined ? {} : { allow: [...host.allow] }),
             ...(host.maxReplicas === DEFAULT_MAX_REPLICAS ? {} : { maxReplicas: host.maxReplicas }),
             ...(host.replicaIdleHours === DEFAULT_REPLICA_IDLE_HOURS ? {} : { replicaIdleHours: host.replicaIdleHours }),
         };
+        hosts[alias] = 'ssh' in endpoint
+            ? {
+                ssh: endpoint.ssh,
+                ...(endpoint.port === 22 ? {} : { port: endpoint.port }),
+                ...common,
+            }
+            : { transport: endpoint.transport, ...common };
         if (host.root !== defaultRemoteRoot(config.name))
             roots[alias] = host.root;
     }
