@@ -3,7 +3,7 @@
 
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { connectProcess, syncWorkspace } from '../dist/v1/operations.js';
+import { connectProcess, syncWorkspace } from '../dist/protocol/operations.js';
 import { compileExcludes } from '../dist/config.js';
 
 const args = process.argv.slice(2);
@@ -41,7 +41,7 @@ const now = () => Number(process.hrtime.bigint() / 1000000n);
 
 await buildSource();
 const startScan = now();
-const { scanWorkspace } = await import('../dist/v1/workspace.js');
+const { scanWorkspace } = await import('../dist/protocol/workspace.js');
 const scanned = await scanWorkspace(source, compileExcludes(['target/']));
 const scanMs = now() - startScan;
 console.log(`files=${files} entries=${scanned.entries.length} scan=${scanMs}ms`);

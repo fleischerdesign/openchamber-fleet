@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { hostViews, selectHost } from '../../dist/hosts.js';
 import { runWorkspace, syncForRun, syncOnlyState } from '../../dist/run.js';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 
 function workspace() {
   return {

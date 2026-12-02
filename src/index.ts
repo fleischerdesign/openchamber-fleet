@@ -32,11 +32,11 @@ export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } fr
 export type { PreparedBackgroundRun, RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
 export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
-export { AgentClient } from './v1/client.js';
-export type { AgentInfo, CollectOptions } from './v1/client.js';
-export { acquireClaim, processOwner } from './v1/claim.js';
-export type { ClaimOptions, ReplicaClaim } from './v1/claim.js';
-export { AgentError, exitCodeFor } from './v1/errors.js';
+export { AgentClient } from './protocol/client.js';
+export type { AgentInfo, CollectOptions } from './protocol/client.js';
+export { acquireClaim, processOwner } from './protocol/claim.js';
+export type { ClaimOptions, ReplicaClaim } from './protocol/claim.js';
+export { AgentError, exitCodeFor } from './protocol/errors.js';
 export {
   artifactTarget,
   canonicalArtifactTarget,
@@ -62,7 +62,7 @@ export {
   storeGc,
   syncWorkspace,
   unpinManifest,
-} from './v1/operations.js';
+} from './protocol/operations.js';
 export type {
   AdminWorkspace,
   AdminWorkspaceList,
@@ -90,7 +90,7 @@ export type {
   SyncSummary,
   SweepSkip,
   WorkspaceInfo,
-} from './v1/operations.js';
+} from './protocol/operations.js';
 export {
   CONTROL,
   DATA,
@@ -103,8 +103,8 @@ export {
   encodeControl,
   encodeData,
   encodeFrame,
-} from './v1/frame.js';
-export type { DataHeader, Frame } from './v1/frame.js';
+} from './protocol/frame.js';
+export type { DataHeader, Frame } from './protocol/frame.js';
 export {
   IROH_CONNECT_TIMEOUT_MS,
   IROH_DEFAULT_RELAY,
@@ -120,7 +120,7 @@ export {
   sshArgs,
   spawnTransport,
   sshTransport,
-} from './v1/transport.js';
+} from './protocol/transport.js';
 export type {
   AgentTransport,
   HostTransport,
@@ -128,6 +128,6 @@ export type {
   OpenTransportOptions,
   SshTarget,
   SshTransport,
-} from './v1/transport.js';
-export { manifestDigest, scanWorkspace, sha256File } from './v1/workspace.js';
-export type { Entry, ScannedWorkspace } from './v1/workspace.js';
+} from './protocol/transport.js';
+export { manifestDigest, scanWorkspace, sha256File } from './protocol/workspace.js';
+export type { Entry, ScannedWorkspace } from './protocol/workspace.js';

@@ -7,7 +7,7 @@ import {
   MAX_DATA_BYTES,
   decodeData,
   encodeData,
-} from '../../dist/v1/frame.js';
+} from '../../dist/protocol/frame.js';
 
 describe('data frame limits', () => {
   test('the largest file chunk plus its stream header fits one DATA frame', () => {

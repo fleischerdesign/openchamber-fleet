@@ -14,9 +14,9 @@ import {
   type JobRecord,
   type StartRequest,
 } from '../jobs/protocol.js';
-import { AgentError } from '../v1/errors.js';
-import type { StartJobInput } from './jobs.js';
-import { requestTransportFields } from './jobs.js';
+import { AgentError } from '../protocol/errors.js';
+import type { StartJobInput } from './in-process-jobs.js';
+import { requestTransportFields } from './in-process-jobs.js';
 import { isStoredJob, markNotified, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 import type { PluginContext, StoredJob } from './types.js';

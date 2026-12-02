@@ -1,7 +1,7 @@
 /** Shared types and validation for detached Fleet jobs. */
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { isIrohAddr, isIrohRelay } from '../v1/transport.js';
+import { isIrohAddr, isIrohRelay } from '../protocol/transport.js';
 export const SUPERVISOR_PROTOCOL = 3;
 /** Protocol versions this build can recognise and coexist with; only 3 accepts new work. */
 export const SUPERVISOR_PROTOCOLS = new Set([1, 2, SUPERVISOR_PROTOCOL]);

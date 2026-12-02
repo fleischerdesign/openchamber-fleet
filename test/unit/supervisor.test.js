@@ -5,7 +5,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 import { acquireLock } from '../../dist/supervisor/main.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
 import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';

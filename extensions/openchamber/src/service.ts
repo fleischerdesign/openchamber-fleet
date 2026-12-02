@@ -21,8 +21,8 @@ import {
   writeServiceHeartbeat,
 } from '../../../src/jobs/paths.js';
 import { poolSummary, replicaState } from '../../../src/status.js';
-import { AgentError } from '../../../src/v1/errors.js';
-import { endpointIdentity, connectionOptionsFor } from '../../../src/v1/transport.js';
+import { AgentError } from '../../../src/protocol/errors.js';
+import { endpointIdentity, connectionOptionsFor } from '../../../src/protocol/transport.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
 import {
   connectSsh,
@@ -31,7 +31,7 @@ import {
   poolStatus,
   status,
   syncWorkspace,
-} from '../../../src/v1/operations.js';
+} from '../../../src/protocol/operations.js';
 import type { GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);

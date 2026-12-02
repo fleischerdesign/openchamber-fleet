@@ -15,16 +15,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { after, describe, test } from 'node:test';
-import { acquireClaim } from '../../dist/v1/claim.js';
+import { acquireClaim } from '../../dist/protocol/claim.js';
 import {
   compileMatcherDigest,
   connectProcess,
   openWorkspace,
   recoverWorkspace,
   syncWorkspace,
-} from '../../dist/v1/operations.js';
-import { decodeData, encodeControl, encodeData, FrameDecoder } from '../../dist/v1/frame.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
+} from '../../dist/protocol/operations.js';
+import { decodeData, encodeControl, encodeData, FrameDecoder } from '../../dist/protocol/frame.js';
+import { scanWorkspace } from '../../dist/protocol/workspace.js';
 import { compileExcludes } from '../../dist/config.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');

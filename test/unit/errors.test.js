@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { FleetError, friendlyErrorMessage } from '../../dist/errors.js';
-import { AgentError, exitCodeFor } from '../../dist/v1/errors.js';
+import { AgentError, exitCodeFor } from '../../dist/protocol/errors.js';
 
 describe('friendly errors', () => {
   test('explains a busy workspace and a missing protocol match', () => {

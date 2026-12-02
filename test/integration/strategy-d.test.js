@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { compileMatcherAst } from '../../dist/v1/matcher.js';
+import { compileMatcherAst } from '../../dist/protocol/matcher.js';
 import {
   compileMatcherDigest,
   connectProcess,
@@ -16,9 +16,9 @@ import {
   openWorkspace,
   recoverWorkspace,
   syncWorkspace,
-} from '../../dist/v1/operations.js';
+} from '../../dist/protocol/operations.js';
 import { runWorkspace } from '../../dist/run.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
+import { scanWorkspace } from '../../dist/protocol/workspace.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const available = fs.existsSync(binary);
@@ -351,7 +351,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       fs.writeFileSync(path.join(root, 'local.cfg'), 'HOST EDIT\n');
       const matcherDigest = await compileMatcherDigest(client, ['local.cfg']);
       await openWorkspace(client, name, root);
-      const claim = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      const claim = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -448,7 +448,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     try {
       const matcherDigest = await compileMatcherDigest(client, []);
       await openWorkspace(client, name, root, true);
-      const zero = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      const zero = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -456,7 +456,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
         prefer: 0,
         maxReplicas: 2,
       });
-      claim = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      claim = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -477,7 +477,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     await withClient('crash:after-delete', async (crashed) => {
       const matcherDigest = await compileMatcherDigest(crashed, []);
       await openWorkspace(crashed, name, root);
-      const fresh = await (await import('../../dist/v1/claim.js')).acquireClaim(crashed, {
+      const fresh = await (await import('../../dist/protocol/claim.js')).acquireClaim(crashed, {
         workspaceId: name,
         root,
         matcherDigest,
@@ -499,7 +499,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       await openWorkspace(fresh, name, root);
       const matcherDigest = await compileMatcherDigest(fresh, []);
       await assert.rejects(
-        (await import('../../dist/v1/claim.js')).acquireClaim(fresh, {
+        (await import('../../dist/protocol/claim.js')).acquireClaim(fresh, {
           workspaceId: name,
           root,
           matcherDigest,
@@ -531,7 +531,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
       fs.writeFileSync(path.join(root, 'out.txt'), 'old\n');
       const matcherDigest = await compileMatcherDigest(client, []);
       await openWorkspace(client, name, root);
-      const claim = await (await import('../../dist/v1/claim.js')).acquireClaim(client, {
+      const claim = await (await import('../../dist/protocol/claim.js')).acquireClaim(client, {
         workspaceId: name,
         root,
         matcherDigest,

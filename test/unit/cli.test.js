@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { defaultWorkspaceName } from '../../dist/config.js';
-import { acquireClaim } from '../../dist/v1/claim.js';
-import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/v1/operations.js';
+import { acquireClaim } from '../../dist/protocol/claim.js';
+import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cli-'));
 const cli = path.resolve('bin/fleet.js');

@@ -17,8 +17,8 @@ import {
   normalizeIrohAddr,
   normalizeIrohNodeId,
   normalizeIrohRelay,
-} from './v1/transport.js';
-import type { HostTransport, IrohTransport } from './v1/transport.js';
+} from './protocol/transport.js';
+import type { HostTransport, IrohTransport } from './protocol/transport.js';
 
 const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
 const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
@@ -1307,7 +1307,7 @@ interface ExcludeRule {
  * Compile the supported rsync exclude subset.
  *
  * @deprecated Legacy fallback only. A `workspace.policy` agent compiles the patterns and the
- * controller evaluates the returned AST (`src/v1/matcher.ts`); the two matchers are not identical
+ * controller evaluates the returned AST (`src/protocol/matcher.ts`); the two matchers are not identical
  * (`build/**` matches the directory `build` only in the agent). Keep this for 0.12 agents; do not
  * use it for a new sync when `policy.compile` is available.
  *

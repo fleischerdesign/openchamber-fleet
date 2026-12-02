@@ -9,8 +9,8 @@ import { isStartRequest, jobHostOf, transportOfJobHost } from '../../dist/jobs/p
 import { JobStore } from '../../dist/jobs/store.js';
 import plugin from '../../dist/plugin/index.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
-import { syncPlanToken } from '../../dist/v1/operations.js';
-import { endpointFields, endpointIdentity, sshArgs } from '../../dist/v1/transport.js';
+import { syncPlanToken } from '../../dist/protocol/operations.js';
+import { endpointFields, endpointIdentity, sshArgs } from '../../dist/protocol/transport.js';
 
 const roots = [];
 after(() => {
@@ -438,7 +438,7 @@ describe('ssh argv', () => {
 describe('transport seam architecture', () => {
   // Endpoint fields belong to the transport, the config resolver and the durable job record.
   const allowed = new Set([
-    'src/v1/transport.ts',
+    'src/protocol/transport.ts',
     'src/config.ts',
     'src/jobs/protocol.ts',
   ]);

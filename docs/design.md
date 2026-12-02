@@ -89,19 +89,21 @@ connection and exits. The agent has no listener, no credential store, no upgrade
 
 ### Controller (TypeScript, `src/`)
 
-- `v1/frame` and `v1/client`: framing, JSON-RPC, streams, credits, structured error details.
-- `v1/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly like
-  the agent.
-- `v1/claim`: `replica.claim` and the admin/recovery `workspace.lease`, affinity keys and release.
-- `v1/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
+- `protocol/frame` and `protocol/client`: framing, JSON-RPC, streams, credits, structured error
+  details.
+- `protocol/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly
+  like the agent.
+- `protocol/claim`: `replica.claim` and the admin/recovery `workspace.lease`, affinity keys and
+  release.
+- `protocol/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
 - `run`: one-claim lifecycle across sync and execution, plan-only previews, scratch, and the
   background prepare/pin path.
 - `status` and `duration`: pure pool summaries and duration parsing shared by the plugin, CLI and
   service.
-- `cli`, `plugin`, `jobs` and `supervisor`: thin adapters carrying owner, host pool policy, expected
-  manifest, preferred replica and manifest pin through the lifecycle.
+- `cli`, `plugin`, `in-process-jobs` and `supervisor`: thin adapters carrying owner, host pool
+  policy, expected manifest, preferred replica and manifest pin through the lifecycle.
 
-No transport logic outside `v1/transport.ts`; no agent logic in the plugin. Plan tokens and
+No transport logic outside `protocol/transport.ts`; no agent logic in the plugin. Plan tokens and
 supervisor admission bind the endpoint identity (`ssh:port` for SSH, `iroh:<nodeId>` for iroh).
 Endpoint-bound approvals always carry the endpoint and never identify a machine by the alias alone;
 where the approval pattern includes the alias, it is an additional discriminator. Relay URLs and

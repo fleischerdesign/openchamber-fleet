@@ -25,14 +25,14 @@ import plugin from '../../dist/plugin/index.js';
 import { SupervisedJobRegistry } from '../../dist/plugin/supervised.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { acquireLock } from '../../dist/supervisor/main.js';
-import { connectHost, syncPlanToken } from '../../dist/v1/operations.js';
+import { connectHost, syncPlanToken } from '../../dist/protocol/operations.js';
 import { scratchIdentity } from '../../dist/scratch.js';import {
   endpointFields,
   endpointIdentity,
   irohArgs,
   irohHelperPath,
   irohKeyPath,
-} from '../../dist/v1/transport.js';
+} from '../../dist/protocol/transport.js';
 
 const roots = [];
 after(() => {

@@ -2,7 +2,7 @@
 
 import { hostAllows } from './config.js';
 import type { HostConfig, HostOperation, WorkspaceConfig } from './config.js';
-import { AgentError } from './v1/errors.js';
+import { AgentError } from './protocol/errors.js';
 
 export interface HostQuery {
   /** An alias, or `auto`/undefined to select by tags. */

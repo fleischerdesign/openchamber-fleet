@@ -321,7 +321,7 @@ async function previewReplicaId(client, options, desiredManifestDigest) {
  * Synchronize a source tree to a replica.
  *
  * The agent is the only exclude compiler: `policy.compile` returns the AST the controller scans
- * with (`src/v1/matcher.ts`) and the digest the agent verifies on every transaction.
+ * with (`src/protocol/matcher.ts`) and the digest the agent verifies on every transaction.
  */
 export async function syncWorkspace(client, options) {
     if (options.mode === 'plan' && options.grantOwnership === true) {

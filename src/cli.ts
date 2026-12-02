@@ -19,11 +19,11 @@ import { poolSummary } from './status.js';
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { processOwner } from './v1/claim.js';
+import { processOwner } from './protocol/claim.js';
 import type { RunSyncMode } from './run.js';
 import { scratchConfig } from './scratch.js';
-import { AgentError, exitCodeFor } from './v1/errors.js';
-import { connectionOptionsFor, endpointIdentity } from './v1/transport.js';
+import { AgentError, exitCodeFor } from './protocol/errors.js';
+import { connectionOptionsFor, endpointIdentity } from './protocol/transport.js';
 import {
   connectSsh,
   downloadFile,
@@ -38,7 +38,7 @@ import {
   storeGc,
   syncWorkspace,
   uploadFile,
-} from './v1/operations.js';
+} from './protocol/operations.js';
 
 interface Parsed {
   command: string;

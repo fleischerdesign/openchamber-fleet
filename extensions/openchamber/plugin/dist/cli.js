@@ -7,11 +7,11 @@ import { poolSummary } from './status.js';
 import { FleetError, friendlyErrorMessage } from './errors.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { processOwner } from './v1/claim.js';
+import { processOwner } from './protocol/claim.js';
 import { scratchConfig } from './scratch.js';
-import { AgentError, exitCodeFor } from './v1/errors.js';
-import { connectionOptionsFor, endpointIdentity } from './v1/transport.js';
-import { connectSsh, downloadFile, evictReplica, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './v1/operations.js';
+import { AgentError, exitCodeFor } from './protocol/errors.js';
+import { connectionOptionsFor, endpointIdentity } from './protocol/transport.js';
+import { connectSsh, downloadFile, evictReplica, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './protocol/operations.js';
 const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes']);
 const REPEATABLE_FLAGS = new Set(['addr']);
 export async function main(argv) {

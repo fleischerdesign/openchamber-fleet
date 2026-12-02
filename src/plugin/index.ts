@@ -13,7 +13,7 @@ import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import type { RunSyncMode } from '../run.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
-import { AgentError } from '../v1/errors.js';
+import { AgentError } from '../protocol/errors.js';
 import {
   transferSourceIdentity,
   transferTargetIdentity,
@@ -27,9 +27,9 @@ import {
   storeGc,
   syncWorkspace,
   uploadFile,
-} from '../v1/operations.js';
-import type { ExecProgress, SyncProgress, TransferProgress } from '../v1/operations.js';
-import { endpointFields, endpointIdentity, connectionOptionsFor } from '../v1/transport.js';
+} from '../protocol/operations.js';
+import type { ExecProgress, SyncProgress, TransferProgress } from '../protocol/operations.js';
+import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
 import { BackgroundJobs } from './background.js';
 import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 

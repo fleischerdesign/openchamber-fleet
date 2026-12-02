@@ -4,9 +4,9 @@ import path from 'node:path';
 import type { HostConfig, WorkspaceConfig } from '../config.js';
 import { jobKey } from '../jobs/protocol.js';
 import type { StartRequest } from '../jobs/protocol.js';
-import { AgentError } from '../v1/errors.js';
-import { connectSsh, startExecCommand } from '../v1/operations.js';
-import type { ConnectOptions, ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../v1/operations.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectSsh, startExecCommand } from '../protocol/operations.js';
+import type { ConnectOptions, ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../protocol/operations.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 import type { PluginContext, StoredJob } from './types.js';
@@ -95,7 +95,7 @@ export function requestTransportFields(
   };
 }
 
-export class FleetJobRegistry {
+export class InProcessJobRegistry {
   private readonly jobs = new Map<string, ActiveJob>();
   private readonly deletion = new AbortController();
 

@@ -1,7 +1,7 @@
 /** Routes background work to the detached supervisor when it is available. */
-import { AgentError } from '../v1/errors.js';
-import { connectSsh, unpinManifest } from '../v1/operations.js';
-import { FleetJobRegistry, connectOptionsOf } from './jobs.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectSsh, unpinManifest } from '../protocol/operations.js';
+import { InProcessJobRegistry, connectOptionsOf, } from './in-process-jobs.js';
 import { SupervisedJobRegistry } from './supervised.js';
 export class BackgroundJobs {
     ctx;
@@ -12,7 +12,7 @@ export class BackgroundJobs {
     deletion = new AbortController();
     constructor(ctx, agentPath, options = {}) {
         this.ctx = ctx;
-        this.inProcess = options.inProcess ?? new FleetJobRegistry(ctx, agentPath, options.executor);
+        this.inProcess = options.inProcess ?? new InProcessJobRegistry(ctx, agentPath, options.executor);
         this.supervised = options.supervised ?? new SupervisedJobRegistry(ctx, options.supervisedOptions);
         this.connect = options.connect ?? connectSsh;
         this.warn = options.warn ?? ((message) => console.warn(message));

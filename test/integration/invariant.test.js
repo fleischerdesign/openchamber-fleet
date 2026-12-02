@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/v1/operations.js';
+import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
 import { runWorkspace } from '../../dist/run.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');

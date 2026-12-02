@@ -1,8 +1,8 @@
 /** Background Fleet jobs owned by one OpenCode plugin runtime. */
 import path from 'node:path';
 import { jobKey } from '../jobs/protocol.js';
-import { AgentError } from '../v1/errors.js';
-import { connectSsh, startExecCommand } from '../v1/operations.js';
+import { AgentError } from '../protocol/errors.js';
+import { connectSsh, startExecCommand } from '../protocol/operations.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -40,7 +40,7 @@ export function requestTransportFields(input) {
         keyPath: requireAbsolute(input.keyPath, 'keyPath'),
     };
 }
-export class FleetJobRegistry {
+export class InProcessJobRegistry {
     ctx;
     agentPath;
     executor;
@@ -329,4 +329,4 @@ export class FleetJobRegistry {
         return false;
     }
 }
-//# sourceMappingURL=jobs.js.map
+//# sourceMappingURL=in-process-jobs.js.map

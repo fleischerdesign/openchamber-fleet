@@ -1,5 +1,5 @@
 /** One error type for the whole tool, with stable codes and exit codes. */
-import { AgentError } from './v1/errors.js';
+import { AgentError } from './protocol/errors.js';
 export const EXIT = {
     ok: 0,
     command: 1,

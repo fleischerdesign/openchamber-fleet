@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FleetError } from './errors.js';
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
-import { endpointFields, normalizeIrohAddr, normalizeIrohNodeId, normalizeIrohRelay, } from './v1/transport.js';
+import { endpointFields, normalizeIrohAddr, normalizeIrohNodeId, normalizeIrohRelay, } from './protocol/transport.js';
 const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
 const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
@@ -1106,7 +1106,7 @@ function requireStringArray(value, where) {
  * Compile the supported rsync exclude subset.
  *
  * @deprecated Legacy fallback only. A `workspace.policy` agent compiles the patterns and the
- * controller evaluates the returned AST (`src/v1/matcher.ts`); the two matchers are not identical
+ * controller evaluates the returned AST (`src/protocol/matcher.ts`); the two matchers are not identical
  * (`build/**` matches the directory `build` only in the agent). Keep this for 0.12 agents; do not
  * use it for a new sync when `policy.compile` is available.
  *

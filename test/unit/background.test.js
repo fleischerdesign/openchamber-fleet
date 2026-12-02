@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
-import { AgentError } from '../../dist/v1/errors.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 import { backgroundPinTtlMs, prepareBackgroundRun } from '../../dist/run.js';
-import { scanWorkspace } from '../../dist/v1/workspace.js';
-import { compileMatcherAst } from '../../dist/v1/matcher.js';
+import { scanWorkspace } from '../../dist/protocol/workspace.js';
+import { compileMatcherAst } from '../../dist/protocol/matcher.js';
 import { BackgroundJobs } from '../../dist/plugin/background.js';
 
 function poolClient(calls, { pinError } = {}) {

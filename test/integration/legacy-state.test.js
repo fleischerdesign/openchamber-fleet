@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
-import { acquireClaim } from '../../dist/v1/claim.js';
+import { acquireClaim } from '../../dist/protocol/claim.js';
 import {
   compileMatcherDigest,
   connectProcess,
@@ -14,7 +14,7 @@ import {
   poolStatus,
   syncWorkspace,
   uploadFile,
-} from '../../dist/v1/operations.js';
+} from '../../dist/protocol/operations.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');

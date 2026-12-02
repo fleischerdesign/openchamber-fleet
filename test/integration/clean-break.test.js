@@ -10,8 +10,8 @@ import {
   compileMatcherDigest,
   connectProcess,
   openWorkspace,
-} from '../../dist/v1/operations.js';
-import { encodeControl, FrameDecoder } from '../../dist/v1/frame.js';
+} from '../../dist/protocol/operations.js';
+import { encodeControl, FrameDecoder } from '../../dist/protocol/frame.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const available = fs.existsSync(binary);

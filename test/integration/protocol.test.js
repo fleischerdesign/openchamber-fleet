@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { compileMatcherDigest } from '../../dist/v1/operations.js';
+import { compileMatcherDigest } from '../../dist/protocol/operations.js';
 import {
   connectProcess,
   downloadFile,
@@ -15,7 +15,7 @@ import {
   status,
   syncWorkspace,
   uploadFile,
-} from '../../dist/v1/operations.js';
+} from '../../dist/protocol/operations.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const available = fs.existsSync(binary);

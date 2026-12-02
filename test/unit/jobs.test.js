@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { loadConfig } from '../../dist/config.js';
-import { FleetJobRegistry } from '../../dist/plugin/jobs.js';
+import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
 
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-jobs-'));
 fs.writeFileSync(path.join(workspace, 'fleet.json'), JSON.stringify({
@@ -89,7 +89,7 @@ describe('background Fleet jobs', () => {
     const { ctx, notifications } = harness();
     const pending = deferred();
     const { executor, calls } = fakeExecutor('job-1', pending);
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
     const config = loadConfig(workspace);
     const record = await registry.start({
       config,
@@ -142,7 +142,7 @@ describe('background Fleet jobs', () => {
       sessionID: 'ses_2',
       startedAt: 30,
     }));
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
     const jobs = await registry.list('ses_1');
     assert.deepEqual(jobs.map((job) => job.jobId), ['job-b', 'job-a']);
     assert.deepEqual(await registry.list('ses_missing'), []);
@@ -163,7 +163,7 @@ describe('background Fleet jobs', () => {
       if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
       return { parentID: tree[sessionID] };
     };
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
     assert.deepEqual((await registry.list('ses_lead')).map((job) => job.jobId), ['job-2222222222222222']);
     assert.equal((await registry.status('job-2222222222222222', 'ses_lead')).jobId, 'job-2222222222222222');
     await assert.rejects(registry.status('job-2222222222222222', 'ses_sibling'), /another session/);
@@ -181,7 +181,7 @@ describe('background Fleet jobs', () => {
       if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
       return { parentID: tree[sessionID] };
     };
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
     const record = await registry.start({
       config,
       host: config.hosts.node,
@@ -210,7 +210,7 @@ describe('background Fleet jobs', () => {
       startedAt: Date.now(),
     }));
     ctx.session.get = async () => { throw new Error('session disappeared'); };
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
     assert.deepEqual(await registry.list('ses_lead'), []);
     await assert.rejects(
       registry.status('job-3333333333333333', 'ses_lead'),
@@ -223,7 +223,7 @@ describe('background Fleet jobs', () => {
     const { ctx, notifications } = harness();
     const pending = deferred();
     const { executor, calls } = fakeExecutor('job-2', pending);
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
     const config = loadConfig(workspace);
     await registry.start({
       config,
@@ -244,7 +244,7 @@ describe('background Fleet jobs', () => {
 
   test('stored running jobs are reported as interrupted after a runtime restart', async () => {
     const { ctx, notifications, storage } = harness();
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent');
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent');
     const key = 'fleet-job:test';
     storage.set(key, storedRecord());
     await registry.recoverInterrupted();
@@ -260,7 +260,7 @@ describe('background Fleet jobs', () => {
     const first = harness(workspace, shared);
     const second = harness(path.join(os.tmpdir(), 'fleet-other-project'), shared);
     first.storage.set('fleet-job:test', storedRecord());
-    const registry = new FleetJobRegistry(second.ctx, 'fleet-agent');
+    const registry = new InProcessJobRegistry(second.ctx, 'fleet-agent');
     await registry.recoverInterrupted();
     assert.equal(second.notifications.length, 0);
     assert.equal(first.storage.get('fleet-job:test').state, 'running');
@@ -270,7 +270,7 @@ describe('background Fleet jobs', () => {
     const { ctx, notifications, storage } = harness();
     const key = 'fleet-job:test';
     storage.set(key, storedRecord({ state: 'succeeded', exitCode: 0, notified: false }));
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent');
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent');
     await registry.recoverInterrupted();
     assert.equal(notifications.length, 1);
     assert.equal(notifications[0].resume, true);
@@ -287,7 +287,7 @@ describe('background Fleet jobs', () => {
     const { ctx } = harness(workspace);
     const pending = deferred();
     const { executor } = fakeExecutor('job-location', pending);
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
     const config = loadConfig(sessionDirectory);
     const record = await registry.start({
       config,
@@ -310,7 +310,7 @@ describe('background Fleet jobs', () => {
     ctx.storage.set = async () => {
       if (failPersistence) throw new Error('disk full');
     };
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
     const config = loadConfig(workspace);
     await registry.start({
       config,
@@ -336,7 +336,7 @@ describe('background Fleet jobs', () => {
     ctx.storage.set = async () => {
       if (failPersistence) throw new Error('disk full');
     };
-    const registry = new FleetJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
     const config = loadConfig(workspace);
     await registry.start({
       config,

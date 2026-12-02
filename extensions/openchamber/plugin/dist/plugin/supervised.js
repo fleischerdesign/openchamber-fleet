@@ -3,8 +3,8 @@ import { JobStore } from '../jobs/store.js';
 import { readHealthySupervisor, readLiveSupervisor } from '../jobs/health.js';
 import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
 import { DEFAULT_POLL_MS, RECONCILE_GRACE_MS, SUPERVISOR_PROTOCOL, isTerminal, jobHostOf, jobKey, newJobId, } from '../jobs/protocol.js';
-import { AgentError } from '../v1/errors.js';
-import { requestTransportFields } from './jobs.js';
+import { AgentError } from '../protocol/errors.js';
+import { requestTransportFields } from './in-process-jobs.js';
 import { isStoredJob, markNotified, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 function delay(ms) {

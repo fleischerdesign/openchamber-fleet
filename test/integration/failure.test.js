@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { AgentError } from '../../dist/v1/errors.js';
-import { compileMatcherDigest, connectProcess, openWorkspace, recoverWorkspace } from '../../dist/v1/operations.js';
+import { AgentError } from '../../dist/protocol/errors.js';
+import { compileMatcherDigest, connectProcess, openWorkspace, recoverWorkspace } from '../../dist/protocol/operations.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const available = fs.existsSync(binary);

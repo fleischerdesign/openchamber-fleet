@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
-import { acquireClaim, processOwner } from '../../dist/v1/claim.js';
+import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import {
   compileMatcherDigest,
   connectProcess,
@@ -18,10 +18,10 @@ import {
   syncWorkspace,
   unpinManifest,
   uploadFile,
-} from '../../dist/v1/operations.js';
-import { manifestDigest, scanWorkspace } from '../../dist/v1/workspace.js';
+} from '../../dist/protocol/operations.js';
+import { manifestDigest, scanWorkspace } from '../../dist/protocol/workspace.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
-import { FleetJobRegistry } from '../../dist/plugin/jobs.js';
+import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
 
 const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
 const available = fs.existsSync(binary);
@@ -684,7 +684,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         },
         session: { synthetic: async () => ({}) },
       };
-      const registry = new FleetJobRegistry(ctx, binary, {
+      const registry = new InProcessJobRegistry(ctx, binary, {
         connect: async () => connectProcess(binary),
         start: startExecCommand,
       });
