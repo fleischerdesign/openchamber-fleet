@@ -17,11 +17,11 @@ import {
 } from '../../dist/protocol/operations.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-legacy-state-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-legacy-state-'));
 const state = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
@@ -172,7 +172,7 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
           owner: 'session:derived',
         });
         assert.ok(derived.replicaId >= 1);
-        const derivedRoot = `${root}.fleet/replicas/${derived.replicaId}`;
+        const derivedRoot = `${root}.tug/replicas/${derived.replicaId}`;
         assert.equal(fs.readFileSync(path.join(derivedRoot, 'same.txt'), 'utf8'), 'identical\n');
         assert.equal(fs.readFileSync(path.join(derivedRoot, 'new.txt'), 'utf8'), 'new file\n');
       } finally {

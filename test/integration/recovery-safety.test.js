@@ -19,11 +19,11 @@ import {
   syncWorkspace,
 } from '../../dist/protocol/operations.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-recovery-safety-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-recovery-safety-'));
 const stateRoot = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = stateRoot;
+process.env.TUG_AGENT_STATE_DIR = stateRoot;
 fs.mkdirSync(stateRoot, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
@@ -104,13 +104,13 @@ function expectBlocked(error) {
 }
 
 async function withFault(fault, body) {
-  process.env.FLEET_AGENT_FAULT = fault;
+  process.env.TUG_AGENT_FAULT = fault;
   const client = await connectProcess(binary);
   try {
     return await body(client);
   } finally {
     client.close();
-    delete process.env.FLEET_AGENT_FAULT;
+    delete process.env.TUG_AGENT_FAULT;
   }
 }
 
@@ -582,7 +582,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
 
     // Persist `applying` for the mode change, then leave the directory absent: the first resume
     // creates it and crashes after its directory pass.
-    process.env.FLEET_AGENT_FAULT = 'crash:applying';
+    process.env.TUG_AGENT_FAULT = 'crash:applying';
     client = await connectProcess(binary);
     try {
       await assert.rejects(syncWorkspace(client, {
@@ -594,17 +594,17 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
       }));
     } finally {
       client.close();
-      delete process.env.FLEET_AGENT_FAULT;
+      delete process.env.TUG_AGENT_FAULT;
     }
     fs.rmSync(path.join(root, 'dir'), { recursive: true, force: true });
 
-    process.env.FLEET_AGENT_FAULT = 'crash:after-directories';
+    process.env.TUG_AGENT_FAULT = 'crash:after-directories';
     client = await connectProcess(binary);
     try {
       await assert.rejects(recoverWorkspace(client, name, root));
     } finally {
       client.close();
-      delete process.env.FLEET_AGENT_FAULT;
+      delete process.env.TUG_AGENT_FAULT;
     }
     const recreated = fs.lstatSync(path.join(root, 'dir'));
     assert.equal(recreated.isDirectory(), true);
@@ -857,7 +857,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
     } finally {
       client.close();
     }
-    process.env.FLEET_AGENT_FAULT = 'crash:applying';
+    process.env.TUG_AGENT_FAULT = 'crash:applying';
     client = await connectProcess(binary);
     try {
       await assert.rejects(syncWorkspace(client, {
@@ -865,7 +865,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
       }));
     } finally {
       client.close();
-      delete process.env.FLEET_AGENT_FAULT;
+      delete process.env.TUG_AGENT_FAULT;
     }
 
     const stateFile = path.join(stateOf(name), 'state.json');
@@ -953,7 +953,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         disk: (root) => fs.writeFileSync(path.join(root, 'p'), 'foreign\n'),
         after: { k: 'k\n', p: 'FLEET\n' },
         // No unlink: the third party rewrites the exact inode the grant named. Only the ctime in
-        // the journal identity can tell this apart from the object Fleet planned to replace.
+        // the journal identity can tell this apart from the object Tug planned to replace.
         third: (root) => fs.writeFileSync(path.join(root, 'p'), 'THIRD PARTY\n'),
         check: (root) => assert.equal(fs.readFileSync(path.join(root, 'p'), 'utf8'), 'THIRD PARTY\n'),
       },
@@ -1050,7 +1050,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         fs.mkdirSync(path.dirname(absolute), { recursive: true });
         fs.symlinkSync(target, absolute);
       }
-      process.env.FLEET_AGENT_FAULT = item.fault ?? 'crash:after-delete';
+      process.env.TUG_AGENT_FAULT = item.fault ?? 'crash:after-delete';
       client = await connectProcess(binary);
       try {
         await assert.rejects(syncWorkspace(client, {
@@ -1063,7 +1063,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         }));
       } finally {
         client.close();
-        delete process.env.FLEET_AGENT_FAULT;
+        delete process.env.TUG_AGENT_FAULT;
       }
 
       item.third(root);
@@ -1144,7 +1144,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         client.close();
       }
 
-      process.env.FLEET_AGENT_FAULT = 'crash:after-delete';
+      process.env.TUG_AGENT_FAULT = 'crash:after-delete';
       client = await connectProcess(binary);
       try {
         await openWorkspace(client, name, root);
@@ -1166,7 +1166,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         }
       } finally {
         client.close();
-        delete process.env.FLEET_AGENT_FAULT;
+        delete process.env.TUG_AGENT_FAULT;
       }
 
         item.third(derivedRoot);
@@ -1234,7 +1234,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
       fs.writeFileSync(path.join(root, 'foreign.txt'), 'foreign\n');
       fs.writeFileSync(path.join(root, 'out.txt'), 'old\n');
 
-      process.env.FLEET_AGENT_FAULT = `crash:${fault}`;
+      process.env.TUG_AGENT_FAULT = `crash:${fault}`;
       client = await connectProcess(binary);
       try {
         await assert.rejects(syncWorkspace(client, {
@@ -1253,7 +1253,7 @@ describe('recovery safety', { skip: !available && `agent binary not built at ${b
         }));
       } finally {
         client.close();
-        delete process.env.FLEET_AGENT_FAULT;
+        delete process.env.TUG_AGENT_FAULT;
       }
 
       const first = await recoverOnce(name, root);

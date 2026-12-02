@@ -29,9 +29,9 @@ function writeJson(file, value) {
 }
 
 const HOST = { ssh: 'philipp@10.0.0.5', port: 2222, root: '/w' };
-const CONFIG_DIR = temp('fleet-transport-config-');
-process.env.FLEET_CONFIG_DIR = CONFIG_DIR;
-process.env.FLEET_STATE_DIR = temp('fleet-transport-state-');
+const CONFIG_DIR = temp('tug-transport-config-');
+process.env.TUG_CONFIG_DIR = CONFIG_DIR;
+process.env.TUG_STATE_DIR = temp('tug-transport-state-');
 // The scratch tools read the host registry directly, and a legacy workspace consults it for policy.
 writeJson(path.join(CONFIG_DIR, 'hosts.json'), {
   version: 1,
@@ -39,8 +39,8 @@ writeJson(path.join(CONFIG_DIR, 'hosts.json'), {
 });
 
 function legacyWorkspace() {
-  const workspace = temp('fleet-transport-workspace-');
-  writeJson(path.join(workspace, 'fleet.json'), {
+  const workspace = temp('tug-transport-workspace-');
+  writeJson(path.join(workspace, 'tug.json'), {
     name: 'golden',
     hosts: { box: { ssh: HOST.ssh, port: HOST.port, root: HOST.root } },
     excludes: [],
@@ -94,13 +94,13 @@ function tool(tools, name) {
 }
 
 const ENDPOINT_ACTIONS = new Set([
-  'fleet.sync',
-  'fleet.exec',
-  'fleet.run',
-  'fleet.download',
-  'fleet.upload',
-  'fleet.recover',
-  'fleet.gc',
+  'tug.sync',
+  'tug.exec',
+  'tug.run',
+  'tug.download',
+  'tug.upload',
+  'tug.recover',
+  'tug.gc',
 ]);
 
 describe('endpoint-bound permission descriptors', () => {
@@ -123,22 +123,22 @@ describe('endpoint-bound permission descriptors', () => {
         return entry;
       };
 
-      const sync = await capture('fleet_sync', { host: 'box', mode: 'apply' }, 'fleet.sync');
+      const sync = await capture('tug_sync', { host: 'box', mode: 'apply' }, 'tug.sync');
       const syncGolden = '{"workspaceId":"golden","host":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}';
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
 
-      const exec = await capture('fleet_exec', { host: 'box', argv: ['true'] }, 'fleet.exec');
+      const exec = await capture('tug_exec', { host: 'box', argv: ['true'] }, 'tug.exec');
       const execGolden = `{"workspace":"golden","host":"box","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"golden","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","target":"workspace"}`;
       assert.equal(exec.resources[0], execGolden);
       assert.deepEqual(exec.save, [execGolden]);
 
-      const run = await capture('fleet_run', { host: 'box', argv: ['true'] }, 'fleet.run');
+      const run = await capture('tug_run', { host: 'box', argv: ['true'] }, 'tug.run');
       const runGolden = `{"workspace":"golden","host":"box","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"golden","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","target":"workspace","sync":"auto","excludes":[]}`;
       assert.equal(run.resources[0], runGolden);
       assert.deepEqual(run.save, [runGolden]);
 
-      const fetch = await capture('fleet_fetch', { host: 'box', artifact: 'art.txt', dest: 'out' }, 'fleet.download');
+      const fetch = await capture('tug_fetch', { host: 'box', artifact: 'art.txt', dest: 'out' }, 'tug.download');
       const fetchTarget = path.join(workspace, 'out', 'art.txt');
       assert.equal(
         fetch.resources[0],
@@ -146,31 +146,31 @@ describe('endpoint-bound permission descriptors', () => {
       );
 
       const upload = await capture(
-        'fleet_upload',
+        'tug_upload',
         { host: 'box', localPath: 'source.txt', remotePath: 'remote.txt' },
-        'fleet.upload',
+        'tug.upload',
       );
       assert.equal(
         upload.resources[0],
-        `box@philipp@10.0.0.5:2222:~/.cache/openchamber-fleet/scratch/7c3459631c0141eb:${path.join(workspace, 'source.txt')}->remote.txt`,
+        `box@philipp@10.0.0.5:2222:~/.cache/openchamber-tug/scratch/7c3459631c0141eb:${path.join(workspace, 'source.txt')}->remote.txt`,
       );
 
       const download = await capture(
-        'fleet_download',
+        'tug_download',
         { host: 'box', remotePath: 'remote.txt', localPath: 'out/downloaded.txt' },
-        'fleet.download',
+        'tug.download',
       );
       assert.equal(
         download.resources[0],
         `box@philipp@10.0.0.5:2222:/w:remote.txt->${path.join(workspace, 'out', 'downloaded.txt')}:replica:auto`,
       );
 
-      const recover = await capture('fleet_recover', { host: 'box', mode: 'recover' }, 'fleet.recover');
+      const recover = await capture('tug_recover', { host: 'box', mode: 'recover' }, 'tug.recover');
       const recoverGolden = '{"workspaceId":"golden","host":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","mode":"recover"}';
       assert.equal(recover.resources[0], recoverGolden);
       assert.deepEqual(recover.save, [recoverGolden]);
 
-      const gc = await capture('fleet_gc', { host: 'box' }, 'fleet.gc');
+      const gc = await capture('tug_gc', { host: 'box' }, 'tug.gc');
       const gcGolden = '{"workspaceId":"golden","host":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","dryRun":true,"minAgeMs":null}';
       assert.equal(gc.resources[0], gcGolden);
       assert.deepEqual(gc.save, [gcGolden]);
@@ -203,15 +203,15 @@ describe('host endpoint identity and plan tokens', () => {
     };
     assert.equal(
       syncPlanToken(input),
-      'fleet-plan-v2:d14df33b483f511175ad0f9aaf0651c508670e76f44cdd212db079bd47807cad',
+      'tug-plan-v2:d14df33b483f511175ad0f9aaf0651c508670e76f44cdd212db079bd47807cad',
     );
   });
 });
 
 describe('configuration documents keep the on-disk grammar', () => {
   test('hosts.json parses and saves byte-identically with the full field set', () => {
-    const workspace = temp('fleet-transport-hosts-roundtrip-');
-    const configDir = temp('fleet-transport-hosts-config-');
+    const workspace = temp('tug-transport-hosts-roundtrip-');
+    const configDir = temp('tug-transport-hosts-config-');
     const hostsFile = path.join(configDir, 'hosts.json');
     const fixture = `${JSON.stringify({
       version: 1,
@@ -239,10 +239,10 @@ describe('configuration documents keep the on-disk grammar', () => {
     assert.equal(fs.readFileSync(hostsFile, 'utf8'), fixture);
   });
 
-  test('a legacy fleet.json round-trips into a stable split registry without rewriting the legacy file', () => {
-    const workspace = temp('fleet-transport-legacy-roundtrip-');
-    const configDir = temp('fleet-transport-legacy-config-');
-    const legacyFile = path.join(workspace, 'fleet.json');
+  test('a legacy tug.json round-trips into a stable split registry without rewriting the legacy file', () => {
+    const workspace = temp('tug-transport-legacy-roundtrip-');
+    const configDir = temp('tug-transport-legacy-config-');
+    const legacyFile = path.join(workspace, 'tug.json');
     const fixture = `${JSON.stringify({
       name: 'legacy-golden',
       hosts: {
@@ -301,7 +301,7 @@ describe('configuration documents keep the on-disk grammar', () => {
 
 describe('detached job records keep the JobHost shape', () => {
   test('a spooled 0.14.0 StartRequest serializes ssh and port unchanged', () => {
-    const store = new JobStore(temp('fleet-transport-job-store-'));
+    const store = new JobStore(temp('tug-transport-job-store-'));
     store.ensure();
     const request = {
       version: 1,
@@ -312,7 +312,7 @@ describe('detached job records keep the JobHost shape', () => {
       host: { alias: 'box', ssh: 'philipp@10.0.0.5', port: 2222, root: '/w' },
       argv: ['true'],
       env: {},
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
       requestedAt: 1_700_000_000_000,
     };
     store.createRequest(request);
@@ -342,7 +342,7 @@ describe('detached job records keep the JobHost shape', () => {
 
 describe('admission is keyed by endpoint, not alias', () => {
   test('two aliases on the same ssh:port share one replica-capacity slot', async () => {
-    const store = new JobStore(temp('fleet-transport-admission-'));
+    const store = new JobStore(temp('tug-transport-admission-'));
     store.ensure();
     const calls = { connect: 0, start: 0 };
     const pendings = [];
@@ -376,7 +376,7 @@ describe('admission is keyed by endpoint, not alias', () => {
       directory: '/tmp',
       argv: ['true'],
       env: {},
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
       requestedAt: 100,
       maxReplicas: 1,
     };
@@ -418,7 +418,7 @@ describe('admission is keyed by endpoint, not alias', () => {
 describe('ssh argv', () => {
   test('is byte-identical for a fixed target', () => {
     assert.deepEqual(
-      sshArgs({ ssh: 'philipp@10.0.0.5', port: 2222 }, '/opt/fleet/bin/fleet-agent'),
+      sshArgs({ ssh: 'philipp@10.0.0.5', port: 2222 }, '/opt/tug/bin/tug-agent'),
       [
         '-T',
         '-o', 'BatchMode=yes',
@@ -428,7 +428,7 @@ describe('ssh argv', () => {
         '-o', 'ServerAliveCountMax=4',
         '-p', '2222',
         'philipp@10.0.0.5',
-        '/opt/fleet/bin/fleet-agent',
+        '/opt/tug/bin/tug-agent',
         'stdio',
       ],
     );

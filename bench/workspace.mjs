@@ -13,13 +13,13 @@ const option = (name, fallback) => {
 };
 
 const files = Number(option('--files', '200000'));
-const binary = option('--agent', process.env.FLEET_AGENT_BIN ?? 'agent/target/debug/fleet-agent');
-const base = option('--base', '/tmp/fleet-bench');
+const binary = option('--agent', process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
+const base = option('--base', '/tmp/tug-bench');
 const source = path.join(base, 'source');
 const replica = path.join(base, 'replica');
 const state = path.join(base, 'state');
 
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 
 async function buildSource() {
   await fsp.rm(base, { recursive: true, force: true });
@@ -34,7 +34,7 @@ async function buildSource() {
       ),
     );
   }
-  await fsp.writeFile(path.join(source, 'fleet.json'), JSON.stringify({ name: 'bench' }));
+  await fsp.writeFile(path.join(source, 'tug.json'), JSON.stringify({ name: 'bench' }));
 }
 
 const now = () => Number(process.hrtime.bigint() / 1000000n);

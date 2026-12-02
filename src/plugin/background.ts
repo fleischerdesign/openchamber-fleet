@@ -69,7 +69,7 @@ export class BackgroundJobs {
     } catch (error) {
       // Best effort: the pin expires on its own and must not change the job outcome.
       const reason = error instanceof Error ? error.message : String(error);
-      this.warn(`[openchamber-fleet] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
+      this.warn(`[openchamber-tug] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
     }
   }
 

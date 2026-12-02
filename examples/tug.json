@@ -4,7 +4,7 @@
     "workstation": {
       "ssh": "philipp@10.10.100.20",
       "port": 22,
-      "root": "~/.cache/openchamber-fleet/my-project"
+      "root": "~/.cache/openchamber-tug/my-project"
     }
   },
   "excludes": ["target/", "node_modules/", ".direnv/", "dist/"],

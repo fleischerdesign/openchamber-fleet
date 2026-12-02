@@ -22,12 +22,12 @@ import {
   saveDefaults,
 } from '../../dist/config.js';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-config-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-config-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 function writeConfig(value) {
   const dir = fs.mkdtempSync(path.join(tmp, 'ws-'));
-  fs.writeFileSync(path.join(dir, 'fleet.json'), typeof value === 'string' ? value : JSON.stringify(value));
+  fs.writeFileSync(path.join(dir, 'tug.json'), typeof value === 'string' ? value : JSON.stringify(value));
   return dir;
 }
 
@@ -47,7 +47,7 @@ function aliasesOf(workspace, configDir) {
   return Object.keys(loadConfig(workspace, { configDir }).hosts).sort();
 }
 
-describe('fleet.json validation (CFG-01…CFG-08)', () => {
+describe('tug.json validation (CFG-01…CFG-08)', () => {
   test('rejects a missing file', () => {
     const configDir = fs.mkdtempSync(path.join(tmp, 'missing-config-'));
     assert.throws(() => loadConfig(tmp, { configDir }), (error) => error.code === 'config-missing');
@@ -93,7 +93,7 @@ describe('fleet.json validation (CFG-01…CFG-08)', () => {
 
   test('defaults the replica root from the workspace name', () => {
     const dir = writeConfig({ name: 'proj', hosts: { a: { ssh: 'u@h' } } });
-    assert.equal(loadConfig(dir).hosts.a.root, '~/.cache/openchamber-fleet/proj');
+    assert.equal(loadConfig(dir).hosts.a.root, '~/.cache/openchamber-tug/proj');
   });
 
   test('accepts 1000 excludes', () => {
@@ -116,7 +116,7 @@ describe('split host registry and project configuration', () => {
       configDir,
     });
 
-    assert.equal(fs.existsSync(path.join(workspace, 'fleet.json')), false);
+    assert.equal(fs.existsSync(path.join(workspace, 'tug.json')), false);
     assert.equal(path.dirname(documents.hostsFile), configDir);
     assert.equal(path.dirname(documents.projectFile), path.join(configDir, 'workspaces'));
 
@@ -152,7 +152,7 @@ describe('split host registry and project configuration', () => {
     assert.deepEqual(secondConfig.excludes, ['target/']);
   });
 
-  test('a real project without a project file is CONFIG_MISSING until fleet init', () => {
+  test('a real project without a project file is CONFIG_MISSING until tug init', () => {
     const workspace = fs.mkdtempSync(path.join(tmp, 'missing-project-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'missing-config-'));
     fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
@@ -162,7 +162,7 @@ describe('split host registry and project configuration', () => {
 
     assert.throws(
       () => loadConfig(workspace, { configDir }),
-      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+      (error) => error.code === 'config-missing' && /tug init/.test(error.details?.hint ?? ''),
     );
     const documents = loadConfigDocuments(workspace, { configDir });
     assert.equal(documents.configMissing, true);
@@ -230,7 +230,7 @@ describe('split host registry and project configuration', () => {
 
     assert.throws(
       () => loadSessionConfig(workspace, { configDir }),
-      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+      (error) => error.code === 'config-missing' && /tug init/.test(error.details?.hint ?? ''),
     );
   });
 
@@ -422,7 +422,7 @@ describe('split host registry and project configuration', () => {
     );
   });
 
-  test('init migrates a legacy fleet.json without losing project settings', () => {
+  test('init migrates a legacy tug.json without losing project settings', () => {
     const workspace = writeConfig({
       name: 'legacy',
       hosts: { old: { ssh: 'u@old', port: 2222, root: '/srv/old' } },
@@ -443,7 +443,7 @@ describe('split host registry and project configuration', () => {
     assert.equal(migrated.hosts.old.transport.ssh, 'u@old');
     assert.equal(migrated.hosts.old.transport.port, 2222);
     assert.equal(migrated.hosts.old.root, '/srv/old');
-    assert.equal(migrated.hosts.new.root, '~/.cache/openchamber-fleet/legacy');
+    assert.equal(migrated.hosts.new.root, '~/.cache/openchamber-tug/legacy');
     assert.deepEqual(migrated.excludes, ['secret/']);
     assert.deepEqual(migrated.env, { TOKEN: 'token' });
     assert.equal(migrated.shell, 'zsh');
@@ -643,7 +643,7 @@ describe('split host registry and project configuration', () => {
     const documents = loadConfigDocuments(workspace, { configDir });
     assert.equal(documents.legacy, true);
 
-    fs.writeFileSync(path.join(workspace, 'fleet.json'), JSON.stringify({
+    fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
       name: 'changed',
       hosts: { old: { ssh: 'u@other' } },
     }));
@@ -769,7 +769,7 @@ describe('split host registry and project configuration', () => {
     assert.deepEqual(editable.hosts.hosts, {});
   });
 
-  test('a split project is not reported as legacy while fleet.json remains', () => {
+  test('a split project is not reported as legacy while tug.json remains', () => {
     const workspace = writeConfig({ name: 'legacy', hosts: { old: { ssh: 'u@h' } } });
     const configDir = fs.mkdtempSync(path.join(tmp, 'editor-legacy-config-'));
     initProjectConfig(workspace, { alias: 'new', ssh: 'u@h', configDir });
@@ -798,7 +798,7 @@ describe('split host registry and project configuration', () => {
     assert.equal(saved.project.hosts[0], 'build');
     assert.equal(saved.project.scope, 'checkout');
     const loaded = loadConfig(workspace, { configDir });
-    assert.equal(loaded.hosts.build.root, '~/.cache/openchamber-fleet/' + loaded.name);
+    assert.equal(loaded.hosts.build.root, '~/.cache/openchamber-tug/' + loaded.name);
   });
 });
 
@@ -816,7 +816,7 @@ describe('projectless default workspace', () => {
     assert.throws(() => loadSessionConfig(chat, { configDir }), (error) => error.code === 'config-missing');
     assert.throws(
       () => loadSessionConfig(unconfigured, { configDir }),
-      (error) => error.code === 'config-missing' && /fleet init/.test(error.details?.hint ?? ''),
+      (error) => error.code === 'config-missing' && /tug init/.test(error.details?.hint ?? ''),
     );
 
     const saved = saveDefaults(project, { configDir });
@@ -956,12 +956,12 @@ describe('host policy and checkout identity', () => {
     initProjectConfig(workspace, {
       alias: 'node',
       ssh: 'u@h',
-      root: '/srv/fleet',
+      root: '/srv/tug',
       scope: 'checkout',
       configDir,
     });
     const loaded = loadConfig(workspace, { configDir });
-    assert.equal(loaded.hosts.node.root, `/srv/fleet/${loaded.name}`);
+    assert.equal(loaded.hosts.node.root, `/srv/tug/${loaded.name}`);
   });
 
   test('legacy aliases still follow the shared allowlist', () => {

@@ -20,9 +20,9 @@ pub const REPLICA_STATE_DIR: &str = "replicas";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
-    /// Fleet created the root (or the derived replica). It owns the whole non-excluded area.
+    /// Tug created the root (or the derived replica). It owns the whole non-excluded area.
     Created,
-    /// Fleet took over an existing root with `adopt=true`. It owns the paths it recorded plus
+    /// Tug took over an existing root with `adopt=true`. It owns the paths it recorded plus
     /// paths that did not exist; anything else needs a grant.
     Adopted,
 }
@@ -135,7 +135,7 @@ pub fn root_consent_digest(
     actual: &RootIdentity,
 ) -> String {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"fleet-root-consent\0");
+    bytes.extend_from_slice(b"tug-root-consent\0");
     bytes.extend_from_slice(state.as_os_str().as_bytes());
     bytes.push(0);
     bytes.extend_from_slice(root.as_os_str().as_bytes());
@@ -156,7 +156,7 @@ pub struct WorkspaceState {
     /// missing value only disables the fast no-op path.
     #[serde(default, rename = "policyDigest")]
     pub policy_digest: Option<String>,
-    /// Fleet-created or adopted. A legacy state without this field is adopted.
+    /// Tug-created or adopted. A legacy state without this field is adopted.
     #[serde(default)]
     pub origin: Origin,
     /// Durable ownership consent, valid only for its matcher digest and the current root identity.
@@ -291,7 +291,7 @@ pub fn free_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// One materialized tree: replica 0 (the configured root, whose state lives in the workspace
-/// state directory) or a derived replica (`<root>.fleet/replicas/<id>`).
+/// state directory) or a derived replica (`<root>.tug/replicas/<id>`).
 #[derive(Clone)]
 pub struct Replica {
     pub workspace_id: String,
@@ -366,7 +366,7 @@ impl Replica {
                 generation: 0,
                 manifest: Manifest::empty(),
                 policy_digest: None,
-                // Fleet creates derived replica roots and materializes them from the store.
+                // Tug creates derived replica roots and materializes them from the store.
                 origin: Origin::Created,
                 ownership: None,
                 policy: None,
@@ -483,21 +483,21 @@ pub fn store_root_for(id: u64, state: &Path) -> PathBuf {
         .unwrap_or_else(|| state.to_path_buf())
 }
 
-/// `<root>.fleet`, the sibling directory that stores derived replica roots. It is never a child
+/// `<root>.tug`, the sibling directory that stores derived replica roots. It is never a child
 /// of the managed root, so the managed manifest never sees it.
-pub fn fleet_dir(root: &Path) -> PathBuf {
+pub fn tug_dir(root: &Path) -> PathBuf {
     let name = root
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_else(|| "workspace".into());
-    root.with_file_name(format!("{name}.fleet"))
+    root.with_file_name(format!("{name}.tug"))
 }
 
 pub fn replica_root(root: &Path, id: u64) -> PathBuf {
     if id == 0 {
         return root.to_path_buf();
     }
-    fleet_dir(root).join("replicas").join(id.to_string())
+    tug_dir(root).join("replicas").join(id.to_string())
 }
 
 pub fn replica_state(state: &Path, id: u64) -> PathBuf {
@@ -648,7 +648,7 @@ pub fn validate_workspace_id(id: &str) -> Result<(), String> {
     if valid {
         if id.ends_with(".managed-legacy") {
             return Err(format!(
-                "INVALID_REQUEST invalid workspace id {id:?}: the .managed-legacy suffix is reserved for Fleet's conversion backup"
+                "INVALID_REQUEST invalid workspace id {id:?}: the .managed-legacy suffix is reserved for Tug's conversion backup"
             ));
         }
         Ok(())
@@ -806,7 +806,7 @@ pub fn registry_lock() -> Result<File, String> {
     Ok(file)
 }
 
-/// A name Fleet itself uses in the state root: crash tombstones (`.remove-*`), the registry lock
+/// A name Tug itself uses in the state root: crash tombstones (`.remove-*`), the registry lock
 /// file and the `.managed-legacy` conversion backup. Such an entry is never a registered
 /// workspace, even when it still holds a `state.json` or `manifest.json`.
 pub fn is_internal_state_name(name: &str) -> bool {
@@ -818,12 +818,12 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
     let entries = match fs::read_dir(&base) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            assert_fleet_dir_safe(root)?;
+            assert_tug_dir_safe(root)?;
             return Ok(());
         }
         Err(error) => return Err(io_message(error)),
     };
-    let our_fleet = fleet_dir(root);
+    let our_tug = tug_dir(root);
     for entry in entries {
         let entry = entry.map_err(|error| {
             format!("WORKSPACE_ROOT_CONFLICT cannot read the workspace registry: {error}")
@@ -862,14 +862,14 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             continue;
         };
         let other_root = canonicalize_lenient(Path::new(&stored_root))?;
-        let other_fleet = fleet_dir(&other_root);
+        let other_tug = tug_dir(&other_root);
         let overlaps = |left: &Path, right: &Path| {
             left == right || left.starts_with(right) || right.starts_with(left)
         };
         if overlaps(root, &other_root)
-            || overlaps(&our_fleet, &other_root)
-            || overlaps(root, &other_fleet)
-            || overlaps(&our_fleet, &other_fleet)
+            || overlaps(&our_tug, &other_root)
+            || overlaps(root, &other_tug)
+            || overlaps(&our_tug, &other_tug)
         {
             return Err(format!(
                 "WORKSPACE_ROOT_CONFLICT root {} overlaps workspace {other} at {}; use a distinct, non-nested root per workspace",
@@ -878,26 +878,26 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             ));
         }
     }
-    assert_fleet_dir_safe(root)?;
+    assert_tug_dir_safe(root)?;
     Ok(())
 }
 
 /// The derived-replica directory is a sibling of the managed root. It must be a real directory,
-/// never a symlink: a symlinked `.fleet` would let derived replicas escape the root guard.
-pub fn assert_fleet_dir_safe(root: &Path) -> Result<(), String> {
-    let fleet = fleet_dir(root);
-    match fs::symlink_metadata(&fleet) {
+/// never a symlink: a symlinked `.tug` would let derived replicas escape the root guard.
+pub fn assert_tug_dir_safe(root: &Path) -> Result<(), String> {
+    let tug = tug_dir(root);
+    match fs::symlink_metadata(&tug) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return Err(format!(
                     "WORKSPACE_ROOT_CONFLICT replica directory {} must not be a symlink",
-                    fleet.display()
+                    tug.display()
                 ));
             }
             if !metadata.is_dir() {
                 return Err(format!(
                     "WORKSPACE_ROOT_CONFLICT replica directory {} is not a directory",
-                    fleet.display()
+                    tug.display()
                 ));
             }
         }
@@ -905,7 +905,7 @@ pub fn assert_fleet_dir_safe(root: &Path) -> Result<(), String> {
         Err(error) => return Err(io_message(error)),
     }
     for child in ["replicas", "trash"] {
-        let path = fleet.join(child);
+        let path = tug.join(child);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -937,7 +937,7 @@ pub fn assert_replica_state_dir_safe(state: &Path) -> Result<(), String> {
     }
 }
 
-/// A derived replica root must not overlap another workspace's real root, its `.fleet`, or the
+/// A derived replica root must not overlap another workspace's real root, its `.tug`, or the
 /// workspace's own root.
 pub fn assert_replica_root_available(
     id: &str,
@@ -987,7 +987,7 @@ pub fn assert_replica_root_available(
             canonicalize_lenient(Path::new(&value.root))?
         } else if scratch_file.exists() {
             // An unreadable scratch entry cannot prove ownership; it must not block a replica for
-            // another workspace. A readable entry still claims its root and `.fleet`.
+            // another workspace. A readable entry still claims its root and `.tug`.
             let Ok(text) = fs::read_to_string(&scratch_file) else {
                 continue;
             };
@@ -998,13 +998,13 @@ pub fn assert_replica_root_available(
         } else {
             continue;
         };
-        let other_fleet = fleet_dir(&other_root);
+        let other_tug = tug_dir(&other_root);
         if replica_root == other_root
             || replica_root.starts_with(&other_root)
             || other_root.starts_with(replica_root)
-            || replica_root == other_fleet
-            || replica_root.starts_with(&other_fleet)
-            || other_fleet.starts_with(replica_root)
+            || replica_root == other_tug
+            || replica_root.starts_with(&other_tug)
+            || other_tug.starts_with(replica_root)
         {
             return Err(format!(
                 "WORKSPACE_ROOT_CONFLICT replica root {} collides with workspace {other} at {}",
@@ -1072,9 +1072,9 @@ pub fn test_state_root() -> Option<PathBuf> {
 }
 
 /// The state root override shared by the workspace and installation identity. Production reads
-/// `FLEET_AGENT_STATE_DIR`; a test without a per-thread root uses the same process default.
+/// `TUG_AGENT_STATE_DIR`; a test without a per-thread root uses the same process default.
 pub fn state_env_root() -> Option<PathBuf> {
-    std::env::var_os("FLEET_AGENT_STATE_DIR").map(PathBuf::from)
+    std::env::var_os("TUG_AGENT_STATE_DIR").map(PathBuf::from)
 }
 
 pub fn state_root() -> PathBuf {
@@ -1088,7 +1088,7 @@ pub fn state_root() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/state/fleet-agent/workspaces")
+    home.join(".local/state/tug-agent/workspaces")
 }
 
 /// Refresh a workspace from disk after its lease was acquired, so the caller
@@ -1770,7 +1770,7 @@ pub fn open_unmanaged(
         ) {
             trash.extend(paths);
         } else {
-            eprintln!("fleet-agent: opportunistic scratch sweep failed; continuing the open");
+            eprintln!("tug-agent: opportunistic scratch sweep failed; continuing the open");
         }
         workspace = Workspace {
             id: id.to_string(),
@@ -1814,7 +1814,7 @@ fn remove_scratch_trash(path: &Path) {
 
 /// A crashed removal or TTL sweep leaves `.remove-<id>@<stamp>` under the state base. It is already
 /// staged for deletion; read its root from `scratch.json`/`state.json`, collect the root's
-/// `<root>.fleet/trash` entries, and collect the staged state itself. Deletion happens after the
+/// `<root>.tug/trash` entries, and collect the staged state itself. Deletion happens after the
 /// registry lock is released by the caller.
 fn collect_scratch_leftovers(base: &Path, trash: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(base) else {
@@ -1836,9 +1836,9 @@ fn collect_scratch_leftovers(base: &Path, trash: &mut Vec<PathBuf>) {
                 .map(PathBuf::from)
         });
         if let Some(root) = root {
-            let fleet = fleet_dir(&root);
-            if real_dir(&fleet) {
-                let root_trash = fleet.join("trash");
+            let tug = tug_dir(&root);
+            if real_dir(&tug) {
+                let root_trash = tug.join("trash");
                 if real_dir(&root_trash) {
                     if let Ok(children) = fs::read_dir(&root_trash) {
                         for child in children.flatten() {
@@ -1889,14 +1889,14 @@ fn sweep_scratch_locked(
             continue;
         }
         let root = PathBuf::from(&scratch.root);
-        if assert_fleet_dir_safe(&root).is_err() {
+        if assert_tug_dir_safe(&root).is_err() {
             continue;
         }
         let lock = match acquire_scratch_exclusive(&state) {
             Ok(Some(lock)) => lock,
             Ok(None) => continue,
             Err(error) => {
-                eprintln!("fleet-agent: could not lock expired scratch {id}: {error}; continuing");
+                eprintln!("tug-agent: could not lock expired scratch {id}: {error}; continuing");
                 continue;
             }
         };
@@ -1928,7 +1928,7 @@ fn sweep_scratch_locked(
         let mut moves = Vec::new();
         let mut root_trash = None;
         if delete_root {
-            let trash_dir = fleet_dir(&root).join("trash");
+            let trash_dir = tug_dir(&root).join("trash");
             match ensure_dir(&trash_dir) {
                 Ok(()) => {
                     let destination = trash_dir.join(format!("{id}-{stamp}"));
@@ -1936,7 +1936,7 @@ fn sweep_scratch_locked(
                     root_trash = Some(destination);
                 }
                 Err(error) => eprintln!(
-                    "fleet-agent: could not prepare scratch trash {}: {error}; keeping the root",
+                    "tug-agent: could not prepare scratch trash {}: {error}; keeping the root",
                     trash_dir.display()
                 ),
             }
@@ -1950,7 +1950,7 @@ fn sweep_scratch_locked(
                 }
                 trash.push(state_trash);
             }
-            Err(error) => eprintln!("fleet-agent: could not expire scratch {id}: {error}"),
+            Err(error) => eprintln!("tug-agent: could not expire scratch {id}: {error}"),
         }
         drop(lock);
     }
@@ -1989,7 +1989,7 @@ pub fn preview_replica(id: &str, root_input: &str, replica_id: u64) -> Result<Re
             .ok_or_else(|| format!("RECOVERY_REQUIRED replica {replica_id} has a stale journal"))?;
         ensure_journal_schema(&value)?;
         return Err(format!(
-            "RECOVERY_REQUIRED replica {replica_id} has a stale journal; run fleet recover"
+            "RECOVERY_REQUIRED replica {replica_id} has a stale journal; run tug recover"
         ));
     }
     Ok(replica)
@@ -2191,7 +2191,7 @@ mod tests {
 
     fn temp_state(name: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "fleet-agent-workspace-{}-{}",
+            "tug-agent-workspace-{}-{}",
             name,
             std::process::id()
         ));
@@ -2371,7 +2371,7 @@ mod tests {
         let _guard = set_test_state_root(base.clone());
         let old_root = base.join("old-root");
         fs::create_dir_all(old_root.join("data")).unwrap();
-        let root_trash = old_root.with_file_name("old-root.fleet").join("trash");
+        let root_trash = old_root.with_file_name("old-root.tug").join("trash");
         fs::create_dir_all(root_trash.join("old-eviction")).unwrap();
         fs::write(root_trash.join("old-eviction/payload"), "x").unwrap();
         let tombstone = base.join(".remove-old@123");

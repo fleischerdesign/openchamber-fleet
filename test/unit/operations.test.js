@@ -6,7 +6,7 @@ import { after, describe, test } from 'node:test';
 import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-operations-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 describe('admin request timeouts', () => {
@@ -214,7 +214,7 @@ describe('recover accept-root without a journal', () => {
     await assert.rejects(
       recoverWorkspace(client, 'workspace', '/replica', 'recover', undefined, digest),
       (error) => error.code === 'INVALID_REQUEST'
-        && error.message.includes(`fleet sync --apply --accept-root 0:${digest}`),
+        && error.message.includes(`tug sync --apply --accept-root 0:${digest}`),
     );
   });
 });
@@ -283,7 +283,7 @@ describe('plan approval binding', () => {
 
   test('binds host, root, policy and desired state', () => {
     const token = syncPlanToken(baseToken);
-    assert.match(token, /^fleet-plan-v2:/);
+    assert.match(token, /^tug-plan-v2:/);
     assert.notEqual(syncPlanToken({ ...baseToken, hostIdentity: 'u@other:22' }), token);
     assert.notEqual(syncPlanToken({ ...baseToken, workspaceId: 'other' }), token);
     assert.notEqual(syncPlanToken({ ...baseToken, root: '/srv/other' }), token);

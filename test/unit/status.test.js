@@ -8,7 +8,7 @@ describe('replica status labels', () => {
     const state = replicaState({ generation: 0, recovery: false });
     assert.equal(state.label, 'Not synced');
     assert.equal(state.tone, 'warning');
-    assert.match(state.nextStep, /fleet_sync/);
+    assert.match(state.nextStep, /tug_sync/);
   });
 
   test('a synced replica is ready', () => {
@@ -21,7 +21,7 @@ describe('replica status labels', () => {
     const state = replicaState({ generation: 3, recovery: true });
     assert.equal(state.label, 'Recovery needed');
     assert.equal(state.tone, 'error');
-    assert.match(state.nextStep, /fleet_recover/);
+    assert.match(state.nextStep, /tug_recover/);
   });
 });
 

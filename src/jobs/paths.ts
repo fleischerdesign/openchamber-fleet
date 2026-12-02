@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDir, readJsonFile, removeFile, writeJsonAtomic } from './io.js';
+import { stateDirOverride } from '../migrate.js';
 import {
   isRuntimePointer,
   isServiceHeartbeat,
@@ -19,9 +20,9 @@ function homeOf(env: NodeJS.ProcessEnv): string {
 
 /** State root from configuration and HOME only; never from the runtime pointer. */
 export function configuredStateRoot(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.FLEET_STATE_DIR;
+  const override = stateDirOverride(env);
   if (override && path.isAbsolute(override)) return path.resolve(override);
-  return path.join(homeOf(env), '.local', 'state', 'openchamber-fleet');
+  return path.join(homeOf(env), '.local', 'state', 'openchamber-tug');
 }
 
 function runtimeIdentity(env: NodeJS.ProcessEnv): string {
@@ -40,7 +41,7 @@ function safeUserName(): string {
 
 /** Directory for the service heartbeat and the pointer to the state root. */
 export function runtimeStateDir(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(os.tmpdir(), `openchamber-fleet-${runtimeIdentity(env)}`);
+  return path.join(os.tmpdir(), `openchamber-tug-${runtimeIdentity(env)}`);
 }
 
 export function runtimePointerPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -103,7 +104,7 @@ export function removeServiceHeartbeat(env: NodeJS.ProcessEnv = process.env): vo
  * OpenCode from splitting the two halves of the spool.
  */
 export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.FLEET_STATE_DIR;
+  const override = stateDirOverride(env);
   if (override && path.isAbsolute(override)) return path.resolve(override);
   const pointer = readRuntimePointer(env);
   if (pointer && path.isAbsolute(pointer.stateRoot)) return path.resolve(pointer.stateRoot);

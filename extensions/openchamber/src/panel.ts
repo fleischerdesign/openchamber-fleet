@@ -100,7 +100,7 @@ async function service(path: string, body: Record<string, unknown>): Promise<unk
   });
   const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { message?: string }; result?: unknown };
   if (response.status < 200 || response.status >= 300 || parsed.ok === false) {
-    throw new Error(parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`);
+    throw new Error(parsed.error?.message ?? `Tug service returned HTTP ${response.status}`);
   }
   return parsed.result ?? parsed;
 }
@@ -114,14 +114,14 @@ async function loadDocuments(directory: string): Promise<ConfigDocuments> {
   const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { code?: string; message?: string }; result?: ConfigDocuments };
   if (response.status < 200 || response.status >= 300 || parsed.ok === false || !parsed.result) {
     throw new PanelRequestError(
-      parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`,
+      parsed.error?.message ?? `Tug service returned HTTP ${response.status}`,
       parsed.error?.code,
     );
   }
   return parsed.result;
 }
 
-interface FleetDefaults {
+interface TugDefaults {
   version?: number;
   directory?: string;
 }
@@ -129,7 +129,7 @@ interface FleetDefaults {
 async function loadDefault(): Promise<void> {
   try {
     const response = await host.serviceRequest({ method: 'GET', path: '/default', body: '' });
-    const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; result?: FleetDefaults };
+    const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; result?: TugDefaults };
     if (response.status < 200 || response.status >= 300 || parsed.ok === false) return;
     const value = parsed.result?.directory ?? '';
     defaultDirectory.value = value;
@@ -149,7 +149,7 @@ async function saveDefault(value: string | null): Promise<void> {
   });
   const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { message?: string } };
   if (response.status < 200 || response.status >= 300 || parsed.ok === false) {
-    throw new Error(parsed.error?.message ?? `Fleet service returned HTTP ${response.status}`);
+    throw new Error(parsed.error?.message ?? `Tug service returned HTTP ${response.status}`);
   }
   await loadDefault();
 }
@@ -279,7 +279,7 @@ function fill(documents: ConfigDocuments, directory: string): void {
     : problems > 0
       ? ` · ${problems} need attention`
       : '';
-  const legacy = documents.legacy ? ' Legacy fleet.json detected; saving migrates it to local configuration.' : '';
+  const legacy = documents.legacy ? ' Legacy tug.json detected; saving migrates it to local configuration.' : '';
   const warning = explicit !== undefined && (explicit.length === 0 || problems > 0);
   const missing = panelProjectNotice(documents.configMissing);
   if (missing) {
@@ -295,7 +295,7 @@ async function load(): Promise<void> {
   const active = currentDirectory;
   if (!active) return;
   const version = ++loadVersion;
-  showNotice('Loading Fleet configuration…');
+  showNotice('Loading Tug configuration…');
   try {
     const documents = await loadDocuments(active);
     if (currentDirectory !== active || version !== loadVersion) return;
@@ -320,7 +320,7 @@ async function load(): Promise<void> {
 host.onReady((ready) => {
   applyHostReady(ready, document.documentElement);
   currentDirectory = ready.directory;
-  directory.textContent = currentDirectory ?? 'Open a project to configure Fleet.';
+  directory.textContent = currentDirectory ?? 'Open a project to configure Tug.';
   void loadDefault();
   if (currentDirectory) void load();
 });
@@ -328,7 +328,7 @@ host.onReady((ready) => {
 host.onDirectory((value) => {
   loadVersion += 1;
   currentDirectory = value;
-  directory.textContent = value ?? 'Open a project to configure Fleet.';
+  directory.textContent = value ?? 'Open a project to configure Tug.';
   result.hidden = true;
   if (value) void load();
   else {
@@ -389,7 +389,7 @@ save.addEventListener('click', () => {
       if (currentDirectory !== active) return;
       drafts.delete(active);
       fill(saved, active);
-      showNotice('Local Fleet configuration saved. Nothing was written to the repository.', 'success');
+      showNotice('Local Tug configuration saved. Nothing was written to the repository.', 'success');
     } catch (error) {
       if (currentDirectory !== active) return;
       showNotice(error instanceof Error ? error.message : String(error), 'error');

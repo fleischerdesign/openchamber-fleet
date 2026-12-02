@@ -16,8 +16,8 @@
                 "minor": 3
               },
               "client": {
-                "name": "fleet",
-                "version": "0.2.0",
+                "name": "tug",
+                "version": "0.16.0",
                 "instance": "test"
               },
               "capabilities": [
@@ -76,7 +76,7 @@
                 "minor": 0
               },
               "client": {
-                "name": "fleet"
+                "name": "tug"
               }
             }
           }

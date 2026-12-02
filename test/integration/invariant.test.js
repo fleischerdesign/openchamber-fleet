@@ -6,11 +6,11 @@ import { after, describe, test } from 'node:test';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
 import { runWorkspace } from '../../dist/run.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-invariant-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-invariant-'));
 const state = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 

@@ -1,16 +1,16 @@
-# fleet-connector operations
+# tug-connector operations
 
-`fleet-connector` is the node-side service that accepts iroh connections and runs one
-`fleet-agent stdio` session per connection. The controller-side helper is `fleet-iroh`;
+`tug-connector` is the node-side service that accepts iroh connections and runs one
+`tug-agent stdio` session per connection. The controller-side helper is `tug-iroh`;
 its `connect` mode bridges one local stdio session to one node.
 
 ## Install with the NixOS module
 
 ```nix
 {
-  imports = [ inputs.openchamber-fleet.nixosModules.fleet-connector ];
+  imports = [ inputs.openchamber-tug.nixosModules.tug-connector ];
 
-  services.openchamber-fleet-connector = {
+  services.openchamber-tug-connector = {
     enable = true;
     allowlist = [
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef workstation"
@@ -19,8 +19,8 @@ its `connect` mode bridges one local stdio session to one node.
 }
 ```
 
-The module generates `/etc/openchamber-fleet/connector.json`, creates the
-`fleet-connector` user and group, and runs the service. The defaults bind
+The module generates `/etc/openchamber-tug/connector.json`, creates the
+`tug-connector` user and group, and runs the service. The defaults bind
 `0.0.0.0:4433` UDP and use the n0 relay. Set `package` or `agentPackage` only when you do not use
 the flake wrapper. Without the module, run the binary directly with a config that matches
 `transport/src/config.rs`; unknown keys and relative paths are rejected.
@@ -30,19 +30,19 @@ unit definition but does not restart a running connector, so a configuration cha
 every live session. Restart it explicitly when you want the new configuration to take effect:
 
 ```sh
-systemctl restart fleet-connector
+systemctl restart tug-connector
 ```
 
 ## Node key and identity
 
 The connector creates its key at `keyFile` (default
-`/var/lib/openchamber-fleet-connector/iroh.key`) with mode 0600 on first use. The parent state
+`/var/lib/openchamber-tug-connector/iroh.key`) with mode 0600 on first use. The parent state
 directory is created 0700 and owned by the service user. Start the service once and read the node
 ID from the journal, or run `id` as the service user after creating the state directory:
 
 ```sh
-sudo install -d -o fleet-connector -g fleet-connector -m 0700 /var/lib/openchamber-fleet-connector
-sudo -u fleet-connector /path/to/fleet-connector id --config /etc/openchamber-fleet/connector.json
+sudo install -d -o tug-connector -g tug-connector -m 0700 /var/lib/openchamber-tug-connector
+sudo -u tug-connector /path/to/tug-connector id --config /etc/openchamber-tug/connector.json
 ```
 
 Put that 64-character lowercase hex ID in the controller's host entry. The controller names the
@@ -51,10 +51,10 @@ node, and the node names the controller; there is no shared secret and no trust 
 ## Allowlist
 
 The allowlist holds one `<64 hex> [label]` entry per line. Blank lines and lines starting with `#`
-are ignored. Get a controller ID with `fleet-iroh id --key <path>` on the controller and put it in
-`services.openchamber-fleet-connector.allowlist`, or point `allowlistFile` at a managed file. Set
+are ignored. Get a controller ID with `tug-iroh id --key <path>` on the controller and put it in
+`services.openchamber-tug-connector.allowlist`, or point `allowlistFile` at a managed file. Set
 exactly one of the two. The module writes the inline list to
-`/etc/openchamber-fleet/allowlist`. A managed file must be owned by root or the connector user and
+`/etc/openchamber-tug/allowlist`. A managed file must be owned by root or the connector user and
 must not be group/other writable.
 
 The connector re-reads the file for every accept and revalidates live sessions every
@@ -97,7 +97,7 @@ A 0.14 controller cannot read a protocol-3 supervisor lock and cannot clear it. 
 from a protocol-3 release, remove `supervisor.lock` from the controller's state root by hand:
 
 ```sh
-rm "${FLEET_STATE_DIR:-$HOME/.local/state/openchamber-fleet}/supervisor.lock"
+rm "${TUG_STATE_DIR:-$HOME/.local/state/openchamber-tug}/supervisor.lock"
 ```
 
 Only do this when no supervisor is running.

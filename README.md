@@ -1,9 +1,11 @@
-# openchamber-fleet
+# openchamber-tug
+
+A tug moves what cannot move itself.
 
 Run an OpenCode/OpenChamber agent's work on a machine that has the cores, while the session stays
 where it is.
 
-`openchamber-fleet` replicates a workspace to another machine and executes a command there — over
+`openchamber-tug` replicates a workspace to another machine and executes a command there — over
 one versioned protocol, spoken to a small Rust agent through SSH stdio or an opt-in iroh connector.
 No rsync, no shell-script transport; SSH needs no listener, and the iroh connector is the only
 optional daemon.
@@ -12,9 +14,9 @@ optional daemon.
 
 ```
 controller (OpenCode plugin / CLI)          node (sshd, or the iroh connector)
-        │  fleet.agent.v1 · length-prefixed frames
+        │  tug.agent.v1 · length-prefixed frames
         ▼
-SSH stdio or fleet-iroh  ───────────────────▶  agent process
+SSH stdio or tug-iroh  ───────────────────▶  agent process
         ├─ workspace.open / lease / generation
         ├─ sync.begin → entries → plan → blobs → commit
         ├─ exec.start → stdout/stderr streams → status/cancel
@@ -36,45 +38,73 @@ SSH stdio or fleet-iroh  ──────────────────�
 
 ### OpenChamber extension (no Nix)
 
-1. Download `openchamber-fleet-extension-<version>.zip` from the latest GitHub release, or clone this
+1. Download `openchamber-tug-extension-<version>.zip` from the latest GitHub release, or clone this
    repository and use `extensions/openchamber`.
 2. In OpenChamber, open **Settings → Extensions** and install the ZIP or folder. Approve the local
    service (`ssh`, `git`) and the OpenCode plugin permission. The extension appears as
-   `openchamber-fleet`.
-3. On the target machine, install the matching `fleet-agent` release binary, or build it with
+   `openchamber-tug`.
+3. On the target machine, install the matching `tug-agent` release binary, or build it with
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
-   there. For an iroh host, install `fleet-connector` and enable the NixOS module instead; see
+   there. For an iroh host, install `tug-connector` and enable the NixOS module instead; see
    [docs/connector.md](docs/connector.md).
-4. Open the Fleet panel, add the host and project, and use the ten tools from any OpenCode session.
-   Normal work uses `fleet_run`: it synchronizes the workspace first when it changed, then executes.
+4. Open the Tug panel, add the host and project, and use the ten tools from any OpenCode session.
+   Normal work uses `tug_run`: it synchronizes the workspace first when it changed, then executes.
 
-The extension bundles the controller and the OpenCode plugin. The `fleet` CLI is optional. A ZIP or
+The extension bundles the controller and the OpenCode plugin. The `tug` CLI is optional. A ZIP or
 folder install runs from OpenChamber's writable extension catalog and needs no Nix.
 
 ### CLI (optional)
 
 ```bash
 # release tarball; or: npm ci && npm run build && npm link
-npm install -g ./openchamber-fleet-<version>.tgz
+npm install -g ./openchamber-tug-<version>.tgz
 
 # in the project: writes the local host registry + project configuration,
 # never a file in the repository
-fleet init --host workstation --ssh philipp@10.10.100.20
+tug init --host workstation --ssh philipp@10.10.100.20
 
-fleet run --host workstation -- cargo test --all-features
-fleet run --host auto --tag linux -- cargo test --all-features
-fleet sync --host workstation --plan
-fleet workspaces list --host workstation
-fleet workspaces remove old-workspace --host workstation --yes
-fleet fetch --host workstation --dest ./out -- target/release/app
+tug run --host workstation -- cargo test --all-features
+tug run --host auto --tag linux -- cargo test --all-features
+tug sync --host workstation --plan
+tug workspaces list --host workstation
+tug workspaces remove old-workspace --host workstation --yes
+tug fetch --host workstation --dest ./out -- target/release/app
 
 # projectless: explicit scratch, no project config
-fleet run --scratch --host workstation -- uname -a
-fleet upload ./report.md --host workstation --to report.md
-fleet download report.json --host workstation --dest ./report.json --scratch
+tug run --scratch --host workstation -- uname -a
+tug upload ./report.md --host workstation --to report.md
+tug download report.json --host workstation --dest ./report.json --scratch
 ```
 
-`fleet run` synchronizes first (default `--sync auto`), then executes. `fleet exec` is the low-level
+## Migrating from Fleet
+
+0.16.0 renames the product from Fleet to Tug. The first start migrates existing state in place;
+there is no export/import step and no loss of replicas or identity.
+
+- **Controller directories.** `$XDG_CONFIG_HOME/openchamber-fleet` and
+  `~/.local/state/openchamber-fleet` are renamed to their `openchamber-tug` counterparts. The job
+  spool, `supervisor.json` and `iroh.key` move with them, so the controller identity is unchanged.
+  If both names exist, Tug refuses to start with `MIGRATION_CONFLICT` and names both paths.
+- **Node state.** `~/.local/state/fleet-agent` becomes `~/.local/state/tug-agent`, and each
+  workspace's `<root>.fleet` becomes `<root>.tug`. Derived replica `state.json` roots are rewritten
+  atomically and `stat.json` caches are dropped. An open journal refuses the migration
+  (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first.
+- **Connector key.** The NixOS module copies `/var/lib/openchamber-fleet-connector/iroh.key` to
+  `/var/lib/openchamber-tug-connector/iroh.key` before the first start (root, mode 0600) and leaves
+  the old file in place, so node identity and controller pins survive.
+- **Environment variables.** Use `TUG_*`. `FLEET_CONFIG_DIR`, `FLEET_STATE_DIR`, `FLEET_AGENT_PATH`,
+  `FLEET_SSH_PATH` and `FLEET_IROH_BIN` are read for one release with a warning; test hooks are not
+  aliased.
+- **Workspace file.** `fleet.json` is still accepted as a legacy input. New files written by
+  `tug init --workspace-file` are named `tug.json`.
+- **Existing workspace roots** under `~/.cache/openchamber-fleet/...` keep their path; it is recorded
+  in the migrated host/project configuration. Only the default for new workspaces becomes
+  `~/.cache/openchamber-tug/...`. Moving an existing root would orphan the agent state that records it.
+- **Ephemeral records.** Detached `fleet-job:` records and `fleet-plan-v2:` tokens are not migrated.
+  Jobs end with their session and plan tokens are short-lived, so finish or discard any open work
+  before upgrading.
+
+`tug run` synchronizes first (default `--sync auto`), then executes. `tug exec` is the low-level
 variant when the replica is intentionally current. `--scratch` selects a private per-session remote
 space without a source tree or manifest. Uploads go only into scratch; downloads can read scratch or
 one named replica (`--replica N`/`replicaId`); with several replicas and no id the read is refused
@@ -86,15 +116,15 @@ at the same generation, so a snapshot is identified by `(generation, manifestDig
 replicas are evicted opportunistically at claim time, not by a background timer; a claim racing an
 eviction rechecks identity and never takes a recreated empty tree. Foreground `never` on an adopted
 workspace verifies without a store; an unpublished filtered manifest is `SYNC_REQUIRED`. The
-agent-facing tools are `fleet_run`, `fleet_sync`, `fleet_exec`, `fleet_fetch`,
-`fleet_upload`, `fleet_download`, `fleet_hosts`, `fleet_status`, `fleet_jobs`, `fleet_job_status`,
-`fleet_job_cancel`, `fleet_recover` and `fleet_gc`.
+agent-facing tools are `tug_run`, `tug_sync`, `tug_exec`, `tug_fetch`,
+`tug_upload`, `tug_download`, `tug_hosts`, `tug_status`, `tug_jobs`, `tug_job_status`,
+`tug_job_cancel`, `tug_recover` and `tug_gc`.
 
 ### Nix (optional)
 
 ```bash
-nix profile install github:fleischerdesign/openchamber-fleet#fleet-agent
-nix profile install github:fleischerdesign/openchamber-fleet#controller
+nix profile install github:fleischerdesign/openchamber-tug#tug-agent
+nix profile install github:fleischerdesign/openchamber-tug#controller
 ```
 
 The flake also exposes `packages.<system>.extension`, the portable package for declarative runtime
@@ -104,39 +134,39 @@ installs.
 
 The repository builds three artifacts from one controller core:
 
-- the `fleet` CLI/library,
-- a dependency-free OpenCode V2 plugin (`openchamber-fleet/plugin`),
+- the `tug` CLI/library,
+- a dependency-free OpenCode V2 plugin (`openchamber-tug/plugin`),
 - a complete OpenChamber extension in [`extensions/openchamber`](extensions/openchamber).
 
 The extension contributes native tool cards/tables, a project configuration panel, a read-only Work
 Status section and the OpenCode plugin. It is a normal runtime extension: install it from Settings →
 Extensions and approve the declared service and plugin permissions. The panel edits the same local
 XDG configuration as the CLI: hosts are machine-level, projects state requirements and own
-excludes. A project file is required; run `fleet init` in the project. Without one the controller
+excludes. A project file is required; run `tug init` in the project. Without one the controller
 reports `CONFIG_MISSING`. On first run the panel fills both editors from the existing host
 registry, reports `configMissing`, and only writes the project file when the form is saved; it
 never invents a workspace. A host's `allow` field can limit it to scratch or transfers. Nothing is written to the repository. It uses only public
 OpenChamber SDK and OpenCode plugin APIs; Nix is an optional packaging path, not a runtime
 requirement.
 
-A chat without a project uses OpenChamber's internal chat-data directory. Fleet then falls back to a
-configured **default workspace** (`fleet default /path/to/project`); the status section names it and
-the tools operate on that project. A real project without Fleet configuration is `CONFIG_MISSING`
-until `fleet init`; it never silently borrows another project. `fleet.json` is legacy only and is
-never required.
+A chat without a project uses OpenChamber's internal chat-data directory. Tug then falls back to a
+configured **default workspace** (`tug default /path/to/project`); the status section names it and
+the tools operate on that project. A real project without Tug configuration is `CONFIG_MISSING`
+until `tug init`; it never silently borrows another project. A legacy workspace file is never
+required.
 
-Without OpenChamber, install the npm package and add `openchamber-fleet/plugin` to OpenCode's plugin
+Without OpenChamber, install the npm package and add `openchamber-tug/plugin` to OpenCode's plugin
 list. That path provides the ten tools and the CLI, but not the OpenChamber panel or status section.
 
-`fleet_run` and `fleet_exec` accept `background: true`. The tool returns a `jobId`, the agent can end
+`tug_run` and `tug_exec` accept `background: true`. The tool returns a `jobId`, the agent can end
 its turn, and the plugin resumes the same session through OpenCode's official `session.synthetic` API
-when the job finishes. `fleet_jobs` lists the session's jobs; `fleet_job_status` and
-`fleet_job_cancel` inspect and cancel them. A terminal job whose notification was not delivered is
+when the job finishes. `tug_jobs` lists the session's jobs; `tug_job_status` and
+`tug_job_cancel` inspect and cancel them. A terminal job whose notification was not delivered is
 re-notified once after a plugin restart.
 
 When the OpenChamber extension service is available, background jobs run in a **detached local
 supervisor**, not in the OpenCode plugin runtime. The service launches it with the app runtime; it
-owns the transport connection and writes atomic records under `~/.local/state/openchamber-fleet`. An
+owns the transport connection and writes atomic records under `~/.local/state/openchamber-tug`. An
 OpenCode runtime restart or plugin reload therefore leaves the job running, and the next plugin
 instance resumes the session when it finishes. The supervisor holds no listener and needs no new
 credential. On an OpenChamber service stop or machine reboot it is gone, and the job is reported as
@@ -144,14 +174,14 @@ credential. On an OpenChamber service stop or machine reboot it is gone, and the
 orphan is left behind.
 
 Without the extension service (the npm-only plugin path), background jobs fall back to the 0.5.0
-runtime-bound implementation and report `supervised: false`. `fleet_jobs` and `fleet_job_status` show
-which mode a job used. The approval model is unchanged: `fleet.run`/`fleet.exec` and `shell` are
+runtime-bound implementation and report `supervised: false`. `tug_jobs` and `tug_job_status` show
+which mode a job used. The approval model is unchanged: `tug.run`/`tug.exec` and `shell` are
 evaluated before the request is written; the supervisor executes only the approved argv.
 
 ### Detached job state
 
 ```
-~/.local/state/openchamber-fleet/
+~/.local/state/openchamber-tug/
   supervisor.json   discovery and heartbeat
   supervisor.lock   one supervisor per user
   supervisor.log    bounded operator log; no argv or environment
@@ -161,21 +191,21 @@ evaluated before the request is written; the supervisor executes only the approv
 ```
 
 The directory is `0700`, the files are `0600`. A runtime pointer in the OS temp directory lets the
-plugin find the service's state root even if `HOME` differs. `FLEET_STATE_DIR` overrides the root for
-tests and advanced setups, and `FLEET_SUPERVISOR=off` keeps jobs runtime-bound. The supervisor stays
+plugin find the service's state root even if `HOME` differs. `TUG_STATE_DIR` overrides the root for
+tests and advanced setups, and `TUG_SUPERVISOR=off` keeps jobs runtime-bound. The supervisor stays
 resident while the extension service is alive; it exits after the service heartbeat has been gone
 for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.14, remove
 `supervisor.lock` from the state root by hand: 0.14 cannot read a protocol-3 lock and cannot clear
 it itself.
 
-Permissions follow OpenCode rules: `fleet_run` evaluates the combined sync-and-run descriptor under
-`fleet.run` and the exact command under `shell`; raw `fleet_exec` uses `fleet.exec` and `shell`.
-Fetch evaluates `edit` and `external_directory`; sync apply/recovery use dedicated `fleet.sync` /
-`fleet.recover` actions. Status, planning and recovery inspection are read-only; `adopt` is an
+Permissions follow OpenCode rules: `tug_run` evaluates the combined sync-and-run descriptor under
+`tug.run` and the exact command under `shell`; raw `tug_exec` uses `tug.exec` and `shell`.
+Fetch evaluates `edit` and `external_directory`; sync apply/recovery use dedicated `tug.sync` /
+`tug.recover` actions. Status, planning and recovery inspection are read-only; `adopt` is an
 explicit CLI-only apply action.
 
 Hosts can carry tags in the local host registry, for example `"tags": ["linux", "gpu"]`. The agent
-uses `fleet_hosts` to inspect them and `fleet_run` with `host: "auto"` plus tags to select a machine;
+uses `tug_hosts` to inspect them and `tug_run` with `host: "auto"` plus tags to select a machine;
 there is no per-run switch in the UI.
 
 ## Guarantees
@@ -192,11 +222,11 @@ there is no per-run switch in the UI.
 ## Requirements
 
 - OpenChamber ≥ 2.8.0 for the extension; Node.js ≥ 22 for the CLI and the standalone OpenCode plugin.
-- Node: `git` and the `fleet-agent` binary, plus `ssh` for SSH hosts. Nothing else — no rsync, no
+- Node: `git` and the `tug-agent` binary, plus `ssh` for SSH hosts. Nothing else — no rsync, no
   bash wrapper. The iroh connector is the only optional node service.
 - The agent is a Rust binary; the release publishes Linux x86_64/aarch64 builds. On macOS, build it
   from source with `cargo install --path agent` (or `cargo install --git
-  https://github.com/fleischerdesign/openchamber-fleet fleet-agent`).
+  https://github.com/fleischerdesign/openchamber-tug tug-agent`).
 - Linux is covered by the flake gate. macOS is not covered by CI; it uses Unix APIs only and needs
   a source build of the agent. Release binaries are published for Linux. Windows is unsupported.
 - SSH key authentication, host keys verified (`StrictHostKeyChecking=yes`). For iroh, both sides
@@ -208,7 +238,7 @@ v1 is implemented end to end in this repository: protocol, Rust agent, TypeScrip
 OpenCode plugin and OpenChamber runtime extension. The test suite covers two controllers, recovery
 after a dead controller, agent kills at transaction boundaries, disk full, cancellation, the
 negotiated frame size and the packaged extension surface. The extension is installed and exercised
-live as a runtime extension in the Nixfiles fleet; the remaining rows in
+live as a runtime extension in the Nixfiles tug; the remaining rows in
 [`docs/test-coverage.md`](docs/test-coverage.md) stay the public coverage ledger.
 
 ## Documentation
@@ -232,10 +262,10 @@ live as a runtime extension in the Nixfiles fleet; the remaining rows in
 nix develop          # Node, Rust, OpenSSH
 npm ci && npm run build
 cargo test --manifest-path agent/Cargo.toml
-npm test             # TypeScript tests; set FLEET_AGENT_BIN to the built agent
+npm test             # TypeScript tests; set TUG_AGENT_BIN to the built agent
 ```
 
-The migration suite skips when `FLEET_AGENT_PREV_BIN` is unset; it names a v0.12.x agent and proves
+The migration suite skips when `TUG_AGENT_PREV_BIN` is unset; it names a v0.12.x agent and proves
 the clean-break refusals, not compatibility. Controller and agent must be upgraded together.
 
 ## License

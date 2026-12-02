@@ -3,6 +3,7 @@
 import { JobStore } from '../jobs/store.js';
 import { readHealthySupervisor, readLiveSupervisor } from '../jobs/health.js';
 import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
+import { sshPathOverride, stateDirOverride } from '../migrate.js';
 import {
   DEFAULT_POLL_MS,
   RECONCILE_GRACE_MS,
@@ -43,7 +44,7 @@ function isMissingSession(error: unknown): boolean {
 }
 
 function disabled(): boolean {
-  const value = process.env.FLEET_SUPERVISOR;
+  const value = process.env.TUG_SUPERVISOR;
   return value === 'off' || value === '0' || value === 'false';
 }
 
@@ -122,7 +123,7 @@ export class SupervisedJobRegistry {
       ...(input.pinId === undefined ? {} : { pinId: input.pinId }),
       ...(input.pinExpiresAt === undefined ? {} : { pinExpiresAt: input.pinExpiresAt }),
       ...requestTransportFields(input),
-      ...(input.host.transport.kind === 'ssh' && process.env.FLEET_SSH_PATH ? { sshPath: process.env.FLEET_SSH_PATH } : {}),
+      ...(input.host.transport.kind === 'ssh' && sshPathOverride() ? { sshPath: sshPathOverride() } : {}),
       ...(input.host.transport.kind === 'ssh' && Object.keys(sshEnv).length !== 0 ? { sshEnv } : {}),
       requestedAt,
     };
@@ -307,10 +308,10 @@ export class SupervisedJobRegistry {
     try {
       this.store.requestDrain(record.instance);
       this.drainRequested.add(record.instance);
-      console.warn(`[openchamber-fleet] requested protocol-${record.protocol} supervisor ${record.pid} to drain; jobs run in-process until the handover`);
+      console.warn(`[openchamber-tug] requested protocol-${record.protocol} supervisor ${record.pid} to drain; jobs run in-process until the handover`);
     } catch (error) {
       // Do not mark it requested: the next tick retries a failed write.
-      console.warn(`[openchamber-fleet] could not request supervisor ${record.pid} to drain: ${messageOf(error)}`);
+      console.warn(`[openchamber-tug] could not request supervisor ${record.pid} to drain: ${messageOf(error)}`);
     }
   }
 
@@ -410,7 +411,7 @@ export class SupervisedJobRegistry {
         try {
           this.store.writeJob(interrupted);
         } catch (error) {
-          console.warn('[openchamber-fleet] could not persist interrupted job:', messageOf(error));
+          console.warn('[openchamber-tug] could not persist interrupted job:', messageOf(error));
           continue;
         }
         const stored = this.stored(interrupted);
@@ -458,7 +459,7 @@ export class SupervisedJobRegistry {
 
   /** Wait only when a service pointer suggests a supervisor is starting; npm-only users fall through. */
   private startupWait(): number {
-    if (process.env.FLEET_STATE_DIR) return this.startupWaitMs;
+    if (stateDirOverride() !== undefined) return this.startupWaitMs;
     try {
       if (readRuntimePointer()) return this.startupWaitMs;
     } catch {

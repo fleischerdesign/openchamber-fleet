@@ -8,8 +8,12 @@ import { defaultWorkspaceName } from '../../dist/config.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cli-'));
-const cli = path.resolve('bin/fleet.js');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-cli-'));
+const cli = path.resolve('bin/tug.js');
+// Keep the CLI's controller defaults inside this test's temp tree; the migration tests cover the
+// real defaults explicitly.
+process.env.TUG_CONFIG_DIR = fs.mkdtempSync(path.join(tmp, 'controller-config-'));
+process.env.TUG_STATE_DIR = fs.mkdtempSync(path.join(tmp, 'controller-state-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 function repository() {
@@ -131,7 +135,7 @@ describe('fail-closed command flags', () => {
   });
 });
 
-describe('fleet init', () => {
+describe('tug init', () => {
   test('--workspace-file writes at the repository root, not the current subdirectory', () => {
     const { root, sub } = repository();
     execFileSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--workspace-file'], {
@@ -139,9 +143,9 @@ describe('fleet init', () => {
       stdio: 'pipe',
     });
 
-    assert.equal(fs.existsSync(path.join(root, 'fleet.json')), true);
-    assert.equal(fs.existsSync(path.join(sub, 'fleet.json')), false);
-    const legacy = JSON.parse(fs.readFileSync(path.join(root, 'fleet.json'), 'utf8'));
+    assert.equal(fs.existsSync(path.join(root, 'tug.json')), true);
+    assert.equal(fs.existsSync(path.join(sub, 'tug.json')), false);
+    const legacy = JSON.parse(fs.readFileSync(path.join(root, 'tug.json'), 'utf8'));
     assert.equal(legacy.name, defaultWorkspaceName(root));
     assert.equal(legacy.hosts.mob.ssh, 'u@h');
   });
@@ -155,7 +159,7 @@ describe('fleet init', () => {
     assert.equal(shown.directory, fs.realpathSync(project));
   });
 
-  test('fleet hosts reports tags and auto-selection', () => {
+  test('tug hosts reports tags and auto-selection', () => {
     const { root } = repository();
     const configDir = fs.mkdtempSync(path.join(tmp, 'tags-config-'));
     execFileSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--name', 'tagged', '--tag', 'linux,gpu', '--config-dir', configDir], {
@@ -171,7 +175,7 @@ describe('fleet init', () => {
     assert.equal(value.selected, 'mob');
   });
 
-  test('fleet default serves projectless chats and fleet hosts survives clearing it', () => {
+  test('tug default serves projectless chats and tug hosts survives clearing it', () => {
     const configDir = fs.mkdtempSync(path.join(tmp, 'default-config-'));
     const project = fs.mkdtempSync(path.join(tmp, 'default-project-'));
     execFileSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--name', 'defaulted', '--config-dir', configDir], {
@@ -209,13 +213,13 @@ describe('fleet init', () => {
       stdio: 'pipe',
     });
 
-    assert.equal(fs.existsSync(path.join(root, 'fleet.json')), false);
+    assert.equal(fs.existsSync(path.join(root, 'tug.json')), false);
     assert.equal(fs.existsSync(path.join(configDir, 'hosts.json')), true);
     assert.equal(fs.readdirSync(path.join(configDir, 'workspaces')).length, 1);
   });
 });
 
-const agentBinary = path.resolve(process.env.FLEET_AGENT_BIN ?? 'agent/target/debug/fleet-agent');
+const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
 
 describe('CLI scratch transfer through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
   test('fetch --scratch reads a freshly uploaded file', () => {
@@ -234,14 +238,14 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
     }));
     fs.writeFileSync(path.join(root, 'input.txt'), 'scratch through the CLI\n');
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, `#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n`);
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n`);
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
     const uploaded = spawnSync(process.execPath, [
       cli, 'upload', 'input.txt', '--host', 'local', '--to', 'input.txt', '--config-dir', configDir,
@@ -266,21 +270,21 @@ describe('CLI workspaces own through a local transport', { skip: !fs.existsSync(
     for (const dir of [home, configDir, stateDir, remoteRoot, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
     fs.writeFileSync(path.join(remoteRoot, 'existing.txt'), 'existing\n');
-    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
       name: 'own-cli',
       hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
       excludes: [],
       env: {},
     }, null, 2));
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
 
     const adopt = spawnSync(process.execPath, [
@@ -326,24 +330,24 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
-    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
       name: 'recover-cli',
       hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
       excludes: [],
       env: {},
     }, null, 2));
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
-    const previousState = process.env.FLEET_AGENT_STATE_DIR;
-    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const previousState = process.env.TUG_AGENT_STATE_DIR;
+    process.env.TUG_AGENT_STATE_DIR = stateDir;
     const client = await connectProcess(agentBinary);
     try {
       await syncWorkspace(client, {
@@ -378,8 +382,8 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
       fs.writeFileSync(stateFile, JSON.stringify(state));
     } finally {
       client.close();
-      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
-      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+      if (previousState === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previousState;
     }
 
     const text = spawnSync(process.execPath, [
@@ -410,24 +414,24 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'consent through the CLI\n');
-    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
       name: 'recover-consent',
       hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
       excludes: [],
       env: {},
     }, null, 2));
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
-    const previousState = process.env.FLEET_AGENT_STATE_DIR;
-    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const previousState = process.env.TUG_AGENT_STATE_DIR;
+    process.env.TUG_AGENT_STATE_DIR = stateDir;
     const client = await connectProcess(agentBinary);
     try {
       await syncWorkspace(client, {
@@ -439,8 +443,8 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
       });
     } finally {
       client.close();
-      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
-      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+      if (previousState === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previousState;
     }
 
     const workspaceState = path.join(stateDir, 'recover-consent');
@@ -469,7 +473,7 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     ], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /ROOT_MISMATCH/);
-    assert.match(result.stderr, /consent: fleet recover --host local --accept-root sha256:[0-9a-f]{64}/);
+    assert.match(result.stderr, /consent: tug recover --host local --accept-root sha256:[0-9a-f]{64}/);
   });
 });
 
@@ -483,24 +487,24 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'admin through the CLI\n');
-    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
       name: 'admin-cli',
       hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
       excludes: [],
       env: {},
     }, null, 2));
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
-    const previousState = process.env.FLEET_AGENT_STATE_DIR;
-    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const previousState = process.env.TUG_AGENT_STATE_DIR;
+    process.env.TUG_AGENT_STATE_DIR = stateDir;
     const client = await connectProcess(agentBinary);
     try {
       await syncWorkspace(client, {
@@ -512,8 +516,8 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
       });
     } finally {
       client.close();
-      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
-      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+      if (previousState === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previousState;
     }
     const stateDirEntry = path.join(stateDir, 'admin-cli');
     assert.equal(fs.existsSync(stateDirEntry), true);
@@ -560,24 +564,24 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'evict through the CLI\n');
-    fs.writeFileSync(path.join(project, 'fleet.json'), JSON.stringify({
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
       name: 'evict-cli',
       hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
       excludes: [],
       env: {},
     }, null, 2));
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
-    const previousState = process.env.FLEET_AGENT_STATE_DIR;
-    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const previousState = process.env.TUG_AGENT_STATE_DIR;
+    process.env.TUG_AGENT_STATE_DIR = stateDir;
     const client = await connectProcess(agentBinary);
     try {
       await syncWorkspace(client, {
@@ -607,11 +611,11 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
       }
     } finally {
       client.close();
-      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
-      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+      if (previousState === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previousState;
     }
     const derivedState = path.join(stateDir, 'evict-cli', 'replicas', '1');
-    const derivedRoot = path.join(remoteRoot + '.fleet', 'replicas', '1');
+    const derivedRoot = path.join(remoteRoot + '.tug', 'replicas', '1');
     assert.equal(fs.existsSync(derivedState), true);
     assert.equal(fs.existsSync(derivedRoot), true);
 
@@ -622,7 +626,7 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     assert.match(plan.stdout, /would evict/);
     assert.equal(fs.existsSync(derivedRoot), true, 'a plan must not evict');
 
-    // An adopted derived replica is not Fleet-owned: --yes reports evicted:false and exits non-zero.
+    // An adopted derived replica is not Tug-owned: --yes reports evicted:false and exits non-zero.
     // Edit the origin as text: birthNs exceeds JS's safe integer range and must not be round-tripped
     // through JSON.parse/stringify.
     const stateFile = path.join(derivedState, 'state.json');
@@ -664,17 +668,17 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
       hosts: { local: { ssh: 'u@local', port: 22 } },
     }, null, 2));
     const wrapper = path.join(root, 'ssh-local');
-    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$FLEET_AGENT_BIN" stdio\n');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
     const env = {
       ...process.env,
       HOME: home,
-      FLEET_AGENT_BIN: agentBinary,
-      FLEET_AGENT_STATE_DIR: stateDir,
-      FLEET_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
     };
-    const previousState = process.env.FLEET_AGENT_STATE_DIR;
-    process.env.FLEET_AGENT_STATE_DIR = stateDir;
+    const previousState = process.env.TUG_AGENT_STATE_DIR;
+    process.env.TUG_AGENT_STATE_DIR = stateDir;
     const client = await connectProcess(agentBinary);
     try {
       await syncWorkspace(client, {
@@ -686,8 +690,8 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
       });
     } finally {
       client.close();
-      if (previousState === undefined) delete process.env.FLEET_AGENT_STATE_DIR;
-      else process.env.FLEET_AGENT_STATE_DIR = previousState;
+      if (previousState === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previousState;
     }
     const stateDirEntry = path.join(stateDir, 'hosts-only');
     assert.equal(fs.existsSync(stateDirEntry), true);

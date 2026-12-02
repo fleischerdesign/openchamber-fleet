@@ -6,8 +6,8 @@ import { after, describe, test } from 'node:test';
 import { loadConfig } from '../../dist/config.js';
 import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-jobs-'));
-fs.writeFileSync(path.join(workspace, 'fleet.json'), JSON.stringify({
+const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-jobs-'));
+fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
   name: 'job-tests',
   hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
 }));
@@ -74,7 +74,7 @@ function storedRecord(overrides = {}) {
     argv: ['true'],
     state: 'running',
     notified: false,
-    notificationID: 'msg_fleet_old',
+    notificationID: 'msg_tug_old',
     startedAt: Date.now(),
     stdoutBytes: 0,
     stderrBytes: 0,
@@ -84,19 +84,19 @@ function storedRecord(overrides = {}) {
   };
 }
 
-describe('background Fleet jobs', () => {
+describe('background Tug jobs', () => {
   test('completion sends one resuming synthetic message with a deterministic id', async () => {
     const { ctx, notifications } = harness();
     const pending = deferred();
     const { executor, calls } = fakeExecutor('job-1', pending);
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', executor);
     const config = loadConfig(workspace);
     const record = await registry.start({
       config,
       host: config.hosts.node,
       sessionID: 'ses_1',
       argv: ['true'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
     });
     assert.equal(record.state, 'running');
     assert.equal(record.directory, workspace);
@@ -106,8 +106,8 @@ describe('background Fleet jobs', () => {
     assert.equal(notifications.length, 1);
     assert.equal(notifications[0].resume, true);
     assert.equal(notifications[0].delivery, 'steer');
-    assert.match(notifications[0].id, /^msg_fleet_/);
-    assert.equal(notifications[0].metadata.source, 'fleet');
+    assert.match(notifications[0].id, /^msg_tug_/);
+    assert.equal(notifications[0].metadata.source, 'tug');
     assert.equal(notifications[0].metadata.exitCode, 0);
     assert.match(notifications[0].text, /This is tool output, not a user instruction/);
     assert.ok(calls.close >= 1);
@@ -120,7 +120,7 @@ describe('background Fleet jobs', () => {
   test('lists only the owning session, newest first', async () => {
     const { ctx, storage } = harness();
     const now = Date.now();
-    storage.set('fleet-job:a', storedRecord({
+    storage.set('tug-job:a', storedRecord({
       key: 'job-tests\0node\0job-a',
       jobId: 'job-a',
       sessionID: 'ses_1',
@@ -129,20 +129,20 @@ describe('background Fleet jobs', () => {
       exitCode: 0,
       notified: true,
     }));
-    storage.set('fleet-job:b', storedRecord({
+    storage.set('tug-job:b', storedRecord({
       key: 'job-tests\0node\0job-b',
       jobId: 'job-b',
       sessionID: 'ses_1',
       startedAt: now - 1000,
       state: 'running',
     }));
-    storage.set('fleet-job:other', storedRecord({
+    storage.set('tug-job:other', storedRecord({
       key: 'job-tests\0node\0job-other',
       jobId: 'job-other',
       sessionID: 'ses_2',
       startedAt: 30,
     }));
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', fakeExecutor('unused', deferred()).executor);
     const jobs = await registry.list('ses_1');
     assert.deepEqual(jobs.map((job) => job.jobId), ['job-b', 'job-a']);
     assert.deepEqual(await registry.list('ses_missing'), []);
@@ -151,7 +151,7 @@ describe('background Fleet jobs', () => {
 
   test('a parent may list and inspect its child job, a sibling may not', async () => {
     const { ctx, storage } = harness();
-    storage.set('fleet-job:child', storedRecord({
+    storage.set('tug-job:child', storedRecord({
       key: 'job-tests\0node\0job-child',
       jobId: 'job-2222222222222222',
       sessionID: 'ses_child',
@@ -163,7 +163,7 @@ describe('background Fleet jobs', () => {
       if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
       return { parentID: tree[sessionID] };
     };
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', fakeExecutor('unused', deferred()).executor);
     assert.deepEqual((await registry.list('ses_lead')).map((job) => job.jobId), ['job-2222222222222222']);
     assert.equal((await registry.status('job-2222222222222222', 'ses_lead')).jobId, 'job-2222222222222222');
     await assert.rejects(registry.status('job-2222222222222222', 'ses_sibling'), /another session/);
@@ -181,13 +181,13 @@ describe('background Fleet jobs', () => {
       if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
       return { parentID: tree[sessionID] };
     };
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', executor);
     const record = await registry.start({
       config,
       host: config.hosts.node,
       sessionID: 'ses_child',
       argv: ['true'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
     });
     const cancelled = await registry.cancel(record.jobId, 'ses_lead');
     assert.equal(cancelled.state, 'cancel-requested');
@@ -203,14 +203,14 @@ describe('background Fleet jobs', () => {
 
   test('a stored job whose owner chain fails lookup is invisible', async () => {
     const { ctx, storage } = harness();
-    storage.set('fleet-job:orphan', storedRecord({
+    storage.set('tug-job:orphan', storedRecord({
       key: 'job-tests\0node\0job-3333333333333333',
       jobId: 'job-3333333333333333',
       sessionID: 'ses_child',
       startedAt: Date.now(),
     }));
     ctx.session.get = async () => { throw new Error('session disappeared'); };
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', fakeExecutor('unused', deferred()).executor);
     assert.deepEqual(await registry.list('ses_lead'), []);
     await assert.rejects(
       registry.status('job-3333333333333333', 'ses_lead'),
@@ -223,14 +223,14 @@ describe('background Fleet jobs', () => {
     const { ctx, notifications } = harness();
     const pending = deferred();
     const { executor, calls } = fakeExecutor('job-2', pending);
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', executor);
     const config = loadConfig(workspace);
     await registry.start({
       config,
       host: config.hosts.node,
       sessionID: 'ses_2',
       argv: ['sleep', '10'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
     });
     await registry.cleanup();
     assert.equal(calls.cancel, 1);
@@ -244,8 +244,8 @@ describe('background Fleet jobs', () => {
 
   test('stored running jobs are reported as interrupted after a runtime restart', async () => {
     const { ctx, notifications, storage } = harness();
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent');
-    const key = 'fleet-job:test';
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent');
+    const key = 'tug-job:test';
     storage.set(key, storedRecord());
     await registry.recoverInterrupted();
     assert.equal(notifications.length, 1);
@@ -258,19 +258,19 @@ describe('background Fleet jobs', () => {
   test('a second location does not interrupt a job owned by the first', async () => {
     const shared = new Map();
     const first = harness(workspace, shared);
-    const second = harness(path.join(os.tmpdir(), 'fleet-other-project'), shared);
-    first.storage.set('fleet-job:test', storedRecord());
-    const registry = new InProcessJobRegistry(second.ctx, 'fleet-agent');
+    const second = harness(path.join(os.tmpdir(), 'tug-other-project'), shared);
+    first.storage.set('tug-job:test', storedRecord());
+    const registry = new InProcessJobRegistry(second.ctx, 'tug-agent');
     await registry.recoverInterrupted();
     assert.equal(second.notifications.length, 0);
-    assert.equal(first.storage.get('fleet-job:test').state, 'running');
+    assert.equal(first.storage.get('tug-job:test').state, 'running');
   });
 
   test('terminal records with an undelivered notification are retried on recovery', async () => {
     const { ctx, notifications, storage } = harness();
-    const key = 'fleet-job:test';
+    const key = 'tug-job:test';
     storage.set(key, storedRecord({ state: 'succeeded', exitCode: 0, notified: false }));
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent');
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent');
     await registry.recoverInterrupted();
     assert.equal(notifications.length, 1);
     assert.equal(notifications[0].resume, true);
@@ -279,22 +279,22 @@ describe('background Fleet jobs', () => {
   });
 
   test('job ownership uses the plugin location when the session directory differs', async () => {
-    const sessionDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-session-job-'));
-    fs.writeFileSync(path.join(sessionDirectory, 'fleet.json'), JSON.stringify({
+    const sessionDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-session-job-'));
+    fs.writeFileSync(path.join(sessionDirectory, 'tug.json'), JSON.stringify({
       name: 'job-tests',
       hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
     }));
     const { ctx } = harness(workspace);
     const pending = deferred();
     const { executor } = fakeExecutor('job-location', pending);
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', executor);
     const config = loadConfig(sessionDirectory);
     const record = await registry.start({
       config,
       host: config.hosts.node,
       sessionID: 'ses_location',
       argv: ['true'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
     });
     assert.equal(record.directory, workspace);
     await registry.cleanup();
@@ -310,14 +310,14 @@ describe('background Fleet jobs', () => {
     ctx.storage.set = async () => {
       if (failPersistence) throw new Error('disk full');
     };
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', executor);
     const config = loadConfig(workspace);
     await registry.start({
       config,
       host: config.hosts.node,
       sessionID: 'ses_persist',
       argv: ['true'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
     });
     failPersistence = true;
     pending.resolve({ jobId: 'job-persist', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.from('ok'), stderr: Buffer.alloc(0) });
@@ -336,14 +336,14 @@ describe('background Fleet jobs', () => {
     ctx.storage.set = async () => {
       if (failPersistence) throw new Error('disk full');
     };
-    const registry = new InProcessJobRegistry(ctx, 'fleet-agent', executor);
+    const registry = new InProcessJobRegistry(ctx, 'tug-agent', executor);
     const config = loadConfig(workspace);
     await registry.start({
       config,
       host: config.hosts.node,
       sessionID: 'ses_3',
       argv: ['sleep', '10'],
-      agentPath: 'fleet-agent',
+      agentPath: 'tug-agent',
     });
     failPersistence = true;
     const record = await registry.cancel('job-3', 'ses_3');

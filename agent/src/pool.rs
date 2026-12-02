@@ -6,7 +6,7 @@
 //!
 //! Replica 0 is the configured/adopted root and uses `lease.lock`, the admin/recovery lock; a
 //! recovery lock and a replica claim contend on the same primitive. Replicas 1..N-1 are roots below
-//! `<root>.fleet/replicas/<id>` and state below `<state>/<ws>/replicas/<id>`.
+//! `<root>.tug/replicas/<id>` and state below `<state>/<ws>/replicas/<id>`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -114,7 +114,7 @@ fn entry_exists(path: &Path) -> bool {
 
 /// Why a replica root must not be wiped even if its authoritative state looks disposable: the
 /// recorded `(dev, ino)` no longer matches the object at the root path, or the root cannot be read.
-/// A mismatch is never a wipe decision; the state and the journal belong to the object Fleet last
+/// A mismatch is never a wipe decision; the state and the journal belong to the object Tug last
 /// committed, not to whatever now sits at the path.
 fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
     let state_file = state.join("state.json");
@@ -191,7 +191,7 @@ fn root_identity_retention(state: &Path, root: &Path) -> Option<Retention> {
 }
 
 /// A root with no journal and no committed state. An absent root, or a real directory whose only
-/// top-level names are Fleet temporary/probe names, is a never-committed materialization and may
+/// top-level names are Tug temporary/probe names, is a never-committed materialization and may
 /// be wiped. Anything else is an unrecorded root: a non-empty directory, a file, a symlink (even a
 /// dangling one) or an unreadable directory may hold a third party's data and is retained.
 fn unrecorded_root(root: &Path) -> Option<Retention> {
@@ -199,7 +199,7 @@ fn unrecorded_root(root: &Path) -> Option<Retention> {
         Some(Retention::with_data(
             "ROOT_MISMATCH",
             format!(
-                "the replica root {} has no journal or committed state and is not a Fleet temporary directory",
+                "the replica root {} has no journal or committed state and is not a Tug temporary directory",
                 root.display()
             ),
             json!({"root": root.to_string_lossy(), "reason": "unrecorded"}),
@@ -224,7 +224,7 @@ fn unrecorded_root(root: &Path) -> Option<Retention> {
         let Some(name) = name.to_str() else {
             return unrecorded();
         };
-        if !name.starts_with(".fleet-tmp-") && !name.starts_with(".fleet-probe-") {
+        if !name.starts_with(".tug-tmp-") && !name.starts_with(".tug-probe-") {
             return unrecorded();
         }
     }
@@ -239,7 +239,7 @@ fn unrecorded_root(root: &Path) -> Option<Retention> {
 /// root path, or records a root identity the object at `root` no longer has, is retained too: a
 /// wipe or eviction must never delete third-party content that replaced the root. A
 /// never-committed materialization (no journal, no state) is retained unless the root is absent or
-/// holds only Fleet temporary names; see [`unrecorded_root`].
+/// holds only Tug temporary names; see [`unrecorded_root`].
 pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     let journal = state.join("journal.json");
     if entry_exists(&journal) {
@@ -270,7 +270,7 @@ pub fn retained(state: &Path, root: &Path) -> Option<Retention> {
     if !state_exists && !manifest_exists {
         // A replica with no journal and no committed state may still be a never-committed
         // materialization (wiped and recreated) or an unrecorded root a human must resolve. Only
-        // an absent root or a root that holds nothing but Fleet's own temporary names is safe.
+        // an absent root or a root that holds nothing but Tug's own temporary names is safe.
         return unrecorded_root(root);
     }
     if state_exists {
@@ -1427,11 +1427,11 @@ fn acquire(_workspace: &Workspace, replica: &Replica) -> Result<Option<File>, St
 fn create_replica_locked(workspace: &Workspace, id: u64) -> Result<(Replica, File), PoolError> {
     workspace::assert_registered(workspace).map_err(PoolError::from_message)?;
     let root = workspace::replica_root(&workspace.root, id);
-    workspace::assert_fleet_dir_safe(&workspace.root).map_err(PoolError::from_message)?;
+    workspace::assert_tug_dir_safe(&workspace.root).map_err(PoolError::from_message)?;
     workspace::assert_replica_root_available(&workspace.id, &workspace.root, &root)
         .map_err(PoolError::from_message)?;
-    mkdir_private(&workspace::fleet_dir(&workspace.root)).map_err(PoolError::other)?;
-    mkdir_private(&workspace::fleet_dir(&workspace.root).join("replicas"))
+    mkdir_private(&workspace::tug_dir(&workspace.root)).map_err(PoolError::other)?;
+    mkdir_private(&workspace::tug_dir(&workspace.root).join("replicas"))
         .map_err(PoolError::other)?;
     mkdir_private(&workspace::replica_state(&workspace.state, id)).map_err(PoolError::other)?;
     let state_dir = workspace::replica_state(&workspace.state, id);
@@ -1499,7 +1499,7 @@ fn replica_zero_is_stale(workspace: &Workspace) -> bool {
 fn recovery_required_zero() -> PoolError {
     PoolError::new(
         "RECOVERY_REQUIRED",
-        "replica 0 has a stale journal; run fleet recover",
+        "replica 0 has a stale journal; run tug recover",
         true,
     )
     .with_data(json!({"replicaId": 0}))
@@ -1807,7 +1807,7 @@ pub fn claim(
         policy.clone()
     };
     if let Err(error) = sweep_idle(workspace, &sweep_policy) {
-        eprintln!("fleet-agent: idle replica sweep failed: {error}");
+        eprintln!("tug-agent: idle replica sweep failed: {error}");
     }
 
     let mut candidates = enumerate_candidates(workspace, request, max);
@@ -2178,7 +2178,7 @@ pub struct EvictTarget {
 
 #[derive(Debug)]
 pub enum EvictOutcome {
-    /// The replica was staged to `<root>.fleet/trash`. `deleted_bytes` and `remains` are filled by
+    /// The replica was staged to `<root>.tug/trash`. `deleted_bytes` and `remains` are filled by
     /// the public wrapper after the registry lock is released; an idle sweep deletes its own
     /// collected trash and only counts the variant.
     Evicted {
@@ -2190,9 +2190,9 @@ pub enum EvictOutcome {
     /// Authoritative state this agent must not destroy (a journal, unloadable state, a root
     /// identity mismatch). The replica keeps its slot.
     Retained(Retention),
-    /// Free, but not safe to delete: not Fleet-owned or a weak root identity.
+    /// Free, but not safe to delete: not Tug-owned or a weak root identity.
     Hold(EvictionHold),
-    /// The state directory is gone while the root still exists. Fleet cannot prove the root.
+    /// The state directory is gone while the root still exists. Tug cannot prove the root.
     RootOnly,
     /// The replica is gone (staged by a concurrent sweep) or never existed.
     Unknown,
@@ -2201,7 +2201,7 @@ pub enum EvictOutcome {
 }
 
 /// Stage one derived replica under the registry lock. The caller must hold the registry lock and
-/// must have checked the `.fleet` and replica-state containers. `trash` receives the staged paths
+/// must have checked the `.tug` and replica-state containers. `trash` receives the staged paths
 /// for deletion after the lock is released.
 fn evict_one_locked(
     target: &EvictTarget,
@@ -2295,7 +2295,7 @@ fn evict_one_locked(
             return Ok(EvictOutcome::NotIdle);
         }
     }
-    let trash_dir = workspace::fleet_dir(&target.workspace_root).join("trash");
+    let trash_dir = workspace::tug_dir(&target.workspace_root).join("trash");
     if !stage {
         release_optional_claim(claim);
         return Ok(EvictOutcome::Evicted {
@@ -2344,7 +2344,7 @@ pub fn evict_one(
     let mut trash = Vec::new();
     let outcome = {
         let _lock = workspace::registry_lock()?;
-        workspace::assert_fleet_dir_safe(&target.workspace_root)?;
+        workspace::assert_tug_dir_safe(&target.workspace_root)?;
         workspace::assert_replica_state_dir_safe(&target.state_root)?;
         evict_one_locked(target, policy, mode, now_ms(), &mut trash, true)?
     };
@@ -2376,7 +2376,7 @@ fn delete_staged(paths: Vec<PathBuf>) -> Vec<Value> {
 /// claim probe creates no lock file, so a dry run mutates nothing.
 pub fn inspect_evict(target: &EvictTarget, policy: &PoolPolicy) -> Result<EvictOutcome, String> {
     let _lock = workspace::registry_lock()?;
-    workspace::assert_fleet_dir_safe(&target.workspace_root)?;
+    workspace::assert_tug_dir_safe(&target.workspace_root)?;
     workspace::assert_replica_state_dir_safe(&target.state_root)?;
     evict_one_locked(
         target,
@@ -2396,11 +2396,11 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
     let now = now_ms();
     let mut trash: Vec<PathBuf> = Vec::new();
     let replicas_dir = workspace.state.join("replicas");
-    let trash_dir = workspace::fleet_dir(&workspace.root).join("trash");
+    let trash_dir = workspace::tug_dir(&workspace.root).join("trash");
     let mut evicted = 0;
     {
         let _lock = workspace::registry_lock()?;
-        workspace::assert_fleet_dir_safe(&workspace.root)?;
+        workspace::assert_tug_dir_safe(&workspace.root)?;
         let Ok(entries) = fs::read_dir(&replicas_dir) else {
             return Ok(0);
         };
@@ -2436,7 +2436,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             match evict_one_locked(&target, policy, EvictMode::Idle, now, &mut trash, true) {
                 Ok(EvictOutcome::Evicted { .. }) => evicted += 1,
                 Ok(_) => {}
-                Err(error) => eprintln!("fleet-agent: could not evict replica {id}: {error}"),
+                Err(error) => eprintln!("tug-agent: could not evict replica {id}: {error}"),
             }
         }
     }
@@ -2448,7 +2448,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => eprintln!(
-                "fleet-agent: could not delete eviction trash {}: {error}",
+                "tug-agent: could not delete eviction trash {}: {error}",
                 path.display()
             ),
         }
@@ -2461,7 +2461,7 @@ pub fn sweep_idle(workspace: &Workspace, policy: &PoolPolicy) -> Result<u64, Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EvictionHold {
-    /// The committed state records an adopted root; Fleet does not own the whole tree.
+    /// The committed state records an adopted root; Tug does not own the whole tree.
     NotOwned,
     /// No loadable state/manifest, no recorded birth time, or the recorded identity no longer
     /// matches the real root. A root is never deleted on a weak identity.
@@ -2469,7 +2469,7 @@ pub enum EvictionHold {
 }
 
 /// The additional eviction gate for a free derived replica: committed state and manifest load,
-/// the root is Fleet-created, and its recorded birth time matches the real directory. Returns
+/// the root is Tug-created, and its recorded birth time matches the real directory. Returns
 /// `None` only when eviction may proceed.
 pub(crate) fn eviction_hold(state: &Path, root: &Path) -> Option<EvictionHold> {
     let Ok(text) = fs::read_to_string(state.join("state.json")) else {
@@ -2838,7 +2838,7 @@ mod tests {
 
     fn temp(name: &str) -> (PathBuf, workspace::TestStateRootGuard) {
         let base =
-            std::env::temp_dir().join(format!("fleet-agent-pool-{}-{}", name, std::process::id()));
+            std::env::temp_dir().join(format!("tug-agent-pool-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("ws")).unwrap();
         fs::create_dir_all(base.join("state").join("test")).unwrap();
@@ -3138,7 +3138,7 @@ mod tests {
         drop(zero);
         let root1 = workspace::replica_root(&ws.root, 1);
         let state1 = workspace::replica_state(&ws.state, 1);
-        // Eviction requires a committed, Fleet-created root with a strong identity.
+        // Eviction requires a committed, Tug-created root with a strong identity.
         seed_state_with_origin(
             &Workspace {
                 state: state1,
@@ -3365,7 +3365,7 @@ mod tests {
 
     #[test]
     fn an_empty_or_temp_only_root_without_state_is_wiped() {
-        for (label, temporary) in [("empty", None), ("temp", Some(".fleet-tmp-old"))] {
+        for (label, temporary) in [("empty", None), ("temp", Some(".tug-tmp-old"))] {
             let (base, _guard) = temp(&format!("root-only-reuse-{label}"));
             let ws = workspace(&base);
             seed_state(&ws, 0, &Manifest::empty());
@@ -3385,7 +3385,7 @@ mod tests {
             if let Some(name) = temporary {
                 assert!(
                     !root1.join(name).exists(),
-                    "{label}: Fleet's temporary name is wiped"
+                    "{label}: Tug's temporary name is wiped"
                 );
             }
             drop(claimed);
@@ -4134,7 +4134,7 @@ mod tests {
         let (state1, root1) = seed_derived(&ws, 1, 4, &Manifest::empty());
         fs::remove_file(state1.join("state.json")).unwrap();
         fs::remove_file(state1.join("manifest.json")).unwrap();
-        fs::write(root1.join(".fleet-tmp-old"), b"old tree").unwrap();
+        fs::write(root1.join(".tug-tmp-old"), b"old tree").unwrap();
         let mut hold = request("holder");
         hold.prefer = Some(0);
         let zero = claim(&ws, &hold, load_policy(&ws)).unwrap();
@@ -4143,7 +4143,7 @@ mod tests {
         assert_eq!(claimed.replica_id, 1);
         assert_eq!(claimed.generation, 0);
         assert!(
-            !root1.join(".fleet-tmp-old").exists(),
+            !root1.join(".tug-tmp-old").exists(),
             "a never-committed materialization is wiped and starts empty"
         );
         drop(claimed);
@@ -4751,7 +4751,7 @@ mod tests {
             assert!(state.exists(), "the state rename failure keeps the state");
             assert!(root.exists(), "the failed eviction must restore the root");
         }
-        let trash = workspace::fleet_dir(&ws.root).join("trash");
+        let trash = workspace::tug_dir(&ws.root).join("trash");
         assert_eq!(
             fs::read_dir(&trash)
                 .map(|entries| entries.count())
@@ -4766,7 +4766,7 @@ mod tests {
         let (base, _guard) = temp("trash-leftover");
         let ws = workspace(&base);
         seed_state(&ws, 0, &Manifest::empty());
-        let trash = workspace::fleet_dir(&ws.root).join("trash");
+        let trash = workspace::tug_dir(&ws.root).join("trash");
         mkdir_private(&trash).unwrap();
         let leftover = trash.join("leftover");
         mkdir_private(&leftover).unwrap();

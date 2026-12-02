@@ -27,11 +27,11 @@ fn stderr(output: &std::process::Output) -> String {
 }
 
 #[tokio::test]
-async fn fleet_iroh_id_creates_a_private_key() {
+async fn tug_iroh_id_creates_a_private_key() {
     let directory = tempfile::tempdir().unwrap();
     let key = directory.path().join("nested").join("helper.key");
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-iroh"),
+        env!("CARGO_BIN_EXE_tug-iroh"),
         &["id", "--key", key.to_str().unwrap()],
     )
     .await;
@@ -56,11 +56,11 @@ async fn fleet_iroh_id_creates_a_private_key() {
 }
 
 #[tokio::test]
-async fn fleet_iroh_connect_requires_an_existing_private_key() {
+async fn tug_iroh_connect_requires_an_existing_private_key() {
     let directory = tempfile::tempdir().unwrap();
     let key = directory.path().join("helper.key");
     let created = run(
-        env!("CARGO_BIN_EXE_fleet-iroh"),
+        env!("CARGO_BIN_EXE_tug-iroh"),
         &["id", "--key", key.to_str().unwrap()],
     )
     .await;
@@ -68,7 +68,7 @@ async fn fleet_iroh_connect_requires_an_existing_private_key() {
 
     let missing = directory.path().join("absent.key");
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-iroh"),
+        env!("CARGO_BIN_EXE_tug-iroh"),
         &[
             "connect",
             "--node",
@@ -85,11 +85,11 @@ async fn fleet_iroh_connect_requires_an_existing_private_key() {
     )
     .await;
     assert_eq!(output.status.code(), Some(3));
-    assert!(stderr(&output).contains("fleet-iroh: config:"));
+    assert!(stderr(&output).contains("tug-iroh: config:"));
 
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-iroh"),
+        env!("CARGO_BIN_EXE_tug-iroh"),
         &[
             "connect",
             "--node",
@@ -106,7 +106,7 @@ async fn fleet_iroh_connect_requires_an_existing_private_key() {
     )
     .await;
     assert_eq!(output.status.code(), Some(3));
-    assert!(stderr(&output).contains("fleet-iroh: config:"));
+    assert!(stderr(&output).contains("tug-iroh: config:"));
 }
 
 fn valid_check_fixture(root: &Path) -> (std::path::PathBuf, String) {
@@ -132,7 +132,7 @@ async fn connector_check_validates_config_key_allowlist_and_agent() {
     let (config, connector_id) = valid_check_fixture(root);
 
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-connector"),
+        env!("CARGO_BIN_EXE_tug-connector"),
         &["check", "--config", config.to_str().unwrap()],
     )
     .await;
@@ -141,7 +141,7 @@ async fn connector_check_validates_config_key_allowlist_and_agent() {
 
     std::fs::remove_file(root.join("agent.sh")).unwrap();
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-connector"),
+        env!("CARGO_BIN_EXE_tug-connector"),
         &["check", "--config", config.to_str().unwrap()],
     )
     .await;
@@ -155,7 +155,7 @@ async fn connector_check_validates_config_key_allowlist_and_agent() {
     )
     .unwrap();
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-connector"),
+        env!("CARGO_BIN_EXE_tug-connector"),
         &["check", "--config", config.to_str().unwrap()],
     )
     .await;
@@ -178,7 +178,7 @@ async fn connector_check_never_creates_the_key() {
         json!({}),
     );
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-connector"),
+        env!("CARGO_BIN_EXE_tug-connector"),
         &["check", "--config", config.to_str().unwrap()],
     )
     .await;
@@ -207,7 +207,7 @@ async fn connector_id_creates_the_key() {
         json!({}),
     );
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-connector"),
+        env!("CARGO_BIN_EXE_tug-connector"),
         &["id", "--config", config.to_str().unwrap()],
     )
     .await;
@@ -229,7 +229,7 @@ async fn unknown_config_keys_are_config_errors() {
     value["unexpected"] = json!(true);
     std::fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
     let output = run(
-        env!("CARGO_BIN_EXE_fleet-connector"),
+        env!("CARGO_BIN_EXE_tug-connector"),
         &["check", "--config", config.to_str().unwrap()],
     )
     .await;
@@ -237,13 +237,13 @@ async fn unknown_config_keys_are_config_errors() {
 }
 
 #[tokio::test]
-async fn fleet_iroh_usage_errors_are_one_line_and_exit_two() {
-    let output = run(env!("CARGO_BIN_EXE_fleet-iroh"), &["connect", "--nonsense"]).await;
+async fn tug_iroh_usage_errors_are_one_line_and_exit_two() {
+    let output = run(env!("CARGO_BIN_EXE_tug-iroh"), &["connect", "--nonsense"]).await;
     assert_eq!(output.status.code(), Some(2));
     let stderr = stderr(&output);
     assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
     assert!(
-        stderr.starts_with("fleet-iroh: usage:"),
+        stderr.starts_with("tug-iroh: usage:"),
         "stderr: {stderr:?}"
     );
 }
@@ -251,8 +251,8 @@ async fn fleet_iroh_usage_errors_are_one_line_and_exit_two() {
 #[tokio::test]
 async fn both_binaries_report_the_crate_version() {
     for binary in [
-        env!("CARGO_BIN_EXE_fleet-connector"),
-        env!("CARGO_BIN_EXE_fleet-iroh"),
+        env!("CARGO_BIN_EXE_tug-connector"),
+        env!("CARGO_BIN_EXE_tug-iroh"),
     ] {
         let output = run(binary, &["--version"]).await;
         assert!(output.status.success());

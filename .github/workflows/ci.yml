@@ -32,7 +32,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
         env:
-          FLEET_AGENT_BIN: agent/target/debug/fleet-agent
+          TUG_AGENT_BIN: agent/target/debug/tug-agent
       - name: Bundles match the TypeScript sources
         run: git diff --exit-code extensions/openchamber/plugin/dist extensions/openchamber/service extensions/openchamber/supervisor
 
@@ -51,7 +51,7 @@ jobs:
       - name: Transport tests
         run: cargo test --locked --manifest-path transport/Cargo.toml
         env:
-          FLEET_AGENT_BIN: ${{ github.workspace }}/agent/target/debug/fleet-agent
+          TUG_AGENT_BIN: ${{ github.workspace }}/agent/target/debug/tug-agent
       - name: Transport build
         run: cargo build --locked --manifest-path transport/Cargo.toml
 
@@ -69,22 +69,38 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/previous-release"
           gh release download v0.12.0 \
-            --repo fleischerdesign/openchamber-fleet \
-            --pattern fleet-agent-x86_64-unknown-linux-gnu \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*-x86_64-unknown-linux-gnu' \
             --pattern SHA256SUMS \
             --dir "$RUNNER_TEMP/previous-release"
           cd "$RUNNER_TEMP/previous-release"
           sha256sum --check --ignore-missing SHA256SUMS
-          chmod +x fleet-agent-x86_64-unknown-linux-gnu
+          mv ./*-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
+          chmod +x tug-agent-x86_64-unknown-linux-gnu
+      - name: Download the v0.15.0 agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/previous-015"
+          gh release download v0.15.0 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*-x86_64-unknown-linux-gnu' \
+            --pattern SHA256SUMS \
+            --dir "$RUNNER_TEMP/previous-015"
+          cd "$RUNNER_TEMP/previous-015"
+          sha256sum --check --ignore-missing SHA256SUMS
+          mv ./*-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
+          chmod +x tug-agent-x86_64-unknown-linux-gnu
       - name: Build
         run: |
           npm ci
           npm run build
           cargo build --manifest-path agent/Cargo.toml
-      - name: Clean-break migration refuses a 0.12 agent and journal without touching state
+      - name: State migrations survive 0.12 and 0.15 agents
         env:
-          FLEET_AGENT_BIN: agent/target/debug/fleet-agent
-          FLEET_AGENT_PREV_BIN: ${{ runner.temp }}/previous-release/fleet-agent-x86_64-unknown-linux-gnu
+          TUG_AGENT_BIN: agent/target/debug/tug-agent
+          TUG_AGENT_PREV_BIN: ${{ runner.temp }}/previous-release/tug-agent-x86_64-unknown-linux-gnu
+          TUG_AGENT_015_BIN: ${{ runner.temp }}/previous-015/tug-agent-x86_64-unknown-linux-gnu
         run: node --test test/integration/migration.test.js
 
   nix:
@@ -93,7 +109,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v32
       - name: Build the Nix packages
-        run: nix build .#controller .#fleet-agent .#fleet-connector .#fleet-iroh --print-build-logs
+        run: nix build .#controller .#tug-agent .#tug-connector .#tug-iroh --print-build-logs
       - name: Run the declared flake gate
         run: nix flake check --max-jobs 1 --print-build-logs
 

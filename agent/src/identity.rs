@@ -17,7 +17,7 @@ pub fn state_root() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/state/fleet-agent")
+    home.join(".local/state/tug-agent")
 }
 
 pub fn ensure_state_root() -> io::Result<PathBuf> {

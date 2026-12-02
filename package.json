@@ -1,6 +1,6 @@
 {
-  "name": "openchamber-fleet",
-  "version": "0.15.0",
+  "name": "openchamber-tug",
+  "version": "0.16.0",
   "description": "Replicate a workspace to a remote machine and run one command there — for OpenCode and OpenChamber agents.",
   "license": "MIT",
   "type": "module",
@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "bin": {
-    "fleet": "bin/fleet.js"
+    "tug": "bin/tug.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -39,11 +39,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fleischerdesign/openchamber-fleet.git"
+    "url": "git+https://github.com/fleischerdesign/openchamber-tug.git"
   },
-  "homepage": "https://github.com/fleischerdesign/openchamber-fleet#readme",
+  "homepage": "https://github.com/fleischerdesign/openchamber-tug#readme",
   "bugs": {
-    "url": "https://github.com/fleischerdesign/openchamber-fleet/issues"
+    "url": "https://github.com/fleischerdesign/openchamber-tug/issues"
   },
   "keywords": [
     "opencode",

@@ -1,7 +1,7 @@
-//! `fleet-iroh`: the controller-side iroh transport helper.
+//! `tug-iroh`: the controller-side iroh transport helper.
 //!
 //! `connect` is a spawned mode: protocol bytes on stdin/stdout, agent stderr and helper
-//! diagnostics on stderr. On failure it prints exactly one `fleet-iroh: <slug>: <message>` line
+//! diagnostics on stderr. On failure it prints exactly one `tug-iroh: <slug>: <message>` line
 //! and exits with the documented status.
 
 use std::net::SocketAddr;
@@ -10,16 +10,16 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use fleet_transport::client::{ClientConfig, HelperError, HelperResult, run_connect};
-use fleet_transport::config::RelaySetting;
-use fleet_transport::key;
+use tug_transport::client::{ClientConfig, HelperError, HelperResult, run_connect};
+use tug_transport::config::RelaySetting;
+use tug_transport::key;
 use iroh::EndpointId;
 
 #[derive(Parser)]
 #[command(
-    name = "fleet-iroh",
+    name = "tug-iroh",
     version,
-    about = "Bridge local stdio to one fleet-agent session over iroh"
+    about = "Bridge local stdio to one tug-agent session over iroh"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -72,7 +72,7 @@ async fn main() {
             }
             let message = error.to_string();
             let first = message.lines().next().unwrap_or("invalid command line");
-            eprintln!("fleet-iroh: usage: {first}");
+            eprintln!("tug-iroh: usage: {first}");
             std::process::exit(2);
         }
     };
@@ -91,13 +91,13 @@ async fn main() {
     match result {
         Ok(()) => std::process::exit(0),
         Err(error) => {
-            if fleet_transport::client::stderr_trailing_partial() {
+            if tug_transport::client::stderr_trailing_partial() {
                 eprintln!();
             }
             eprintln!(
-                "fleet-iroh: {}: {}",
+                "tug-iroh: {}: {}",
                 error.slug,
-                fleet_transport::client::sanitize_diagnostic(&error.message)
+                tug_transport::client::sanitize_diagnostic(&error.message)
             );
             std::process::exit(i32::from(error.exit));
         }

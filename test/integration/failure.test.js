@@ -7,12 +7,12 @@ import { after, describe, test } from 'node:test';
 import { AgentError } from '../../dist/protocol/errors.js';
 import { compileMatcherDigest, connectProcess, openWorkspace, recoverWorkspace } from '../../dist/protocol/operations.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-v1-fail-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-v1-fail-'));
 const state = path.join(base, 'state');
 const root = path.join(base, 'replica');
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
@@ -181,7 +181,7 @@ describe('crash during apply (SYNC-08)', { skip: !available && `agent binary not
   test('a killed agent leaves RECOVERY and a forward recovery commits', async () => {
     const crashRoot = path.join(base, 'crash-replica');
     const content = Buffer.from('crash payload');
-    process.env.FLEET_AGENT_FAULT = 'crash:applying';
+    process.env.TUG_AGENT_FAULT = 'crash:applying';
     let first;
     let txnId;
     let lease;
@@ -192,7 +192,7 @@ describe('crash during apply (SYNC-08)', { skip: !available && `agent binary not
       await assert.rejects(first.request('sync.commit', { txnId, claimId: lease, planDigest: plan.planDigest }));
     } finally {
       first?.close();
-      delete process.env.FLEET_AGENT_FAULT;
+      delete process.env.TUG_AGENT_FAULT;
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
 
@@ -229,7 +229,7 @@ describe('disk full during apply', { skip: !available && `agent binary not built
   test('a simulated ENOSPC leaves RECOVERY and recovers forward', async () => {
     const fullRoot = path.join(base, 'full-replica');
     const content = Buffer.from('full payload');
-    process.env.FLEET_AGENT_FAULT = 'disk-full:applying';
+    process.env.TUG_AGENT_FAULT = 'disk-full:applying';
     let first;
     let txnId;
     let lease;
@@ -243,7 +243,7 @@ describe('disk full during apply', { skip: !available && `agent binary not built
       );
     } finally {
       first?.close();
-      delete process.env.FLEET_AGENT_FAULT;
+      delete process.env.TUG_AGENT_FAULT;
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
 

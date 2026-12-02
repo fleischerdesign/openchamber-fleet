@@ -262,7 +262,7 @@ mod tests {
             "version": 1,
             "key": "/tmp/connector.key",
             "allowlist": "/tmp/allowlist",
-            "agent": "/tmp/fleet-agent"
+            "agent": "/tmp/tug-agent"
         })
     }
 
@@ -292,14 +292,14 @@ mod tests {
         value["relay"] = serde_json::json!("disabled");
         value["bind"] = serde_json::json!("127.0.0.1:0");
         value["limits"] = serde_json::json!({"sessionsPerPeer": 1, "sessions": 2});
-        value["agentEnv"] = serde_json::json!({"FLEET_AGENT_STATE_DIR": "/tmp/state"});
+        value["agentEnv"] = serde_json::json!({"TUG_AGENT_STATE_DIR": "/tmp/state"});
         let config = parse(value).unwrap();
         assert_eq!(config.relay, RelaySetting::Disabled);
         assert_eq!(config.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(config.limits.sessions_per_peer, 1);
         assert_eq!(config.limits.sessions, 2);
         assert_eq!(
-            config.agent_env.get("FLEET_AGENT_STATE_DIR").unwrap(),
+            config.agent_env.get("TUG_AGENT_STATE_DIR").unwrap(),
             "/tmp/state"
         );
     }
@@ -377,7 +377,7 @@ mod tests {
         assert!(parse(value).is_err());
 
         let mut value = minimal();
-        value["agentEnv"] = serde_json::json!({"FLEET_AGENT_STATE_DIR": "/tmp/state"});
+        value["agentEnv"] = serde_json::json!({"TUG_AGENT_STATE_DIR": "/tmp/state"});
         assert!(parse(value).is_ok());
     }
 

@@ -1,6 +1,6 @@
-# NixOS module for the `fleet-connector` node service.
+# NixOS module for the `tug-connector` node service.
 #
-# The flake wrapper (`nixosModules.fleet-connector`) supplies `package` and `agentPackage` from
+# The flake wrapper (`nixosModules.tug-connector`) supplies `package` and `agentPackage` from
 # the flake's packages. This file does not depend on `self`, so it can also be imported directly
 # when both packages are set explicitly.
 {
@@ -18,12 +18,29 @@ let
     types
     ;
 
-  cfg = config.services.openchamber-fleet-connector;
+  cfg = config.services.openchamber-tug-connector;
 
-  stateDirectory = "openchamber-fleet-connector";
+  stateDirectory = "openchamber-tug-connector";
+  legacyStateDirectory = "openchamber-fleet-connector";
   defaultKeyFile = "/var/lib/${stateDirectory}/iroh.key";
-  generatedAllowlist = "/etc/openchamber-fleet/allowlist";
-  connectorConfig = "/etc/openchamber-fleet/connector.json";
+  legacyKeyFile = "/var/lib/${legacyStateDirectory}/iroh.key";
+
+  # Runs as root before the connector starts. The old key is owned by the old service user with
+  # mode 0600; install keeps the bytes and sets the new service user as owner.
+  keyMigrationScript = pkgs.writeShellScript "tug-connector-key-migration" ''
+    oldKey="$1"
+    newKey="$2"
+    user="$3"
+    group="$4"
+    if [ ! -e "$newKey" ] && [ -e "$oldKey" ]; then
+      ownerArgs=()
+      if [ -n "$user" ]; then ownerArgs+=(-o "$user"); fi
+      if [ -n "$group" ]; then ownerArgs+=(-g "$group"); fi
+      ${pkgs.coreutils}/bin/install -m 0600 "''${ownerArgs[@]}" "$oldKey" "$newKey"
+    fi
+  '';
+  generatedAllowlist = "/etc/openchamber-tug/allowlist";
+  connectorConfig = "/etc/openchamber-tug/connector.json";
 
   # A path literal (or a store path string) is copied to the store. Point the connector at the
   # stable /etc path instead, so a switch replaces the file in place and the connector's per-accept
@@ -146,28 +163,28 @@ let
     || builtins.match "127\\..*" bindParts.host != null;
 in
 {
-  options.services.openchamber-fleet-connector = {
-    enable = mkEnableOption "the fleet-connector iroh node service";
+  options.services.openchamber-tug-connector = {
+    enable = mkEnableOption "the tug-connector iroh node service";
 
     package = mkOption {
       type = types.package;
-      description = "The `fleet-connector` package to run.";
+      description = "The `tug-connector` package to run.";
     };
 
     agentPackage = mkOption {
       type = types.package;
-      description = "The `fleet-agent` package the connector spawns for every session.";
+      description = "The `tug-agent` package the connector spawns for every session.";
     };
 
     user = mkOption {
       type = types.str;
-      default = "fleet-connector";
+      default = "tug-connector";
       description = "Unix user the connector and agent sessions run as.";
     };
 
     group = mkOption {
       type = types.str;
-      default = "fleet-connector";
+      default = "tug-connector";
       description = "Unix group of the connector user.";
     };
 
@@ -186,6 +203,13 @@ in
       '';
     };
 
+    _keyMigrationScript = mkOption {
+      type = types.package;
+      internal = true;
+      default = keyMigrationScript;
+      description = "Internal: the root pre-start key migration, used by the flake check.";
+    };
+
     allowlist = mkOption {
       type = types.listOf types.str;
       default = [ ];
@@ -193,7 +217,7 @@ in
       description = ''
         Controller endpoint IDs, one `<64 hex> [label]` entry per line. Entries starting with `#`
         are comments. Mutually exclusive with `allowlistFile`. The list is written to
-        /etc/openchamber-fleet/allowlist.
+        /etc/openchamber-tug/allowlist.
       '';
     };
 
@@ -273,7 +297,7 @@ in
         Extra environment for every spawned agent, applied after the connector's fixed
         PATH/HOME/LANG. The default PATH is the systemd unit's minimal path; set `agentEnv.PATH`
         when projects need tools from the system profile. Values are visible in
-        /etc/openchamber-fleet/connector.json; do not put secrets here.
+        /etc/openchamber-tug/connector.json; do not put secrets here.
       '';
     };
   };
@@ -282,33 +306,33 @@ in
     assertions = [
       {
         assertion = (cfg.allowlist != [ ]) != (cfg.allowlistFile != null);
-        message = "services.openchamber-fleet-connector: set exactly one of `allowlist` or `allowlistFile`.";
+        message = "services.openchamber-tug-connector: set exactly one of `allowlist` or `allowlistFile`.";
       }
       {
         assertion = cfg.allowlistFile != null || builtins.all isAllowlistLine cfg.allowlist;
-        message = "services.openchamber-fleet-connector.allowlist: every entry must be blank, a `#` comment, or `<64 hex> [label]`.";
+        message = "services.openchamber-tug-connector.allowlist: every entry must be blank, a `#` comment, or `<64 hex> [label]`.";
       }
       {
         assertion = cfg.allowlistFile != null || builtins.any isAllowlistKeyLine cfg.allowlist;
-        message = "services.openchamber-fleet-connector.allowlist: the list contains no controller endpoint ID.";
+        message = "services.openchamber-tug-connector.allowlist: the list contains no controller endpoint ID.";
       }
       {
         assertion = lib.hasPrefix "/" cfg.keyFile && !(lib.hasPrefix "${builtins.storeDir}/" cfg.keyFile);
-        message = "services.openchamber-fleet-connector.keyFile: use an absolute runtime path outside the Nix store.";
+        message = "services.openchamber-tug-connector.keyFile: use an absolute runtime path outside the Nix store.";
       }
       {
         assertion = builtins.all (name: name != "" && !(lib.hasInfix "=" name)) (
           builtins.attrNames cfg.agentEnv
         );
-        message = "services.openchamber-fleet-connector.agentEnv: names must be non-empty and contain no `=`.";
+        message = "services.openchamber-tug-connector.agentEnv: names must be non-empty and contain no `=`.";
       }
       {
         assertion = relayValid;
-        message = "services.openchamber-fleet-connector.relay: use \"n0\", \"disabled\" or an http(s) URL.";
+        message = "services.openchamber-tug-connector.relay: use \"n0\", \"disabled\" or an http(s) URL.";
       }
       {
         assertion = bindParts.valid;
-        message = "services.openchamber-fleet-connector.bind: use a valid IP socket address with a port from 1 to 65535, for example \"0.0.0.0:4433\".";
+        message = "services.openchamber-tug-connector.bind: use a valid IP socket address with a port from 1 to 65535, for example \"0.0.0.0:4433\".";
       }
     ];
 
@@ -328,13 +352,13 @@ in
       "d /var/lib/${stateDirectory} 0700 ${cfg.user} ${cfg.group} -"
     ];
 
-    environment.etc."openchamber-fleet/connector.json" = {
+    environment.etc."openchamber-tug/connector.json" = {
       mode = "0644";
       text = builtins.toJSON {
         version = 1;
         key = toString cfg.keyFile;
         allowlist = allowlistPath;
-        agent = "${cfg.agentPackage}/bin/fleet-agent";
+        agent = "${cfg.agentPackage}/bin/tug-agent";
         agentEnv = cfg.agentEnv;
         relay = cfg.relay;
         bind = cfg.bind;
@@ -349,7 +373,7 @@ in
       };
     };
 
-    environment.etc."openchamber-fleet/allowlist" =
+    environment.etc."openchamber-tug/allowlist" =
       mkIf (cfg.allowlistFile == null || allowlistManaged)
         (
           if cfg.allowlistFile == null then
@@ -366,17 +390,22 @@ in
 
     networking.firewall.allowedUDPPorts = mkIf (cfg.openFirewall && !loopbackBind) [ bindParts.port ];
 
-    systemd.services.fleet-connector = {
-      description = "fleet-connector iroh transport";
+    systemd.services.tug-connector = {
+      description = "tug-connector iroh transport";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       # ADR-0011: a configuration switch must not kill every session and job.
       restartIfChanged = false;
 
+      # A NixOS `preStart` runs as the service user; the old key is readable only by root. This
+      # pre-start command therefore carries systemd's `+` (full privileges) prefix.
       serviceConfig = {
+        ExecStartPre = [
+          "+${keyMigrationScript} ${lib.escapeShellArg legacyKeyFile} ${lib.escapeShellArg cfg.keyFile} ${lib.escapeShellArg cfg.user} ${lib.escapeShellArg cfg.group}"
+        ];
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/fleet-connector run --config ${connectorConfig}";
+        ExecStart = "${cfg.package}/bin/tug-connector run --config ${connectorConfig}";
         User = cfg.user;
         Group = cfg.group;
         Restart = "on-failure";

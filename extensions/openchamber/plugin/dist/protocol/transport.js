@@ -4,13 +4,14 @@ import fs from 'node:fs';
 import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { FleetError } from '../errors.js';
+import { TugError } from '../errors.js';
+import { irohBinOverride, sshPathOverride, stateDirOverride } from '../migrate.js';
 export const IROH_DEFAULT_RELAY = 'n0';
 export const IROH_CONNECT_TIMEOUT_MS = 10_000;
 export const IROH_NODE_ID = /^[0-9a-fA-F]{64}$/;
 const IPV6_ADDR = /^\[([0-9a-fA-F:.]+)\]:(\d+)$/;
 function irohUnavailable(message) {
-    return new FleetError('config-invalid', `iroh transport unavailable: ${message}`);
+    return new TugError('config-invalid', `iroh transport unavailable: ${message}`);
 }
 function validPort(value) {
     if (!/^\d+$/.test(value))
@@ -20,7 +21,7 @@ function validPort(value) {
 }
 export function normalizeIrohNodeId(value) {
     if (!IROH_NODE_ID.test(value)) {
-        throw new FleetError('config-invalid', 'iroh node id must be exactly 64 hexadecimal characters');
+        throw new TugError('config-invalid', 'iroh node id must be exactly 64 hexadecimal characters');
     }
     return value.toLowerCase();
 }
@@ -39,7 +40,7 @@ export function isIrohRelay(value) {
 }
 export function normalizeIrohRelay(value) {
     if (!isIrohRelay(value)) {
-        throw new FleetError('config-invalid', `iroh relay ${JSON.stringify(value)} must be n0, disabled or an http(s) URL`);
+        throw new TugError('config-invalid', `iroh relay ${JSON.stringify(value)} must be n0, disabled or an http(s) URL`);
     }
     return value;
 }
@@ -58,7 +59,7 @@ export function isIrohAddr(value) {
 }
 export function normalizeIrohAddr(value) {
     if (!isIrohAddr(value)) {
-        throw new FleetError('config-invalid', `iroh address ${JSON.stringify(value)} must be an ip:port literal (IPv4 or bracketed IPv6)`);
+        throw new TugError('config-invalid', `iroh address ${JSON.stringify(value)} must be an ip:port literal (IPv4 or bracketed IPv6)`);
     }
     return value;
 }
@@ -77,9 +78,9 @@ function isExecutableFile(file) {
         return false;
     }
 }
-/** `FLEET_IROH_BIN` (relative to cwd) or `fleet-iroh` on PATH. Never falls back to SSH. */
+/** `TUG_IROH_BIN` (relative to cwd) or `tug-iroh` on PATH. Never falls back to SSH. */
 export function irohHelperPath(env = process.env, cwd = process.cwd()) {
-    const override = env.FLEET_IROH_BIN;
+    const override = irohBinOverride(env);
     if (override !== undefined && override.length > 0) {
         const resolved = path.resolve(cwd, override);
         if (!isExecutableFile(resolved)) {
@@ -90,22 +91,22 @@ export function irohHelperPath(env = process.env, cwd = process.cwd()) {
     for (const directory of (env.PATH ?? '').split(path.delimiter)) {
         if (directory.length === 0)
             continue;
-        const candidate = path.join(directory, 'fleet-iroh');
+        const candidate = path.join(directory, 'tug-iroh');
         if (isExecutableFile(candidate))
             return candidate;
     }
-    throw irohUnavailable('fleet-iroh was not found in PATH; set FLEET_IROH_BIN to its path');
+    throw irohUnavailable('tug-iroh was not found in PATH; set TUG_IROH_BIN to its path');
 }
-/** `FLEET_IROH_KEY` (relative to cwd) or `<state root>/iroh.key`. */
+/** `TUG_IROH_KEY` (relative to cwd) or `<state root>/iroh.key`. */
 export function irohKeyPath(env = process.env, cwd = process.cwd()) {
-    const override = env.FLEET_IROH_KEY;
+    const override = env.TUG_IROH_KEY;
     if (override !== undefined && override.length > 0)
         return path.resolve(cwd, override);
-    const overrideRoot = env.FLEET_STATE_DIR;
+    const overrideRoot = stateDirOverride(env);
     // Match `configuredStateRoot`: a relative override is ignored, never resolved against cwd.
     const stateRoot = overrideRoot !== undefined && path.isAbsolute(overrideRoot)
         ? path.resolve(overrideRoot)
-        : path.join(homeOf(env), '.local', 'state', 'openchamber-fleet');
+        : path.join(homeOf(env), '.local', 'state', 'openchamber-tug');
     return path.join(stateRoot, 'iroh.key');
 }
 export function irohTransportPaths(env = process.env, cwd = process.cwd()) {
@@ -141,7 +142,7 @@ export function sshArgs(host, agentPath) {
  */
 export function irohArgs(transport, keyPath) {
     if (!path.isAbsolute(keyPath)) {
-        throw new FleetError('config-invalid', `iroh key path ${JSON.stringify(keyPath)} must be absolute`);
+        throw new TugError('config-invalid', `iroh key path ${JSON.stringify(keyPath)} must be absolute`);
     }
     const relay = transport.relay === undefined ? IROH_DEFAULT_RELAY : normalizeIrohRelay(transport.relay);
     const args = [
@@ -221,7 +222,7 @@ export function spawnTransport(command, args, env) {
     };
 }
 export function sshTransport(host, agentPath, env, sshPath) {
-    return spawnTransport(sshPath ?? process.env.FLEET_SSH_PATH ?? 'ssh', sshArgs(host, agentPath), env === undefined ? process.env : { ...process.env, ...env });
+    return spawnTransport(sshPath ?? sshPathOverride() ?? 'ssh', sshArgs(host, agentPath), env === undefined ? process.env : { ...process.env, ...env });
 }
 export function irohTransport(transport, helperPath, keyPath, env) {
     return spawnTransport(helperPath, irohArgs(transport, keyPath), env === undefined ? process.env : { ...process.env, ...env });

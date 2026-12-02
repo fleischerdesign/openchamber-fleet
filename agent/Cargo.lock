@@ -56,19 +56,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fleet-agent"
-version = "0.15.0"
-dependencies = [
- "caseless",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "unicode-normalization",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -190,6 +177,19 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tug-agent"
+version = "0.16.0"
+dependencies = [
+ "caseless",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "typenum"

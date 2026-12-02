@@ -6,7 +6,7 @@ export function scratchIdentity(seed) {
     return {
         id: digest,
         workspaceId: `scratch-${digest}`,
-        root: `~/.cache/openchamber-fleet/scratch/${digest}`,
+        root: `~/.cache/openchamber-tug/scratch/${digest}`,
     };
 }
 export function scratchConfig(options) {

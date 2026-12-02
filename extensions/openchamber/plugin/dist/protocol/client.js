@@ -1,6 +1,6 @@
 /** Protocol client: requests, notifications, credit-controlled streams. */
 import fs from 'node:fs';
-import { FLEET_VERSION } from '../version.js';
+import { TUG_VERSION } from '../version.js';
 import { DATA_HEADER_BYTES, FrameDecoder, MAX_DATA_BYTES, decodeData, encodeControl, encodeData } from './frame.js';
 import { AgentError } from './errors.js';
 const DEFAULT_TIMEOUT = 30_000;
@@ -40,7 +40,7 @@ export class AgentClient {
             catch { /* already gone */ }
         });
         this.transport.stderr.on('data', (chunk) => {
-            if (process.env.FLEET_DEBUG)
+            if (process.env.TUG_DEBUG)
                 process.stderr.write(chunk);
             if (!this.collectStderr || this.stderrBytes >= 1024)
                 return;
@@ -89,7 +89,7 @@ export class AgentClient {
         try {
             result = (await provisional.request('session.initialize', {
                 protocol: { major: 1, minor: 3 },
-                client: { name: 'fleet', version: FLEET_VERSION, instance: `${process.pid}-${Date.now()}` },
+                client: { name: 'tug', version: TUG_VERSION, instance: `${process.pid}-${Date.now()}` },
                 capabilities: options.capabilities ?? [],
             }, options.timeoutMs ?? 15_000));
         }

@@ -10,7 +10,7 @@ import { AgentError } from '../../dist/protocol/errors.js';
 function workspace() {
   return {
     name: 'project',
-    dir: fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-run-')),
+    dir: fs.mkdtempSync(path.join(os.tmpdir(), 'tug-run-')),
     file: '/config/project.json',
     hosts: {
       a: { alias: 'a', transport: { kind: 'ssh', ssh: 'u@a', port: 22 }, root: '/replica/a', tags: ['linux', 'gpu'] },

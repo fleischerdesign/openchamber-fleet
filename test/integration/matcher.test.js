@@ -12,11 +12,11 @@ import {
 } from '../../dist/protocol/matcher.js';
 import { connectProcess, openWorkspace } from '../../dist/protocol/operations.js';
 
-const binary = process.env.FLEET_AGENT_BIN ?? path.resolve('agent/target/debug/fleet-agent');
+const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-matcher-'));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-matcher-'));
 const state = path.join(base, 'state');
-process.env.FLEET_AGENT_STATE_DIR = state;
+process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 
 let client;

@@ -1,4 +1,4 @@
-/** Shared types and validation for detached Fleet jobs. */
+/** Shared types and validation for detached Tug jobs. */
 
 import crypto from 'node:crypto';
 import path from 'node:path';

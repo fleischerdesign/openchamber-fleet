@@ -1,4 +1,4 @@
-/** Public API: configuration plus the fleet.agent.v1 controller. */
+/** Public API: configuration plus the tug.agent.v1 controller. */
 
 export {
   compileExcludes,
@@ -25,7 +25,7 @@ export type {
   Shell,
   WorkspaceConfig,
 } from './config.js';
-export { FleetError, friendlyErrorMessage } from './errors.js';
+export { TugError, friendlyErrorMessage } from './errors.js';
 export { hostViews, selectHost } from './hosts.js';
 export type { HostQuery, HostView } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';

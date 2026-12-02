@@ -1,9 +1,9 @@
 [package]
-name = "fleet-agent"
-version = "0.15.0"
+name = "tug-agent"
+version = "0.16.0"
 edition = "2021"
 license = "MIT"
-description = "Node-side agent for openchamber-fleet: a process spoken to over SSH stdio."
+description = "Node-side agent for openchamber-tug: a process spoken to over SSH stdio."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 
 describe('smoke', () => {
   test('the test harness runs', async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'fleet-'));
+    const dir = await mkdtemp(path.join(tmpdir(), 'tug-'));
     after(() => rm(dir, { recursive: true, force: true }));
     await writeFile(path.join(dir, 'x'), 'y');
     assert.equal(await readFile(path.join(dir, 'x'), 'utf8'), 'y');

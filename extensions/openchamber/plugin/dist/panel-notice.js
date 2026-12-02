@@ -1,4 +1,4 @@
-/** A Fleet service request failure, carrying the service's stable error code. */
+/** A Tug service request failure, carrying the service's stable error code. */
 export class PanelRequestError extends Error {
     code;
     constructor(message, code) {
@@ -7,7 +7,7 @@ export class PanelRequestError extends Error {
         this.code = code;
     }
 }
-const NO_PROJECT = 'No Fleet project yet. Run `fleet init` in the project, or save this form to create it here.';
+const NO_PROJECT = 'No Tug project yet. Run `tug init` in the project, or save this form to create it here.';
 /** The notice for an editor view with no project file yet; saving the form creates it. */
 export function panelProjectNotice(configMissing) {
     return configMissing ? { message: NO_PROJECT, tone: 'warning' } : null;

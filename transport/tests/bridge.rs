@@ -217,12 +217,12 @@ async fn oversized_stderr_is_truncated_with_a_marker() {
         stderr.len()
     );
     assert!(
-        stderr.contains("[fleet-connector: dropped 6272 bytes]"),
+        stderr.contains("[tug-connector: dropped 6272 bytes]"),
         "marker missing: {:?}",
         &stderr[forwarded..]
     );
     assert!(
-        !stderr.contains("[fleet-iroh: dropped"),
+        !stderr.contains("[tug-iroh: dropped"),
         "the helper must pass the connector's marker through: {:?}",
         &stderr[forwarded..]
     );

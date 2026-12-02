@@ -6,20 +6,20 @@ import plugin, { backgroundExecOutput, execOutput, runOutput, storedJobOutput } 
 import fs from 'node:fs';
 import os from 'node:os';
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-plugin-'));
-fs.writeFileSync(path.join(workspace, 'fleet.json'), JSON.stringify({
+const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-'));
+fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
   name: 'plugin-tests',
   hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
   excludes: [],
 }));
-const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-plugin-config-'));
+const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-config-'));
 fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
   version: 1,
   hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
 }));
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-plugin-state-'));
-process.env.FLEET_CONFIG_DIR = configDir;
-process.env.FLEET_STATE_DIR = stateDir;
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-state-'));
+process.env.TUG_CONFIG_DIR = configDir;
+process.env.TUG_STATE_DIR = stateDir;
 after(() => {
   fs.rmSync(workspace, { recursive: true, force: true });
   fs.rmSync(configDir, { recursive: true, force: true });
@@ -82,19 +82,19 @@ describe('OpenCode plugin surface', () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
-        'fleet_download',
-        'fleet_exec',
-        'fleet_fetch',
-        'fleet_gc',
-        'fleet_hosts',
-        'fleet_job_cancel',
-        'fleet_job_status',
-        'fleet_jobs',
-        'fleet_recover',
-        'fleet_run',
-        'fleet_status',
-        'fleet_sync',
-        'fleet_upload',
+        'tug_download',
+        'tug_exec',
+        'tug_fetch',
+        'tug_gc',
+        'tug_hosts',
+        'tug_job_cancel',
+        'tug_job_status',
+        'tug_jobs',
+        'tug_recover',
+        'tug_run',
+        'tug_status',
+        'tug_sync',
+        'tug_upload',
       ]);
       for (const entry of tools) {
         assert.equal(entry.input.type, 'object');
@@ -102,18 +102,18 @@ describe('OpenCode plugin surface', () => {
         assert.equal(entry.output.type, 'object');
         assert.equal(typeof entry.execute, 'function');
       }
-      const statusTool = tool(tools, 'fleet_status');
+      const statusTool = tool(tools, 'tug_status');
       for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
-        assert.ok(statusTool.output.properties[key], `fleet_status lacks ${key}`);
+        assert.ok(statusTool.output.properties[key], `tug_status lacks ${key}`);
       }
-      for (const name of ['fleet_download', 'fleet_fetch']) {
+      for (const name of ['tug_download', 'tug_fetch']) {
         assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
         assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
       }
-      for (const name of ['fleet_exec', 'fleet_run', 'fleet_job_status']) {
+      for (const name of ['tug_exec', 'tug_run', 'tug_job_status']) {
         assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
       }
-      assert.ok(tool(tools, 'fleet_jobs').output.properties.jobs.items.properties.replicaId);
+      assert.ok(tool(tools, 'tug_jobs').output.properties.jobs.items.properties.replicaId);
     } finally {
       await cleanup();
     }
@@ -122,7 +122,7 @@ describe('OpenCode plugin surface', () => {
   test('the session directory wins over the server cwd', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
-      const result = tool(tools, 'fleet_job_status');
+      const result = tool(tools, 'tug_job_status');
       await assert.rejects(
         result.execute({ jobId: 'missing' }, context),
         /unknown job missing/,
@@ -139,7 +139,7 @@ describe('OpenCode plugin surface', () => {
         throw new Error('session disappeared');
       };
       await assert.rejects(
-        tool(tools, 'fleet_hosts').execute({}, context),
+        tool(tools, 'tug_hosts').execute({}, context),
         /cannot resolve the workspace of session ses_test/,
       );
     } finally {
@@ -152,7 +152,7 @@ describe('OpenCode plugin surface', () => {
     try {
       ctx.session.get = async () => ({ location: {} });
       await assert.rejects(
-        tool(tools, 'fleet_hosts').execute({}, context),
+        tool(tools, 'tug_hosts').execute({}, context),
         /no absolute directory/,
       );
     } finally {
@@ -163,7 +163,7 @@ describe('OpenCode plugin surface', () => {
   test('scratch host listing works without a project config', async () => {
     const { tools, cleanup } = await register('/nonexistent');
     try {
-      const result = await tool(tools, 'fleet_hosts').execute({ target: 'scratch' }, context);
+      const result = await tool(tools, 'tug_hosts').execute({ target: 'scratch' }, context);
       assert.equal(result.output.target, 'scratch');
       assert.deepEqual(result.output.hosts.map((host) => host.alias), ['node']);
     } finally {
@@ -175,7 +175,7 @@ describe('OpenCode plugin surface', () => {
     const { tools, cleanup } = await register(workspace);
     try {
       await assert.rejects(
-        tool(tools, 'fleet_run').execute({ host: 'node', target: 'scratch', argv: ['true'], sync: 'plan' }, context),
+        tool(tools, 'tug_run').execute({ host: 'node', target: 'scratch', argv: ['true'], sync: 'plan' }, context),
         /scratch has no source tree/,
       );
     } finally {
@@ -186,7 +186,7 @@ describe('OpenCode plugin surface', () => {
   test('scratch exec carries its target through the permissions', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      await assert.rejects(tool(tools, 'fleet_exec').execute({ host: 'node', target: 'scratch', argv: ['true'] }, context));
+      await assert.rejects(tool(tools, 'tug_exec').execute({ host: 'node', target: 'scratch', argv: ['true'] }, context));
       assert.equal(permissions[0].metadata.target, 'scratch');
       assert.equal(permissions[1].metadata.target, 'scratch');
     } finally {
@@ -199,7 +199,7 @@ describe('OpenCode plugin surface', () => {
     fs.mkdirSync(chat, { recursive: true });
     const { tools, cleanup } = await register(chat);
     try {
-      const result = tool(tools, 'fleet_exec');
+      const result = tool(tools, 'tug_exec');
       await assert.rejects(
         result.execute({ host: 'node', argv: ['true'] }, context),
         /TARGET_REQUIRED|no project workspace/,
@@ -212,9 +212,9 @@ describe('OpenCode plugin surface', () => {
   test('exec evaluates shell permissions for host and exact argv before connecting', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      const result = tool(tools, 'fleet_exec');
+      const result = tool(tools, 'tug_exec');
       await assert.rejects(result.execute({ host: 'node', argv: ['echo', 'hello world'] }, context));
-      assert.deepEqual(permissions.map((entry) => entry.action), ['fleet.exec', 'shell']);
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.exec', 'shell']);
       assert.deepEqual(permissions[1].resources, ["echo 'hello world'"]);
       assert.deepEqual(permissions[1].save, ["echo 'hello world'"]);
       assert.match(permissions[0].resources[0], /"host":"node"/);
@@ -226,10 +226,10 @@ describe('OpenCode plugin surface', () => {
   test('exec approval changes when an environment value changes', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      const result = tool(tools, 'fleet_exec');
+      const result = tool(tools, 'tug_exec');
       await assert.rejects(result.execute({ host: 'node', argv: ['true'], env: { MODE: 'one' } }, context));
       await assert.rejects(result.execute({ host: 'node', argv: ['true'], env: { MODE: 'two' } }, context));
-      const descriptors = permissions.filter((entry) => entry.action === 'fleet.exec').map((entry) => entry.resources[0]);
+      const descriptors = permissions.filter((entry) => entry.action === 'tug.exec').map((entry) => entry.resources[0]);
       assert.equal(descriptors.length, 2);
       assert.notEqual(descriptors[0], descriptors[1]);
     } finally {
@@ -240,7 +240,7 @@ describe('OpenCode plugin surface', () => {
   test('cancel rejects an unknown job before asking for permission', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      const result = tool(tools, 'fleet_job_cancel');
+      const result = tool(tools, 'tug_job_cancel');
       await assert.rejects(
         result.execute({ jobId: 'missing' }, context),
         /unknown job/,
@@ -254,7 +254,7 @@ describe('OpenCode plugin surface', () => {
   test('run permission binds target, sync mode and excludes', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      await assert.rejects(tool(tools, 'fleet_run').execute({
+      await assert.rejects(tool(tools, 'tug_run').execute({
         host: 'node',
         argv: ['true'],
         sync: 'apply',
@@ -273,15 +273,15 @@ describe('OpenCode plugin surface', () => {
   test('sync apply uses its dedicated permission', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      const result = tool(tools, 'fleet_sync');
+      const result = tool(tools, 'tug_sync');
       await assert.rejects(result.execute({ host: 'node', mode: 'apply' }, context));
       assert.equal(permissions.length, 1);
-      assert.equal(permissions[0].action, 'fleet.sync');
+      assert.equal(permissions[0].action, 'tug.sync');
       const descriptor = JSON.parse(permissions[0].resources[0]);
       assert.equal(descriptor.workspaceId, 'plugin-tests');
       assert.equal(descriptor.host, 'node');
       assert.equal(descriptor.ssh, 'test@127.0.0.1');
-      assert.equal(descriptor.root, '~/.cache/openchamber-fleet/plugin-tests');
+      assert.equal(descriptor.root, '~/.cache/openchamber-tug/plugin-tests');
       assert.equal(descriptor.mode, 'apply');
       assert.equal(descriptor.planToken, null);
     } finally {
@@ -292,10 +292,10 @@ describe('OpenCode plugin surface', () => {
   test('gc is a dry run unless it is explicitly applied', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      await assert.rejects(tool(tools, 'fleet_gc').execute({ host: 'node' }, context));
-      assert.equal(permissions[0].action, 'fleet.gc');
+      await assert.rejects(tool(tools, 'tug_gc').execute({ host: 'node' }, context));
+      assert.equal(permissions[0].action, 'tug.gc');
       assert.equal(permissions[0].metadata.dryRun, true);
-      await assert.rejects(tool(tools, 'fleet_gc').execute({ host: 'node', dryRun: false, minAge: '1h' }, context));
+      await assert.rejects(tool(tools, 'tug_gc').execute({ host: 'node', dryRun: false, minAge: '1h' }, context));
       assert.equal(permissions[1].metadata.dryRun, false);
       assert.equal(permissions[1].metadata.minAgeMs, 3_600_000);
     } finally {
@@ -308,15 +308,15 @@ describe('OpenCode plugin surface', () => {
     const source = path.join(workspace, 'upload-source.txt');
     fs.writeFileSync(source, 'payload');
     try {
-      await assert.rejects(tool(tools, 'fleet_upload').execute({
+      await assert.rejects(tool(tools, 'tug_upload').execute({
         host: 'node',
         target: 'scratch',
         localPath: 'upload-source.txt',
         remotePath: 'upload.txt',
       }, context));
-      assert.deepEqual(permissions.map((entry) => entry.action), ['read', 'fleet.upload']);
+      assert.deepEqual(permissions.map((entry) => entry.action), ['read', 'tug.upload']);
       assert.deepEqual(permissions[0].resources, [source]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:${source}->upload.txt`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:${source}->upload.txt`]);
     } finally {
       await cleanup();
     }
@@ -325,16 +325,16 @@ describe('OpenCode plugin surface', () => {
   test('download binds edit and the transfer permission to the same canonical target', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      await assert.rejects(tool(tools, 'fleet_download').execute({
+      await assert.rejects(tool(tools, 'tug_download').execute({
         host: 'node',
         target: 'scratch',
         remotePath: 'remote.txt',
         localPath: 'download-target.txt',
       }, context));
-      assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'fleet.download']);
+      assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'tug.download']);
       const target = path.join(workspace, 'download-target.txt');
       assert.deepEqual(permissions[0].resources, [target]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:remote.txt->${target}:replica:auto`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:remote.txt->${target}:replica:auto`]);
       assert.equal(permissions[1].metadata.replicaId, null);
     } finally {
       await cleanup();
@@ -345,12 +345,12 @@ describe('OpenCode plugin surface', () => {
     const { tools, cleanup, permissions } = await register(workspace);
     fs.mkdirSync(path.join(workspace, 'out'), { recursive: true });
     try {
-      const result = tool(tools, 'fleet_fetch');
+      const result = tool(tools, 'tug_fetch');
       await assert.rejects(result.execute({ host: 'node', artifact: 'out.txt', dest: path.join(workspace, 'out') }, context));
-      assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'fleet.download']);
+      assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'tug.download']);
       const target = path.join(workspace, 'out', 'out.txt');
       assert.deepEqual(permissions[0].resources, [target]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-fleet/plugin-tests:out.txt->${target}:replica:auto`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-tug/plugin-tests:out.txt->${target}:replica:auto`]);
       assert.equal(permissions[1].metadata.replicaId, null);
     } finally {
       await cleanup();
@@ -393,7 +393,7 @@ test('background exec and job outputs match their declared schemas', async () =>
       7,
     );
     assert.equal(backgroundRun.replicaId, 7);
-    assertSchema(tool(tools, 'fleet_run').output, backgroundRun);
+    assertSchema(tool(tools, 'tug_run').output, backgroundRun);
     const pendingRun = runOutput(
       config,
       host,
@@ -420,7 +420,7 @@ test('background exec and job outputs match their declared schemas', async () =>
       manifestDigest: `sha256:${'2'.repeat(64)}`,
     }, true, 'workspace');
     assert.equal(runningExec.replicaId, 2);
-    assertSchema(tool(tools, 'fleet_exec').output, runningExec);
+    assertSchema(tool(tools, 'tug_exec').output, runningExec);
 
     const backgroundExec = backgroundExecOutput(config, host, ['true'], {
       key: 'plugin-tests\0node\0job-eeeeeeeeeeeeeeeeeeeeeeee',
@@ -436,7 +436,7 @@ test('background exec and job outputs match their declared schemas', async () =>
       replicaId: 5,
       generation: 2,
       manifestDigest: `sha256:${'5'.repeat(64)}`,
-      notificationID: 'msg_fleet_background',
+      notificationID: 'msg_tug_background',
       startedAt: 1,
       stdoutBytes: 0,
       stderrBytes: 0,
@@ -445,7 +445,7 @@ test('background exec and job outputs match their declared schemas', async () =>
       notified: false,
     });
     assert.equal(backgroundExec.replicaId, 5);
-    assertSchema(tool(tools, 'fleet_exec').output, backgroundExec);
+    assertSchema(tool(tools, 'tug_exec').output, backgroundExec);
 
     const stored = storedJobOutput({
       key: 'plugin-tests\0node\0job-cccccccccccccccccccccccc',
@@ -461,7 +461,7 @@ test('background exec and job outputs match their declared schemas', async () =>
       replicaId: 3,
       generation: 4,
       manifestDigest: `sha256:${'3'.repeat(64)}`,
-      notificationID: 'msg_fleet_test',
+      notificationID: 'msg_tug_test',
       startedAt: 1,
       stdoutBytes: 0,
       stderrBytes: 0,
@@ -470,8 +470,8 @@ test('background exec and job outputs match their declared schemas', async () =>
       notified: false,
     });
     assert.equal(stored.replicaId, 3);
-    assertSchema(tool(tools, 'fleet_job_status').output, stored);
-    assertSchema(tool(tools, 'fleet_job_cancel').output, stored);
+    assertSchema(tool(tools, 'tug_job_status').output, stored);
+    assertSchema(tool(tools, 'tug_job_cancel').output, stored);
   } finally {
     await cleanup();
   }

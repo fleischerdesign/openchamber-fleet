@@ -20,14 +20,14 @@ async fn real_binaries_bridge_a_line_and_sigterm_exits_cleanly() {
     let helper_key = root.join("helper.key");
     let output = tokio::time::timeout(
         TEST_TIMEOUT,
-        Command::new(env!("CARGO_BIN_EXE_fleet-iroh"))
+        Command::new(env!("CARGO_BIN_EXE_tug-iroh"))
             .args(["id", "--key", helper_key.to_str().unwrap()])
             .output(),
     )
     .await
-    .expect("fleet-iroh id timed out")
-    .expect("run fleet-iroh id");
-    assert!(output.status.success(), "fleet-iroh id failed");
+    .expect("tug-iroh id timed out")
+    .expect("run tug-iroh id");
+    assert!(output.status.success(), "tug-iroh id failed");
     let helper_id: EndpointId = String::from_utf8(output.stdout)
         .expect("helper id is UTF-8")
         .trim()
@@ -76,5 +76,5 @@ async fn real_binaries_bridge_a_line_and_sigterm_exits_cleanly() {
         .expect("helper did not exit after the connector drained the session");
     let stderr = helper.read_stderr().await;
     assert_eq!(code, 9, "stderr: {stderr}");
-    assert!(stderr.contains("fleet-iroh: shutdown:"), "stderr: {stderr}");
+    assert!(stderr.contains("tug-iroh: shutdown:"), "stderr: {stderr}");
 }

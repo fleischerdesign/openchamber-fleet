@@ -5,16 +5,16 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { scratchConfig, scratchIdentity } from '../../dist/scratch.js';
 
-const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-scratch-config-'));
+const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scratch-config-'));
 after(() => {
-  delete process.env.FLEET_CONFIG_DIR;
+  delete process.env.TUG_CONFIG_DIR;
   fs.rmSync(configDir, { recursive: true, force: true });
 });
 fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
   version: 1,
   hosts: { node: { ssh: 'u@h' } },
 }));
-process.env.FLEET_CONFIG_DIR = configDir;
+process.env.TUG_CONFIG_DIR = configDir;
 
 test('scratch identity is stable, filesystem-safe and root-based', () => {
   const first = scratchIdentity('ses_example');
@@ -22,7 +22,7 @@ test('scratch identity is stable, filesystem-safe and root-based', () => {
   assert.deepEqual(first, second);
   assert.match(first.id, /^[0-9a-f]{16}$/);
   assert.equal(first.workspaceId, `scratch-${first.id}`);
-  assert.equal(first.root, `~/.cache/openchamber-fleet/scratch/${first.id}`);
+  assert.equal(first.root, `~/.cache/openchamber-tug/scratch/${first.id}`);
   assert.notDeepEqual(first, scratchIdentity('ses_other'));
 });
 

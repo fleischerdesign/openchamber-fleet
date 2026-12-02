@@ -16,7 +16,7 @@ after(() => {
 });
 
 function root() {
-  const value = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-supervisor-'));
+  const value = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-supervisor-'));
   roots.push(value);
   return value;
 }
@@ -38,7 +38,7 @@ function request(jobId, overrides = {}) {
     host: { alias: 'node', ssh: 'test@127.0.0.1', port: 22, root: '/tmp' },
     argv: ['true'],
     env: {},
-    agentPath: 'fleet-agent',
+    agentPath: 'tug-agent',
     requestedAt: 100,
     ...overrides,
   };

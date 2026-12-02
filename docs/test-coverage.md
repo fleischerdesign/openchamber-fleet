@@ -1,8 +1,8 @@
 # Test coverage
 
 The ledger for [`edge-cases.md`](edge-cases.md). Rust tests run with `cargo test`; the controller
-tests run with `npm test` and need `FLEET_AGENT_BIN` pointing at the built agent. The clean-break
-migration suite skips when `FLEET_AGENT_PREV_BIN` names a v0.12.x agent; it proves the refusals,
+tests run with `npm test` and need `TUG_AGENT_BIN` pointing at the built agent. The clean-break
+migration suite skips when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; it proves the refusals,
 not compatibility.
 
 ## Covered
@@ -81,7 +81,7 @@ not compatibility.
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/integration/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/integration/pool.test.js` |
 | Clean-break refusal of removed agent fields | CTL-11 | `test/integration/migration.test.js`, `test/integration/clean-break.test.js` |
-| v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/integration/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
+| v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/integration/migration.test.js` with `TUG_AGENT_PREV_BIN` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/integration/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
@@ -130,10 +130,10 @@ not compatibility.
 | Name probe, `NAME_COLLISION`, exact `Foo`/`foo`, preview hint vs claim probe | INV-09 | `agent/src/sync.rs`, `agent/src/probe.rs`, `agent/src/session.rs` tests, `test/integration/protocol.test.js` |
 | File/directory/symlink type transitions | INV-10 | `agent/src/sync.rs` tests |
 | Pure sweep deepest-first, replaced delete vs overwrite, retained directory, idempotent resume, mount, excluded walk | INV-11 | `agent/src/sync.rs` tests |
-| `.fleet-tmp-*` stays an ordinary name: foreign sweep in a created root, managed path survives, non-empty temp dir entered for a transition, adopted root needs the grant | INV-27 | `sync::tests::a_created_root_sweeps_a_stray_fleet_temporary_as_foreign`, `sync::tests::managed_fleet_temporary_names_are_ordinary_manifest_paths`, `sync::tests::a_temporary_directory_is_entered_for_a_directory_to_file_transition`, `sync::tests::an_adopted_root_needs_a_grant_for_a_foreign_fleet_temporary` |
+| `.tug-tmp-*` stays an ordinary name: foreign sweep in a created root, managed path survives, non-empty temp dir entered for a transition, adopted root needs the grant | INV-27 | `sync::tests::a_created_root_sweeps_a_stray_tug_temporary_as_foreign`, `sync::tests::managed_tug_temporary_names_are_ordinary_manifest_paths`, `sync::tests::a_temporary_directory_is_entered_for_a_directory_to_file_transition`, `sync::tests::an_adopted_root_needs_a_grant_for_a_foreign_tug_temporary` |
 | Only invariant sweeps; claim/lease keep verify/repair; `ever_synced` keeps a command's output | INV-12 | `agent/src/session.rs` tests, `test/integration/invariant.test.js` |
 | Root identity mismatch and unrecorded root retention | INV-13 | `agent/src/sync.rs` tests, `agent/src/pool.rs` tests |
-| `fleet workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
+| `tug workspaces own` list/dry-run/`--yes` | INV-14 | `test/unit/cli.test.js` |
 | `workspace.list` managed/scratch/unreadable; `workspace.remove` plan, adopted/created/scratch rules, identity guards, retained orphans and rename rollback | WS-18…WS-25 | `agent/src/admin.rs` tests, `session::tests::workspace_list_and_remove_default_to_a_dry_run`, `test/unit/cli.test.js`, `test/unit/operations.test.js` |
 | Non-UTF-8, special file and non-preserving rejection | INV-15 | `agent/src/sync.rs` tests |
 | Full NFD and case folding | INV-16 | `agent/src/probe.rs` tests |
@@ -172,7 +172,7 @@ not compatibility.
 | `exec.start` reports `repaired` as distinct paths (including a recreated empty directory and a transient engine+verify rewrite) and passes `sweepSkipped` through; later execs repair only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips`, `session::tests::exec_start_counts_a_restored_empty_directory`, `session::tests::exec_start_counts_a_restored_transition_once` |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
 | Managed transfers/artifacts hold the shared claim; an open upload blocks a claim until `stream.end` | XFR-09 | `session::tests::a_managed_claim_refuses_transfers_and_artifact_reads`, `session::tests::a_managed_transfer_get_holds_the_shared_claim_until_spooled`, `session::tests::a_managed_upload_holds_the_shared_claim_until_stream_end` |
-| Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/integration/migration.test.js` with `FLEET_AGENT_PREV_BIN` |
+| Clean break: 0.12 agent refused once, 0.12 journal `STATE_TOO_OLD`, old state adopted | MIG-01…MIG-04 | `test/integration/migration.test.js` with `TUG_AGENT_PREV_BIN` |
 | Removed wire fields and one-contract claim/begin refusals | CB-01 | `test/integration/clean-break.test.js` |
 | Transition repair, grant/refusal, crash matrix, blocked mandatory, root mismatch, exec filtering, per-pair alias | INV-03…INV-20 | `test/integration/strategy-d.test.js`, `agent/src/sync.rs` tests |
 | Scratch TTL, origin/identity ownership, scratch lock, legacy adoption, statvfs preflight | WS-27 | `session::tests::scratch_ttl_sweeps_created_roots_but_keeps_adopted_roots`, `session::tests::a_running_scratch_job_blocks_removal_and_keeps_its_entry`, `test/unit/operations.test.js` |
@@ -204,7 +204,7 @@ not compatibility.
 - `cd agent && nix develop .. -c cargo test`: 276 passed.
 - `NODE_ENV=development npm test`: 385 tests, 383 passed, 2 skipped (the migration suite without a
   v0.12 binary).
-- With `FLEET_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.
+- With `TUG_AGENT_PREV_BIN` set to a v0.12.0 agent: 385 tests, 385 passed, 0 skipped.
 
 ## Rule
 

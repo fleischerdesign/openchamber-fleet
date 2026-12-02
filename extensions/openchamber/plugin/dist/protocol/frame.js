@@ -1,4 +1,4 @@
-/** `fleet.agent.v1` framing: `u32 length | u8 kind | payload`, big endian. */
+/** `tug.agent.v1` framing: `u32 length | u8 kind | payload`, big endian. */
 export const CONTROL = 1;
 export const DATA = 2;
 export const MAX_CONTROL = 1024 * 1024;

@@ -1,6 +1,6 @@
-/** Fleet configuration: global host registry plus project-scoped workspace selection.
+/** Tug configuration: global host registry plus project-scoped workspace selection.
  *
- * The legacy `fleet.json` shape is still accepted, but `fleet init` no longer writes it.
+ * The legacy workspace-file shape is still accepted, but `tug init` no longer writes it.
  * Host definitions are machine/user configuration. A project only selects aliases and
  * carries its own excludes and optional remote-root overrides.
  */
@@ -10,7 +10,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FleetError } from './errors.js';
+import { TugError } from './errors.js';
+import { LEGACY_ROOT_BASE, LEGACY_WORKSPACE_FILE, WORKSPACE_FILE, configDirOverride } from './migrate.js';
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
 import {
   endpointFields,
@@ -25,7 +26,7 @@ const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
 const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
-const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'excludes', 'env', 'shell']);
+const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'env', 'shell']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
@@ -65,7 +66,7 @@ function resolveHost(alias: string, entry: HostTargetEntry, root: string): HostC
   if (entry.transport !== undefined) {
     transport = entry.transport;
   } else {
-    if (entry.ssh === undefined) throw new FleetError('config-invalid', `host ${JSON.stringify(alias)} needs ssh or transport`);
+    if (entry.ssh === undefined) throw new TugError('config-invalid', `host ${JSON.stringify(alias)} needs ssh or transport`);
     transport = { kind: 'ssh', ssh: entry.ssh, port: entry.port ?? 22 };
   }
   return {
@@ -139,6 +140,8 @@ export interface ProjectConfigFile {
   /** Optional capability filter; a host must carry every tag. */
   readonly requires?: string[];
   readonly roots: Record<string, string>;
+  /** Base for a host without an explicit root; set only by the one-time state migration. */
+  readonly rootBase?: string;
   readonly excludes: string[];
   readonly env: Record<string, string>;
   readonly shell: Shell;
@@ -152,7 +155,7 @@ export interface ConfigDocuments {
   readonly hosts: HostRegistry;
   readonly project: ProjectConfigFile;
   readonly legacy: boolean;
-  /** file: an explicit project file; legacy: fleet.json. */
+  /** file: an explicit project file; legacy: tug.json. */
   readonly configSource?: 'file' | 'legacy';
   /** The editor view has no project file yet; saving the form creates it. */
   readonly configMissing?: boolean;
@@ -193,7 +196,7 @@ export interface SaveConfigOptions extends LoadConfigOptions {
   readonly expectedRevision?: string;
 }
 
-export interface FleetDefaults {
+export interface TugDefaults {
   readonly version: number;
   readonly directory?: string;
 }
@@ -203,17 +206,18 @@ export interface SessionWorkspace {
   readonly fallback: boolean;
 }
 
-export function defaultRemoteRoot(name: string): string {
-  return `~/.cache/openchamber-fleet/${name}`;
+export function defaultRemoteRoot(name: string, rootBase = '~/.cache/openchamber-tug'): string {
+  return `${rootBase.replace(/\/+$/, '')}/${name}`;
 }
 
 export function configDirOf(options: LoadConfigOptions = {}): string {
   if (options.configDir) return path.resolve(options.configDir);
-  if (process.env.FLEET_CONFIG_DIR) return path.resolve(process.env.FLEET_CONFIG_DIR);
+  const override = configDirOverride();
+  if (override) return path.resolve(override);
   const base = process.env.XDG_CONFIG_HOME
     ? path.resolve(process.env.XDG_CONFIG_HOME)
     : path.join(os.homedir(), '.config');
-  return path.join(base, 'openchamber-fleet');
+  return path.join(base, 'openchamber-tug');
 }
 
 export function configPaths(cwd: string = process.cwd(), options: LoadConfigOptions = {}): ConfigPaths {
@@ -233,7 +237,7 @@ export function defaultsPath(options: LoadConfigOptions = {}): string {
   return path.join(configDirOf(options), 'defaults.json');
 }
 
-export function loadDefaults(options: LoadConfigOptions = {}): FleetDefaults {
+export function loadDefaults(options: LoadConfigOptions = {}): TugDefaults {
   const file = defaultsPath(options);
   if (!fs.existsSync(file)) return { version: CONFIG_VERSION };
   const top = asRecord(readJson(file), 'defaults.json');
@@ -242,31 +246,31 @@ export function loadDefaults(options: LoadConfigOptions = {}): FleetDefaults {
   if (top.directory === undefined) return { version };
   const directory = requireString(top, 'directory', 'defaults.json');
   if (directory.includes('\0') || !path.isAbsolute(directory)) {
-    throw new FleetError('config-invalid', 'defaults.json.directory must be an absolute directory', { file });
+    throw new TugError('config-invalid', 'defaults.json.directory must be an absolute directory', { file });
   }
   return { version, directory: path.resolve(directory) };
 }
 
-export function saveDefaults(directory: string | null, options: LoadConfigOptions = {}): FleetDefaults {
+export function saveDefaults(directory: string | null, options: LoadConfigOptions = {}): TugDefaults {
   const file = defaultsPath(options);
   if (directory === null) {
     fs.rmSync(file, { force: true });
     return { version: CONFIG_VERSION };
   }
-  if (directory.includes('\0')) throw new FleetError('config-invalid', 'the default workspace must not contain NUL');
+  if (directory.includes('\0')) throw new TugError('config-invalid', 'the default workspace must not contain NUL');
   let resolved: string;
   let stat: fs.Stats;
   try {
     resolved = fs.realpathSync(path.resolve(directory));
     stat = fs.statSync(resolved);
   } catch {
-    throw new FleetError('config-invalid', `default workspace ${directory} does not exist`);
+    throw new TugError('config-invalid', `default workspace ${directory} does not exist`);
   }
-  if (!stat.isDirectory()) throw new FleetError('config-invalid', `default workspace ${resolved} is not a directory`);
+  if (!stat.isDirectory()) throw new TugError('config-invalid', `default workspace ${resolved} is not a directory`);
   if (isOpenChamberInternalDirectory(resolved)) {
-    throw new FleetError('config-invalid', 'an internal OpenChamber chat directory cannot be the default workspace');
+    throw new TugError('config-invalid', 'an internal OpenChamber chat directory cannot be the default workspace');
   }
-  const defaults: FleetDefaults = { version: CONFIG_VERSION, directory: resolved };
+  const defaults: TugDefaults = { version: CONFIG_VERSION, directory: resolved };
   writeJson(file, defaults);
   return defaults;
 }
@@ -284,7 +288,7 @@ export function isOpenChamberInternalDirectory(directory: string): boolean {
 
 /**
  * Resolve the workspace for a session. A projectless OpenChamber chat falls back to the
- * configured default project; an ordinary project without Fleet configuration still fails.
+ * configured default project; an ordinary project without Tug configuration still fails.
  */
 export function loadSessionConfig(
   directory: string = process.cwd(),
@@ -293,20 +297,20 @@ export function loadSessionConfig(
   try {
     return { config: loadConfig(directory, options), fallback: false };
   } catch (error) {
-    if (!(error instanceof FleetError) || error.code !== 'config-missing') throw error;
+    if (!(error instanceof TugError) || error.code !== 'config-missing') throw error;
     if (!isOpenChamberInternalDirectory(directory)) throw error;
     const defaults = loadDefaults(options);
     if (!defaults.directory) {
-      throw new FleetError('config-missing', 'no Fleet project is selected and no default workspace is configured', {
-        hint: 'run `fleet default <project-directory>` once, or open a project',
+      throw new TugError('config-missing', 'no Tug project is selected and no default workspace is configured', {
+        hint: 'run `tug default <project-directory>` once, or open a project',
       });
     }
     try {
       const resolved = loadConfig(defaults.directory, options);
       return { config: { ...resolved, source: 'default' }, fallback: true };
     } catch (failure) {
-      if (failure instanceof FleetError) {
-        throw new FleetError(failure.code, `default workspace ${defaults.directory}: ${failure.message}`, {
+      if (failure instanceof TugError) {
+        throw new TugError(failure.code, `default workspace ${defaults.directory}: ${failure.message}`, {
           ...failure.details,
           default: true,
         });
@@ -316,7 +320,7 @@ export function loadSessionConfig(
   }
 }
 
-/** Host registry without a project; enough for `fleet_hosts` in a projectless chat. */
+/** Host registry without a project; enough for `tug_hosts` in a projectless chat. */
 export function loadHostsOnlyConfig(directory: string = process.cwd(), options: LoadConfigOptions = {}): WorkspaceConfig {
   const paths = configPaths(directory, options);
   const registry = readHostRegistry(paths.hostsFile, false);
@@ -383,16 +387,16 @@ export function defaultWorkspaceName(cwd: string = process.cwd()): string {
 }
 
 export function loadConfig(cwd: string = process.cwd(), options: LoadConfigOptions = {}): WorkspaceConfig {
-  const explicit = options.config ?? process.env.FLEET_CONFIG;
+  const explicit = options.config ?? process.env.TUG_CONFIG;
   if (explicit) return loadLegacyConfig(path.resolve(cwd, explicit), options);
 
   const paths = configPaths(cwd, options);
   if (!fs.existsSync(paths.projectFile)) {
-    const legacy = path.join(workspaceRoot(cwd), 'fleet.json');
-    if (fs.existsSync(legacy)) return loadLegacyConfig(legacy, options);
-    throw new FleetError('config-missing', `no Fleet project configuration at ${paths.projectFile}`, {
+    const legacy = legacyWorkspacePath(workspaceRoot(cwd));
+    if (legacy) return loadLegacyConfig(legacy, options);
+    throw new TugError('config-missing', `no Tug project configuration at ${paths.projectFile}`, {
       file: paths.projectFile,
-      hint: 'run `fleet init` in the project to create it',
+      hint: 'run `tug init` in the project to create it',
     });
   }
   return loadSplitConfig(paths);
@@ -410,7 +414,7 @@ export function loadConfigDocuments(
     return documentsFromConfig(loadLegacyConfig(file), paths, file);
   }
 
-  const legacy = legacyPath(cwd);
+  const legacy = legacyWorkspacePath(paths.workspaceRoot);
   if (legacy && !fs.existsSync(paths.projectFile)) {
     return documentsFromConfig(loadLegacyConfig(legacy), paths, legacy);
   }
@@ -444,7 +448,7 @@ export function saveConfigDocuments(
 ): ConfigDocuments {
   const paths = configPaths(cwd, options);
   if (options.expectedRevision !== undefined && options.expectedRevision !== configRevision(paths)) {
-    throw new FleetError('config-invalid', 'the local Fleet configuration changed since it was loaded', {
+    throw new TugError('config-invalid', 'the local Tug configuration changed since it was loaded', {
       hint: 'reload the panel and apply your changes again',
     });
   }
@@ -479,16 +483,16 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
   const hasSsh = options.ssh !== undefined || options.port !== undefined;
   const hasNode = options.node !== undefined || options.relay !== undefined || options.addrs !== undefined;
   if (hasSsh && hasNode) {
-    throw new FleetError('usage', 'init needs either --ssh/--port or --node/--relay/--addr, not both');
+    throw new TugError('usage', 'init needs either --ssh/--port or --node/--relay/--addr, not both');
   }
   if (!hasSsh && !hasNode) {
-    throw new FleetError('usage', 'init needs --ssh <user@host> or --node <hex64>');
+    throw new TugError('usage', 'init needs --ssh <user@host> or --node <hex64>');
   }
   if (hasSsh && options.ssh === undefined) {
-    throw new FleetError('usage', '--port needs --ssh');
+    throw new TugError('usage', '--port needs --ssh');
   }
   if (hasNode && options.node === undefined) {
-    throw new FleetError('usage', '--relay and --addr need --node');
+    throw new TugError('usage', '--relay and --addr need --node');
   }
   const ssh = options.ssh === undefined ? undefined : assertSshTarget(options.ssh);
   const port = options.port === undefined ? 22 : requirePort(options.port, 'port');
@@ -506,13 +510,13 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
   if (fs.existsSync(paths.projectFile)) {
     project = readProjectConfig(paths.projectFile, false, name);
     // Adding or selecting hosts is always allowed. Changing the identity the project file records
-    // is not: a second `fleet init` must not silently retarget an existing workspace.
+    // is not: a second `tug init` must not silently retarget an existing workspace.
     const identityChanges = [
       options.name !== undefined && options.name !== project.name ? 'name' : null,
       options.scope !== undefined && options.scope !== (project.scope ?? 'name') ? 'scope' : null,
     ].filter((field): field is string => field !== null);
     if (identityChanges.length > 0 && !options.force) {
-      throw new FleetError(
+      throw new TugError(
         'config-invalid',
         `project ${JSON.stringify(project.name)} already records ${identityChanges.join(' and ')}; refusing to change it`,
         {
@@ -522,7 +526,7 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
       );
     }
   } else {
-    const legacy = legacyPath(cwd);
+    const legacy = legacyWorkspacePath(paths.workspaceRoot);
     if (legacy) {
       // Migrating rather than replacing: a legacy file keeps its name, hosts,
       // roots, excludes, environment and shell until the user changes them.
@@ -542,7 +546,7 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
         const entry = registryHosts[legacyAlias];
         const legacyEndpoint = endpointFields(legacyHost.transport);
         if (!('ssh' in legacyEndpoint)) {
-          throw new FleetError('config-invalid', 'a legacy fleet.json host must be an SSH target');
+          throw new TugError('config-invalid', 'a legacy tug.json host must be an SSH target');
         }
         const legacyPort = legacyEndpoint.port === 22 ? undefined : legacyEndpoint.port;
         const merged = {
@@ -567,7 +571,7 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
           || (entry.port ?? 22) !== legacyEndpoint.port
         ) {
           if (!options.force) {
-            throw new FleetError('config-invalid', `legacy host ${JSON.stringify(legacyAlias)} conflicts with the shared registry`, {
+            throw new TugError('config-invalid', `legacy host ${JSON.stringify(legacyAlias)} conflicts with the shared registry`, {
               file: paths.hostsFile,
               hint: 'pass --force to rebind the shared host or resolve the registry entry first',
             });
@@ -618,7 +622,7 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
   );
   if (existing && !sameTarget && !options.force) {
     const target = node === undefined ? 'SSH target' : 'iroh node';
-    throw new FleetError('config-invalid', `host ${JSON.stringify(alias)} already exists with a different ${target}`, {
+    throw new TugError('config-invalid', `host ${JSON.stringify(alias)} already exists with a different ${target}`, {
       file: paths.hostsFile,
       hint: `pass --force to replace the shared ${target}`,
     });
@@ -669,8 +673,8 @@ function configRevision(paths: ConfigPaths): string {
   // While a legacy file is still the active view, its contents are part of the
   // revision too; otherwise a stale panel could overwrite a changed legacy file.
   if (!fs.existsSync(paths.projectFile)) {
-    const legacy = path.join(paths.workspaceRoot, 'fleet.json');
-    if (fs.existsSync(legacy)) files.push(legacy);
+    const legacy = legacyWorkspacePath(paths.workspaceRoot);
+    if (legacy) files.push(legacy);
   }
   const hash = crypto.createHash('sha256');
   for (const file of files) {
@@ -718,12 +722,12 @@ function assertNoCrossProjectRemoval(paths: ConfigPaths, next: HostRegistry): vo
         : [];
       const used = removed.find((alias) => selected.includes(alias) || roots.includes(alias));
       if (used) {
-        throw new FleetError('config-invalid', `host ${JSON.stringify(used)} is still referenced by another project`, {
+        throw new TugError('config-invalid', `host ${JSON.stringify(used)} is still referenced by another project`, {
           hint: 'remove the alias and its root override from that project before deleting it from the shared registry',
         });
       }
     } catch (error) {
-      if (error instanceof FleetError) throw error;
+      if (error instanceof TugError) throw error;
       // A different project's malformed file does not block this project's edit.
     }
   }
@@ -769,7 +773,7 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
     const entry = registry.hosts[alias]!;
     const configuredRoot = project.roots[alias];
     const root = configuredRoot === undefined
-      ? defaultRemoteRoot(workspaceName)
+      ? defaultRemoteRoot(workspaceName, project.rootBase)
       : scoped
         // A checkout-scoped project shares settings, never a replica root.
         // An explicit root is a base directory; the checkout identity is
@@ -799,9 +803,9 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
     raw = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new FleetError('config-invalid', `fleet.json is not valid JSON: ${reason}`, { file });
+    throw new TugError('config-invalid', `${path.basename(file)} is not valid JSON: ${reason}`, { file });
   }
-  const top = asRecord(raw, 'fleet.json');
+  const top = asRecord(raw, path.basename(file));
   rejectUnknown(top, LEGACY_KEYS, 'top-level');
 
   const name = assertWorkspaceName(requireString(top, 'name', 'top-level'));
@@ -809,7 +813,7 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
 
   const hostsRaw = asRecord(top.hosts, 'hosts');
   const aliases = Object.keys(hostsRaw);
-  if (aliases.length === 0) throw new FleetError('config-invalid', 'hosts must declare at least one host');
+  if (aliases.length === 0) throw new TugError('config-invalid', 'hosts must declare at least one host');
 
   // A legacy workspace file does not carry an allowlist. When a shared
   // registry exists, its policy still applies to aliases it knows about.
@@ -825,8 +829,9 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
     rejectUnknown(entry, LEGACY_HOST_KEYS, `hosts.${alias}`);
     const ssh = assertSshTarget(requireString(entry, 'ssh', `hosts.${alias}`));
     const port = entry.port === undefined ? 22 : requirePort(entry.port, `hosts.${alias}.port`);
+    const rootBase = path.basename(file) === LEGACY_WORKSPACE_FILE ? LEGACY_ROOT_BASE : undefined;
     const root = entry.root === undefined
-      ? defaultRemoteRoot(name)
+      ? defaultRemoteRoot(name, rootBase)
       : assertRemoteRoot(requireString(entry, 'root', `hosts.${alias}`));
     const tags = readTags(entry.tags, `hosts.${alias}.tags`);
     const registered = registry.hosts[alias];
@@ -835,9 +840,9 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
       && (!('ssh' in registered) || registered.ssh !== ssh || (registered.port ?? 22) !== port)
       && !allowConflict
     ) {
-      throw new FleetError('config-invalid', `legacy host ${JSON.stringify(alias)} conflicts with the shared registry target`, {
+      throw new TugError('config-invalid', `legacy host ${JSON.stringify(alias)} conflicts with the shared registry target`, {
         file,
-        hint: 'run `fleet init --force` to migrate the legacy target, or align the shared registry entry first',
+        hint: 'run `tug init --force` to migrate the legacy target, or align the shared registry entry first',
       });
     }
     const allow = registered?.allow;
@@ -873,9 +878,9 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
 function readHostRegistry(file: string, missingEmpty: boolean): HostRegistry {
   if (!fs.existsSync(file)) {
     if (missingEmpty) return emptyHostRegistry();
-    throw new FleetError('config-missing', `no Fleet host registry at ${file}`, {
+    throw new TugError('config-missing', `no Tug host registry at ${file}`, {
       file,
-      hint: 'run `fleet init` in the project to create it',
+      hint: 'run `tug init` in the project to create it',
     });
   }
   return parseHostRegistry(readJson(file), file);
@@ -884,9 +889,9 @@ function readHostRegistry(file: string, missingEmpty: boolean): HostRegistry {
 function readProjectConfig(file: string, missingEmpty: boolean, nameFallback: string): ProjectConfigFile {
   if (!fs.existsSync(file)) {
     if (missingEmpty) return defaultProjectConfig(nameFallback);
-    throw new FleetError('config-missing', `no Fleet project configuration at ${file}`, {
+    throw new TugError('config-missing', `no Tug project configuration at ${file}`, {
       file,
-      hint: 'run `fleet init` in the project to create it',
+      hint: 'run `tug init` in the project to create it',
     });
   }
   return parseProjectConfig(readJson(file), file, nameFallback);
@@ -906,7 +911,7 @@ function parseHostRegistry(value: unknown, file: string): HostRegistry {
     const hasTransport = entry.transport !== undefined;
     const hasSsh = entry.ssh !== undefined || entry.port !== undefined;
     if (hasTransport && hasSsh) {
-      throw new FleetError('config-invalid', `hosts.${alias} must have either ssh/port or transport, never both`);
+      throw new TugError('config-invalid', `hosts.${alias} must have either ssh/port or transport, never both`);
     }
     if (hasTransport) {
       hosts[alias] = { transport: readIrohTransport(entry.transport, `hosts.${alias}.transport`), ...common };
@@ -921,7 +926,7 @@ function parseHostRegistry(value: unknown, file: string): HostRegistry {
     };
   }
   if (Object.keys(hosts).length === 0) {
-    throw new FleetError('config-invalid', `${file} must declare at least one host`);
+    throw new TugError('config-invalid', `${file} must declare at least one host`);
   }
   return { version, hosts };
 }
@@ -952,13 +957,13 @@ function readIrohTransport(value: unknown, where: string): IrohTransport {
   const entry = asRecord(value, where);
   rejectUnknown(entry, IROH_KEYS, where);
   if (entry.kind !== 'iroh') {
-    throw new FleetError('config-invalid', `${where}.kind must be "iroh"`);
+    throw new TugError('config-invalid', `${where}.kind must be "iroh"`);
   }
   let nodeId: string;
   try {
     nodeId = normalizeIrohNodeId(requireString(entry, 'nodeId', where));
   } catch (error) {
-    throw new FleetError('config-invalid', `${where}.nodeId must be exactly 64 hexadecimal characters`, {
+    throw new TugError('config-invalid', `${where}.nodeId must be exactly 64 hexadecimal characters`, {
       detail: error instanceof Error ? error.message : String(error),
     });
   }
@@ -967,7 +972,7 @@ function readIrohTransport(value: unknown, where: string): IrohTransport {
     try {
       relay = normalizeIrohRelay(requireString(entry, 'relay', where));
     } catch (error) {
-      throw new FleetError('config-invalid', `${where}.relay must be n0, disabled or an http(s) URL`, {
+      throw new TugError('config-invalid', `${where}.relay must be n0, disabled or an http(s) URL`, {
         detail: error instanceof Error ? error.message : String(error),
       });
     }
@@ -975,11 +980,11 @@ function readIrohTransport(value: unknown, where: string): IrohTransport {
   let addrs: string[] | undefined;
   if (entry.addrs !== undefined) {
     if (!Array.isArray(entry.addrs)) {
-      throw new FleetError('config-invalid', `${where}.addrs must be an array`);
+      throw new TugError('config-invalid', `${where}.addrs must be an array`);
     }
     addrs = entry.addrs.map((addr, index) => {
       if (typeof addr !== 'string') {
-        throw new FleetError('config-invalid', `${where}.addrs[${index}] must be a string`);
+        throw new TugError('config-invalid', `${where}.addrs[${index}] must be a string`);
       }
       return normalizeIrohAddr(addr);
     });
@@ -1000,7 +1005,7 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
     ? nameFallback
     : assertWorkspaceName(requireString(top, 'name', 'project'));
   if (top.scope !== undefined && top.scope !== 'name' && top.scope !== 'checkout') {
-    throw new FleetError('config-invalid', `${file} has an invalid project.scope`);
+    throw new TugError('config-invalid', `${file} has an invalid project.scope`);
   }
   // Preserve an explicit `name` scope so a later panel save cannot silently
   // turn a shared workspace into a per-checkout one.
@@ -1013,6 +1018,9 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
     ? []
     : requireStringArray(top.requires, 'project.requires');
   for (const tag of requires) assertTag(tag);
+  const rootBase = top.rootBase === undefined
+    ? undefined
+    : assertRemoteRoot(requireString(top, 'rootBase', 'project'));
   const roots: Record<string, string> = {};
   if (top.roots !== undefined) {
     const raw = asRecord(top.roots, 'project.roots');
@@ -1027,6 +1035,7 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
     ...(scope === undefined ? {} : { scope }),
     ...(hosts === undefined ? {} : { hosts }),
     ...(requires.length === 0 ? {} : { requires }),
+    ...(rootBase === undefined ? {} : { rootBase }),
     roots,
     excludes: readExcludes(top),
     env: readEnv(top),
@@ -1038,24 +1047,24 @@ function validateProjectSelection(project: ProjectConfigFile, registry: HostRegi
   const requires = project.requires ?? [];
   const explicit = project.hosts;
   if (explicit !== undefined && explicit.length === 0) {
-    throw new FleetError('config-invalid', 'project.hosts is an empty allowlist', {
+    throw new TugError('config-invalid', 'project.hosts is an empty allowlist', {
       file: paths.projectFile,
       hint: 'omit project.hosts to use every host in the global registry',
     });
   }
   if (explicit !== undefined && new Set(explicit).size !== explicit.length) {
-    throw new FleetError('config-invalid', 'project.hosts contains duplicate aliases', {
+    throw new TugError('config-invalid', 'project.hosts contains duplicate aliases', {
       file: paths.projectFile,
     });
   }
   if (new Set(requires).size !== requires.length) {
-    throw new FleetError('config-invalid', 'project.requires contains duplicate tags', {
+    throw new TugError('config-invalid', 'project.requires contains duplicate tags', {
       file: paths.projectFile,
     });
   }
   const missing = (explicit ?? []).filter((alias) => !registry.hosts[alias]);
   if (missing.length > 0) {
-    throw new FleetError('config-invalid', `unknown host alias(es): ${missing.join(', ')}`, {
+    throw new TugError('config-invalid', `unknown host alias(es): ${missing.join(', ')}`, {
       file: paths.hostsFile,
       hint: 'define the host in the global registry or remove it from the project',
     });
@@ -1069,14 +1078,14 @@ function validateProjectSelection(project: ProjectConfigFile, registry: HostRegi
     const detail = mismatched
       .map(({ alias, unsatisfied }) => `${alias} lacks ${unsatisfied.join(', ')}`)
       .join('; ');
-    throw new FleetError('config-invalid', `selected host(s) do not satisfy project.requires: ${detail}`, {
+    throw new TugError('config-invalid', `selected host(s) do not satisfy project.requires: ${detail}`, {
       file: paths.hostsFile,
       hint: 'fix the host tags or remove the host from project.hosts',
     });
   }
   const unknownRoots = Object.keys(project.roots).filter((alias) => !registry.hosts[alias]);
   if (unknownRoots.length > 0) {
-    throw new FleetError('config-invalid', `project.roots names unknown host(s): ${unknownRoots.join(', ')}`, {
+    throw new TugError('config-invalid', `project.roots names unknown host(s): ${unknownRoots.join(', ')}`, {
       file: paths.hostsFile,
       hint: 'remove the root override or define the host in the global registry',
     });
@@ -1084,13 +1093,13 @@ function validateProjectSelection(project: ProjectConfigFile, registry: HostRegi
   const selected = selectedAliases(project, registry);
   const extraRoots = Object.keys(project.roots).filter((alias) => !selected.includes(alias));
   if (extraRoots.length > 0) {
-    throw new FleetError('config-invalid', `roots for unselected host(s): ${extraRoots.join(', ')}`, {
+    throw new TugError('config-invalid', `roots for unselected host(s): ${extraRoots.join(', ')}`, {
       file: paths.projectFile,
       hint: 'remove the root override or select the host explicitly',
     });
   }
   if (selected.length === 0) {
-    throw new FleetError(
+    throw new TugError(
       'config-invalid',
       requires.length > 0
         ? `no configured host satisfies requires: ${requires.join(', ')}`
@@ -1137,7 +1146,9 @@ function documentsFromConfig(config: WorkspaceConfig, paths: ConfigPaths, source
       env: { ...config.env },
       shell: config.shell,
     },
-    legacy: config.source === 'legacy' || (sourceFile !== null && path.basename(sourceFile) === 'fleet.json'),
+    legacy: config.source === 'legacy'
+      || (sourceFile !== null
+        && (path.basename(sourceFile) === WORKSPACE_FILE || path.basename(sourceFile) === LEGACY_WORKSPACE_FILE)),
     configSource: config.source === 'legacy' ? 'legacy' : 'file',
     revision: configRevision(paths),
   };
@@ -1159,12 +1170,15 @@ function defaultProjectConfig(name: string): ProjectConfigFile {
 }
 
 function explicitConfigPath(options: LoadConfigOptions): string | null {
-  return options.config ?? process.env.FLEET_CONFIG ?? null;
+  return options.config ?? process.env.TUG_CONFIG ?? null;
 }
 
-function legacyPath(cwd: string): string | null {
-  const file = path.join(workspaceRoot(cwd), 'fleet.json');
-  return fs.existsSync(file) ? file : null;
+function legacyWorkspacePath(root: string): string | null {
+  for (const name of [WORKSPACE_FILE, LEGACY_WORKSPACE_FILE]) {
+    const file = path.join(root, name);
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
 }
 
 function readJson(file: string): unknown {
@@ -1172,7 +1186,7 @@ function readJson(file: string): unknown {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new FleetError('config-invalid', `${file} is not valid JSON: ${reason}`, { file });
+    throw new TugError('config-invalid', `${file} is not valid JSON: ${reason}`, { file });
   }
 }
 
@@ -1190,28 +1204,28 @@ function readExcludes(top: Record<string, unknown>): string[] {
 
 function readAllow(value: unknown, where: string): HostOperation[] | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value)) throw new FleetError('config-invalid', `${where} must be an array`);
+  if (!Array.isArray(value)) throw new TugError('config-invalid', `${where} must be an array`);
   const allow = value.map((entry) => {
     if (typeof entry !== 'string' || !HOST_OPERATIONS.includes(entry as HostOperation)) {
-      throw new FleetError('config-invalid', `${where} entries must be one of ${HOST_OPERATIONS.join(', ')}`);
+      throw new TugError('config-invalid', `${where} entries must be one of ${HOST_OPERATIONS.join(', ')}`);
     }
     return entry as HostOperation;
   });
   if (new Set(allow).size !== allow.length) {
-    throw new FleetError('config-invalid', `${where} must not contain duplicates`);
+    throw new TugError('config-invalid', `${where} must not contain duplicates`);
   }
   return allow;
 }
 
 function readTags(value: unknown, where: string): string[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new FleetError('config-invalid', `${where} must be an array`);
-  if (value.length > 20) throw new FleetError('config-invalid', `${where} must contain at most 20 tags`);
+  if (!Array.isArray(value)) throw new TugError('config-invalid', `${where} must be an array`);
+  if (value.length > 20) throw new TugError('config-invalid', `${where} must contain at most 20 tags`);
   const tags = value.map((entry) => {
-    if (typeof entry !== 'string') throw new FleetError('config-invalid', `${where} entries must be strings`);
+    if (typeof entry !== 'string') throw new TugError('config-invalid', `${where} entries must be strings`);
     return assertTag(entry);
   });
-  if (new Set(tags).size !== tags.length) throw new FleetError('config-invalid', `${where} must not contain duplicates`);
+  if (new Set(tags).size !== tags.length) throw new TugError('config-invalid', `${where} must not contain duplicates`);
   return tags;
 }
 
@@ -1220,9 +1234,9 @@ function readEnv(top: Record<string, unknown>): Record<string, string> {
   if (top.env !== undefined) {
     const rawEnv = asRecord(top.env, 'env');
     for (const [key, value] of Object.entries(rawEnv)) {
-      if (typeof value !== 'string') throw new FleetError('config-invalid', `env.${key} must be a string`);
+      if (typeof value !== 'string') throw new TugError('config-invalid', `env.${key} must be a string`);
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-        throw new FleetError('config-invalid', `env.${key} is not a valid variable name`);
+        throw new TugError('config-invalid', `env.${key} is not a valid variable name`);
       }
       env[key] = value;
     }
@@ -1233,21 +1247,21 @@ function readEnv(top: Record<string, unknown>): Record<string, string> {
 function readShell(top: Record<string, unknown>): Shell {
   const shellValue = top.shell === undefined ? 'bash' : requireString(top, 'shell', 'top-level');
   if (!SHELLS.has(shellValue)) {
-    throw new FleetError('config-invalid', `shell ${JSON.stringify(shellValue)} must be one of ${[...SHELLS].join(', ')}`);
+    throw new TugError('config-invalid', `shell ${JSON.stringify(shellValue)} must be one of ${[...SHELLS].join(', ')}`);
   }
   return shellValue as Shell;
 }
 
 function requireConfigVersion(value: unknown, where: string): number {
   if (value !== CONFIG_VERSION) {
-    throw new FleetError('config-invalid', `${where} must be ${CONFIG_VERSION}`);
+    throw new TugError('config-invalid', `${where} must be ${CONFIG_VERSION}`);
   }
   return CONFIG_VERSION;
 }
 
 function asRecord(value: unknown, where: string): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new FleetError('config-invalid', `${where} must be an object`);
+    throw new TugError('config-invalid', `${where} must be an object`);
   }
   return value as Record<string, unknown>;
 }
@@ -1255,44 +1269,44 @@ function asRecord(value: unknown, where: string): Record<string, unknown> {
 function rejectUnknown(value: Record<string, unknown>, allowed: Set<string>, where: string): void {
   const unknown = Object.keys(value).filter((key) => !allowed.has(key));
   if (unknown.length > 0) {
-    throw new FleetError('config-invalid', `${where} has unknown key(s): ${unknown.join(', ')}`);
+    throw new TugError('config-invalid', `${where} has unknown key(s): ${unknown.join(', ')}`);
   }
 }
 
 function requireString(value: Record<string, unknown>, key: string, where: string): string {
   const entry = value[key];
   if (typeof entry !== 'string' || entry.length === 0) {
-    throw new FleetError('config-invalid', `${where}.${key} must be a non-empty string`);
+    throw new TugError('config-invalid', `${where}.${key} must be a non-empty string`);
   }
   return entry;
 }
 
 function requirePort(value: unknown, where: string): number {
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 65535) {
-    throw new FleetError('config-invalid', `${where} must be an integer between 1 and 65535`);
+    throw new TugError('config-invalid', `${where} must be an integer between 1 and 65535`);
   }
   return value as number;
 }
 
 function requireMaxReplicas(value: unknown, where: string): number {
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > MAX_REPLICAS_CAP) {
-    throw new FleetError('config-invalid', `${where} must be an integer between 1 and ${MAX_REPLICAS_CAP}`);
+    throw new TugError('config-invalid', `${where} must be an integer between 1 and ${MAX_REPLICAS_CAP}`);
   }
   return value as number;
 }
 
 function requireReplicaIdleHours(value: unknown, where: string): number {
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > MAX_REPLICA_IDLE_HOURS) {
-    throw new FleetError('config-invalid', `${where} must be an integer between 1 and ${MAX_REPLICA_IDLE_HOURS}`);
+    throw new TugError('config-invalid', `${where} must be an integer between 1 and ${MAX_REPLICA_IDLE_HOURS}`);
   }
   return value as number;
 }
 
 function requireStringArray(value: unknown, where: string): string[] {
-  if (!Array.isArray(value)) throw new FleetError('config-invalid', `${where} must be an array`);
+  if (!Array.isArray(value)) throw new TugError('config-invalid', `${where} must be an array`);
   return value.map((entry, index) => {
     if (typeof entry !== 'string' || entry.length === 0) {
-      throw new FleetError('config-invalid', `${where}[${index}] must be a non-empty string`);
+      throw new TugError('config-invalid', `${where}[${index}] must be a non-empty string`);
     }
     return entry;
   });
@@ -1340,17 +1354,17 @@ export function compileExcludes(patterns: readonly string[]): ExcludeMatcher {
 
 function compilePattern(pattern: string): ExcludeRule {
   if (typeof pattern !== 'string' || pattern.length === 0) {
-    throw new FleetError('config-invalid', 'exclude patterns must be non-empty strings');
+    throw new TugError('config-invalid', 'exclude patterns must be non-empty strings');
   }
-  if (pattern.includes('\0')) throw new FleetError('config-invalid', 'exclude patterns must not contain NUL');
+  if (pattern.includes('\0')) throw new TugError('config-invalid', 'exclude patterns must not contain NUL');
   const segments = pattern.split('/');
   if (segments.includes('..')) {
-    throw new FleetError('config-invalid', `exclude ${JSON.stringify(pattern)} must not contain ".."`);
+    throw new TugError('config-invalid', `exclude ${JSON.stringify(pattern)} must not contain ".."`);
   }
   const anchored = pattern.startsWith('/');
   const dirOnly = pattern.endsWith('/');
   const body = pattern.replace(/^\/+/, '').replace(/\/+$/, '');
-  if (body.length === 0) throw new FleetError('config-invalid', `exclude ${JSON.stringify(pattern)} is empty`);
+  if (body.length === 0) throw new TugError('config-invalid', `exclude ${JSON.stringify(pattern)} is empty`);
   const normalized = body.replace(/^(\*\*\/)+/, '');
   const hasSlash = normalized.includes('/');
   const expression = globToRegExp(normalized);

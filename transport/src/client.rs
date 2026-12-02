@@ -30,7 +30,7 @@ pub fn stderr_trailing_partial() -> bool {
 }
 
 /// A diagnostic that is always one line: control characters and newlines are escaped, and a
-/// peer-controlled message cannot forge a second `fleet-iroh: <slug>:` line.
+/// peer-controlled message cannot forge a second `tug-iroh: <slug>:` line.
 pub fn sanitize_diagnostic(message: &str) -> String {
     let mut out = String::new();
     for (index, character) in message.chars().enumerate() {
@@ -94,7 +94,7 @@ where
         } else {
             ""
         };
-        let marker = format!("{prefix}[fleet-iroh: dropped {dropped} bytes]\n");
+        let marker = format!("{prefix}[tug-iroh: dropped {dropped} bytes]\n");
         let _ = write.write_all(marker.as_bytes()).await;
     }
     let _ = write.flush().await;
@@ -168,7 +168,7 @@ pub fn slug_for_exit(exit: u8) -> &'static str {
     }
 }
 
-/// Everything `fleet-iroh connect` needs after the command line is parsed.
+/// Everything `tug-iroh connect` needs after the command line is parsed.
 pub struct ClientConfig {
     pub node: EndpointId,
     pub key: SecretKey,
@@ -246,7 +246,7 @@ async fn build_endpoint_with_ca(
         .map_err(|error| HelperError::internal(format!("bind endpoint: {error}")))
 }
 
-/// `fleet-iroh connect`: dial, bridge, and map the connector's close code to an exit status.
+/// `tug-iroh connect`: dial, bridge, and map the connector's close code to an exit status.
 pub async fn run_connect(config: ClientConfig) -> HelperResult<()> {
     let endpoint = build_endpoint(&config).await?;
     let address = config.endpoint_addr();
@@ -565,7 +565,7 @@ mod tests {
         assert!(out.starts_with(&vec![b'e'; STDERR_FORWARD_LIMIT]));
         let tail = String::from_utf8_lossy(&out[STDERR_FORWARD_LIMIT..]);
         assert!(
-            tail.contains("[fleet-iroh: dropped 65536 bytes]"),
+            tail.contains("[tug-iroh: dropped 65536 bytes]"),
             "marker missing: {tail:?}"
         );
         assert_eq!(out.len(), STDERR_FORWARD_LIMIT + tail.len());
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn diagnostics_are_one_line_and_bounded() {
-        let text = sanitize_diagnostic("boom\nfleet-iroh: denied: fake\u{1b}[31m");
+        let text = sanitize_diagnostic("boom\ntug-iroh: denied: fake\u{1b}[31m");
         assert!(!text.contains('\n'));
         assert!(text.contains("\\n"), "{text}");
         assert!(text.contains("\\u{1b}"), "{text}");

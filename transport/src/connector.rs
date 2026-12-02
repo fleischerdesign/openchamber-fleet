@@ -105,7 +105,7 @@ pub async fn bind(config: &ConnectorConfig) -> Result<BoundConnector> {
     })
 }
 
-/// `fleet-connector run`: print identity and sockets, then serve until a signal stops us.
+/// `tug-connector run`: print identity and sockets, then serve until a signal stops us.
 pub async fn run(config: ConnectorConfig) -> Result<()> {
     let bound = bind(&config).await?;
     println!("node id: {}", bound.node_id);
@@ -125,7 +125,7 @@ pub async fn run(config: ConnectorConfig) -> Result<()> {
                 .is_err()
             {
                 eprintln!(
-                    "fleet-connector: n0 relay registration did not complete within 10s; continuing"
+                    "tug-connector: n0 relay registration did not complete within 10s; continuing"
                 );
             }
         });
@@ -237,7 +237,7 @@ fn spawn_signal_task(control: Control) -> Result<()> {
         loop {
             tokio::select! {
                 _ = terminate.recv() => {
-                    eprintln!("fleet-connector: shutting down");
+                    eprintln!("tug-connector: shutting down");
                     control.shutdown();
                     break;
                 }
@@ -276,7 +276,7 @@ fn spawn_revoker(
             let allowlist = match Allowlist::load(&path) {
                 Ok(allowlist) => allowlist,
                 Err(error) => {
-                    eprintln!("fleet-connector: allowlist denied all: {error:#}");
+                    eprintln!("tug-connector: allowlist denied all: {error:#}");
                     Allowlist::default()
                 }
             };
@@ -393,14 +393,14 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
     let accepting = match incoming.accept() {
         Ok(accepting) => accepting,
         Err(error) => {
-            eprintln!("fleet-connector: connection handshake failed: {error}");
+            eprintln!("tug-connector: connection handshake failed: {error}");
             return;
         }
     };
     let conn = match accepting.await {
         Ok(conn) => conn,
         Err(error) => {
-            eprintln!("fleet-connector: connection handshake failed: {error}");
+            eprintln!("tug-connector: connection handshake failed: {error}");
             return;
         }
     };
@@ -466,7 +466,7 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
             return;
         }
         FirstStream::Error(error) => {
-            eprintln!("fleet-connector: agent stream from {peer} failed: {error}");
+            eprintln!("tug-connector: agent stream from {peer} failed: {error}");
             return;
         }
         FirstStream::Closed => return,
@@ -482,7 +482,7 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
     let uni = match conn.open_uni().await {
         Ok(uni) => uni,
         Err(error) => {
-            eprintln!("fleet-connector: open stderr stream for {peer}: {error}");
+            eprintln!("tug-connector: open stderr stream for {peer}: {error}");
             close_and_wait(&conn, CloseCode::Internal, "could not open stderr stream").await;
             return;
         }
@@ -491,7 +491,7 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
     let child = match spawn_agent(&context.config) {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("fleet-connector: agent could not be started: {error:#}");
+            eprintln!("tug-connector: agent could not be started: {error:#}");
             close_and_wait(
                 &conn,
                 CloseCode::AgentUnavailable,
@@ -519,7 +519,7 @@ fn load_allowlist(path: &Path, peer: EndpointId) -> Allowlist {
     match Allowlist::load(path) {
         Ok(allowlist) => allowlist,
         Err(error) => {
-            eprintln!("fleet-connector: allowlist denied all for {peer}: {error:#}");
+            eprintln!("tug-connector: allowlist denied all for {peer}: {error:#}");
             Allowlist::default()
         }
     }
@@ -657,7 +657,7 @@ async fn supervise(
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("fleet-connector: wait for agent failed: {error}");
+                eprintln!("tug-connector: wait for agent failed: {error}");
                 if end == SessionEnd::Running {
                     end = SessionEnd::Lost;
                 }
@@ -778,7 +778,7 @@ async fn forward_stderr(mut stderr: tokio::process::ChildStderr, mut send: SendS
         }
     }
     if writable && dropped > 0 {
-        let marker = format!("[fleet-connector: dropped {dropped} bytes]\n");
+        let marker = format!("[tug-connector: dropped {dropped} bytes]\n");
         let _ = send.write_all(marker.as_bytes()).await;
     }
     let _ = send.finish();

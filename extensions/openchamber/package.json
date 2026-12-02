@@ -1,6 +1,6 @@
 {
-  "name": "@fleischerdesign/openchamber-fleet-extension",
-  "version": "0.15.0",
+  "name": "@fleischerdesign/openchamber-tug-extension",
+  "version": "0.16.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -8,8 +8,8 @@
     "engines": {
       "openchamber": ">=2.8.0"
     },
-    "id": "openchamber-fleet",
-    "name": "Fleet",
+    "id": "openchamber-tug",
+    "name": "Tug",
     "icon": "server",
     "contributes": {
       "panel": {
@@ -32,16 +32,16 @@
           "path": "/status-view",
           "interval": 10000
         },
-        "title": "Fleet",
+        "title": "Tug",
         "height": 140
       },
       "opencodePlugin": "plugin",
       "tools": [
         {
-          "match": "fleet_status",
-          "name": "Fleet status",
+          "match": "tug_status",
+          "name": "Tug status",
           "icon": "server",
-          "title": "Fleet status \u00b7 {input.host}",
+          "title": "Tug status \u00b7 {input.host}",
           "output": "card",
           "card": {
             "label": "{output.host}",
@@ -67,10 +67,10 @@
           }
         },
         {
-          "match": "fleet_sync",
-          "name": "Fleet sync",
+          "match": "tug_sync",
+          "name": "Tug sync",
           "icon": "git-commit",
-          "title": "Fleet sync \u00b7 {input.host}",
+          "title": "Tug sync \u00b7 {input.host}",
           "subtitle": "{output.changes} change(s) \u00b7 {output.modeLabel}",
           "output": "table",
           "columns": [
@@ -79,10 +79,10 @@
           ]
         },
         {
-          "match": "fleet_exec",
-          "name": "Fleet exec",
+          "match": "tug_exec",
+          "name": "Tug exec",
           "icon": "terminal",
-          "title": "Fleet exec \u00b7 {input.host}",
+          "title": "Tug exec \u00b7 {input.host}",
           "subtitle": "{output.stateLabel} \u00b7 job {output.jobId}",
           "output": "card",
           "card": {
@@ -114,10 +114,10 @@
           }
         },
         {
-          "match": "fleet_run",
-          "name": "Fleet run",
+          "match": "tug_run",
+          "name": "Tug run",
           "icon": "play",
-          "title": "Fleet run \u00b7 {output.host}",
+          "title": "Tug run \u00b7 {output.host}",
           "subtitle": "{output.syncLabel} \u00b7 {output.stateLabel}",
           "output": "card",
           "card": {
@@ -154,10 +154,10 @@
           }
         },
         {
-          "match": "fleet_hosts",
-          "name": "Fleet hosts",
+          "match": "tug_hosts",
+          "name": "Tug hosts",
           "icon": "server",
-          "title": "Fleet hosts \u00b7 {output.workspace}",
+          "title": "Tug hosts \u00b7 {output.workspace}",
           "output": "table",
           "columns": [
             "alias",
@@ -165,10 +165,10 @@
           ]
         },
         {
-          "match": "fleet_jobs",
-          "name": "Fleet jobs",
+          "match": "tug_jobs",
+          "name": "Tug jobs",
           "icon": "time",
-          "title": "Fleet jobs",
+          "title": "Tug jobs",
           "output": "table",
           "columns": [
             "host",
@@ -179,10 +179,10 @@
           ]
         },
         {
-          "match": "fleet_fetch",
-          "name": "Fleet fetch",
+          "match": "tug_fetch",
+          "name": "Tug fetch",
           "icon": "download",
-          "title": "Fleet fetch \u00b7 {input.host}",
+          "title": "Tug fetch \u00b7 {input.host}",
           "output": "card",
           "card": {
             "label": "{output.artifact}",
@@ -206,10 +206,10 @@
           }
         },
         {
-          "match": "fleet_upload",
-          "name": "Fleet upload",
+          "match": "tug_upload",
+          "name": "Tug upload",
           "icon": "upload",
-          "title": "Fleet upload \u00b7 {input.host}",
+          "title": "Tug upload \u00b7 {input.host}",
           "subtitle": "{output.bytes} bytes \u00b7 {output.statusLabel}",
           "output": "table",
           "columns": [
@@ -219,10 +219,10 @@
           ]
         },
         {
-          "match": "fleet_download",
-          "name": "Fleet download",
+          "match": "tug_download",
+          "name": "Tug download",
           "icon": "download",
-          "title": "Fleet download \u00b7 {input.host}",
+          "title": "Tug download \u00b7 {input.host}",
           "output": "card",
           "card": {
             "label": "{output.source}",
@@ -250,10 +250,10 @@
           }
         },
         {
-          "match": "fleet_job_status",
-          "name": "Fleet job",
+          "match": "tug_job_status",
+          "name": "Tug job",
           "icon": "time",
-          "title": "Fleet job \u00b7 {input.host}",
+          "title": "Tug job \u00b7 {input.host}",
           "subtitle": "{output.stateLabel} \u00b7 {output.jobId}",
           "output": "card",
           "card": {
@@ -294,10 +294,10 @@
           }
         },
         {
-          "match": "fleet_job_cancel",
-          "name": "Fleet job cancel",
+          "match": "tug_job_cancel",
+          "name": "Tug job cancel",
           "icon": "close-circle",
-          "title": "Fleet cancel \u00b7 {input.host}",
+          "title": "Tug cancel \u00b7 {input.host}",
           "subtitle": "{output.stateLabel} \u00b7 {output.jobId}",
           "output": "card",
           "card": {
@@ -330,10 +330,10 @@
           }
         },
         {
-          "match": "fleet_recover",
-          "name": "Fleet recovery",
+          "match": "tug_recover",
+          "name": "Tug recovery",
           "icon": "refresh",
-          "title": "Fleet recovery \u00b7 {input.host}",
+          "title": "Tug recovery \u00b7 {input.host}",
           "output": "card",
           "card": {
             "label": "{output.host}",

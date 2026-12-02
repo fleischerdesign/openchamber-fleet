@@ -9,7 +9,7 @@ use iroh::{Endpoint, EndpointId, RelayMode};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const WRONG_ALPN: &[u8] = b"openchamber-fleet/not-this-one";
+const WRONG_ALPN: &[u8] = b"openchamber-tug/not-this-one";
 
 #[tokio::test]
 async fn wrong_alpn_is_unreachable_and_spawns_nothing() {
@@ -42,7 +42,7 @@ async fn wrong_alpn_is_unreachable_and_spawns_nothing() {
     let stderr = helper.read_stderr().await;
     assert_eq!(code, 4, "stderr: {stderr}");
     assert!(
-        stderr.contains("fleet-iroh: unreachable:"),
+        stderr.contains("tug-iroh: unreachable:"),
         "stderr: {stderr}"
     );
     acceptor.abort();
@@ -63,7 +63,7 @@ async fn a_killed_helper_closes_agent_stdin_and_the_agent_group() {
     let eof_marker = root.join("agent.eof");
     let agent = write_script(
         &root.join("agent.sh"),
-        "echo $$ > \"$FLEET_TEST_PIDFILE\"\ncat\nprintf eof > \"$FLEET_TEST_EOFMARK\"",
+        "echo $$ > \"$TUG_TEST_PIDFILE\"\ncat\nprintf eof > \"$TUG_TEST_EOFMARK\"",
     );
     let config = write_config(
         &root.join("config.json"),
@@ -75,8 +75,8 @@ async fn a_killed_helper_closes_agent_stdin_and_the_agent_group() {
             "keepAliveMs": 200,
             "shutdownGraceMs": 200,
             "agentEnv": {
-                "FLEET_TEST_PIDFILE": pidfile.to_string_lossy(),
-                "FLEET_TEST_EOFMARK": eof_marker.to_string_lossy()
+                "TUG_TEST_PIDFILE": pidfile.to_string_lossy(),
+                "TUG_TEST_EOFMARK": eof_marker.to_string_lossy()
             }
         }),
     );
@@ -136,7 +136,7 @@ async fn a_missing_agent_reports_agent_unavailable() {
     let stderr = helper.read_stderr().await;
     assert_eq!(code, 7, "stderr: {stderr}");
     assert!(
-        stderr.contains("fleet-iroh: agent-unavailable:"),
+        stderr.contains("tug-iroh: agent-unavailable:"),
         "stderr: {stderr}"
     );
     server.shutdown().await;
@@ -230,7 +230,7 @@ async fn revocation_tears_the_session_down() {
         .expect("revocation did not end the helper");
     let stderr = helper.read_stderr().await;
     assert_eq!(code, 5, "stderr: {stderr}");
-    assert!(stderr.contains("fleet-iroh: denied:"), "stderr: {stderr}");
+    assert!(stderr.contains("tug-iroh: denied:"), "stderr: {stderr}");
     server.shutdown().await;
 }
 
@@ -238,7 +238,7 @@ async fn real_agent_session(
     root: &std::path::Path,
     idle_timeout_ms: u64,
 ) -> (ConnectorProcess, Helper, i32) {
-    let agent = agent_bin().expect("FLEET_AGENT_BIN");
+    let agent = agent_bin().expect("TUG_AGENT_BIN");
     let connector_key = root.join("connector.key");
     let helper_key = root.join("helper.key");
     let helper_id = write_key(&helper_key);
@@ -258,7 +258,7 @@ async fn real_agent_session(
             "idleTimeoutMs": idle_timeout_ms,
             "keepAliveMs": 250,
             "shutdownGraceMs": 500,
-            "agentEnv": { "FLEET_AGENT_STATE_DIR": state.to_string_lossy() }
+            "agentEnv": { "TUG_AGENT_STATE_DIR": state.to_string_lossy() }
         }),
     );
 
@@ -272,7 +272,7 @@ async fn real_agent_session(
 #[tokio::test]
 async fn a_killed_helper_terminates_a_real_agent_job() {
     let Some(_) = agent_bin() else {
-        eprintln!("skipping: FLEET_AGENT_BIN is not set");
+        eprintln!("skipping: TUG_AGENT_BIN is not set");
         return;
     };
     let directory = tempfile::tempdir().unwrap();
@@ -285,7 +285,7 @@ async fn a_killed_helper_terminates_a_real_agent_job() {
 #[tokio::test]
 async fn connector_sigterm_terminates_the_agent_process_group() {
     let Some(_) = agent_bin() else {
-        eprintln!("skipping: FLEET_AGENT_BIN is not set");
+        eprintln!("skipping: TUG_AGENT_BIN is not set");
         return;
     };
     let directory = tempfile::tempdir().unwrap();
@@ -299,7 +299,7 @@ async fn connector_sigterm_terminates_the_agent_process_group() {
 #[tokio::test]
 async fn connector_sigkill_still_terminates_the_agent_process_group() {
     let Some(_) = agent_bin() else {
-        eprintln!("skipping: FLEET_AGENT_BIN is not set");
+        eprintln!("skipping: TUG_AGENT_BIN is not set");
         return;
     };
     let directory = tempfile::tempdir().unwrap();

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { initProjectConfig, saveDefaults } from '../../dist/config.js';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-service-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-service-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 async function freePort() {
@@ -32,9 +32,9 @@ async function startService() {
       OPENCHAMBER_SERVICE_PORT: String(port),
       OPENCHAMBER_SERVICE_TOKEN: token,
       OPENCHAMBER_SERVICE_DATA_DIR: dataDir,
-      FLEET_CONFIG_DIR: configDir,
-      FLEET_STATE_DIR: stateDir,
-      FLEET_SUPERVISOR: 'off',
+      TUG_CONFIG_DIR: configDir,
+      TUG_STATE_DIR: stateDir,
+      TUG_SUPERVISOR: 'off',
       TMPDIR: temp,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -53,7 +53,7 @@ async function startService() {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   child.kill();
-  throw new Error(`Fleet service did not start: ${stderr}`);
+  throw new Error(`Tug service did not start: ${stderr}`);
 }
 
 async function request(service, method, route, body) {
@@ -68,7 +68,7 @@ async function request(service, method, route, body) {
   return { status: response.status, body: await response.json() };
 }
 
-describe('Fleet service configuration route', () => {
+describe('Tug service configuration route', () => {
   test('status view distinguishes a chat location from an unconfigured project', async () => {
     const service = await startService();
     const chat = path.join(tmp, '.config', 'openchamber', 'chats', 'session-1');
@@ -80,13 +80,13 @@ describe('Fleet service configuration route', () => {
       assert.equal(chatView.status, 200);
       assert.equal(chatView.body.rows[0].tone, 'muted');
       assert.match(chatView.body.rows[0].text, /No project selected/);
-      assert.match(chatView.body.rows[0].text, /fleet init/);
+      assert.match(chatView.body.rows[0].text, /tug init/);
 
       const projectView = await request(service, 'GET', `/status-view?directory=${encodeURIComponent(project)}`);
       assert.equal(projectView.status, 200);
       assert.equal(projectView.body.rows[0].tone, 'warning');
-      assert.match(projectView.body.rows[0].text, /Fleet is not configured/);
-      assert.match(projectView.body.rows[0].text, /legacy fleet\.json is not required/);
+      assert.match(projectView.body.rows[0].text, /Tug is not configured/);
+      assert.match(projectView.body.rows[0].text, /legacy tug\.json is not required/);
     } finally {
       service.child.kill();
     }
@@ -144,7 +144,7 @@ describe('Fleet service configuration route', () => {
       const status = await request(service, 'POST', '/status', { directory: chat, host: 'mob' });
       assert.equal(status.status, 400);
       assert.notEqual(status.body.error.code, 'CONFIG_MISSING');
-      assert.doesNotMatch(status.body.error.message, /no Fleet (host registry|project configuration)/);
+      assert.doesNotMatch(status.body.error.message, /no Tug (host registry|project configuration)/);
     } finally {
       service.child.kill();
     }
@@ -206,7 +206,7 @@ describe('Fleet service configuration route', () => {
       assert.equal(saved.body.ok, true);
       assert.equal(saved.body.result.project.name, 'service-test');
       assert.equal(fs.existsSync(path.join(service.configDir, 'hosts.json')), true);
-      assert.equal(fs.existsSync(path.join(workspace, 'fleet.json')), false);
+      assert.equal(fs.existsSync(path.join(workspace, 'tug.json')), false);
 
       const edited = await request(service, 'GET', `/config?directory=${encodeURIComponent(workspace)}`);
       assert.equal(edited.status, 200);
