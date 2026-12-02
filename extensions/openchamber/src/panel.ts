@@ -201,7 +201,7 @@ function hostProblem(documents: ConfigDocuments, alias: string): string | null {
 function endpointLabel(entry: HostEntry | undefined, problem: string | null): string {
   if (!entry) return problem ?? 'missing from host registry';
   const endpoint = entry.transport?.kind === 'iroh'
-    ? `iroh:${entry.transport.nodeId}${entry.transport.relay === undefined ? '' : ` · relay ${entry.transport.relay}`}`
+    ? `iroh:${entry.transport.nodeId} · relay ${entry.transport.relay ?? 'n0'}`
     : entry.ssh ?? '(no endpoint)';
   return `${endpoint}${entry.tags && entry.tags.length > 0 ? ` · ${entry.tags.join(', ')}` : ''}${entry.allow ? ` · ${entry.allow.join(', ')}` : ''}${problem ? ` · ${problem}` : ''}`;
 }
