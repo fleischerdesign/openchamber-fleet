@@ -75,7 +75,7 @@
           pname = "openchamber-fleet";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-+wBtqVNnXez6eItABsMw3iPip5s7nus7NnLptRLN2XA=";
+          npmDepsHash = "sha256-dtyNt+HNJeRPWi8aKELN/OHIZV6OHMFkui0PPRxBLPI=";
           buildPhase = ''
             npm run build
           '';
@@ -138,7 +138,7 @@
             version = packageVersion;
             src = self;
             doCheck = true;
-            npmDepsHash = "sha256-+wBtqVNnXez6eItABsMw3iPip5s7nus7NnLptRLN2XA=";
+            npmDepsHash = "sha256-dtyNt+HNJeRPWi8aKELN/OHIZV6OHMFkui0PPRxBLPI=";
             nativeBuildInputs = with pkgs; [
               openssh
               git
