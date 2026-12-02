@@ -47,7 +47,9 @@ pub fn write_allowlist(path: &Path, ids: &[EndpointId]) {
 
 pub fn write_script(path: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    // The Nix sandbox has no /bin/sh; the transport check sets FLEET_TEST_SHELL to bash.
+    let shell = std::env::var("FLEET_TEST_SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    std::fs::write(path, format!("#!{shell}\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.to_path_buf()
 }

@@ -1,0 +1,356 @@
+# NixOS module for the `fleet-connector` node service.
+#
+# The flake wrapper (`nixosModules.fleet-connector`) supplies `package` and `agentPackage` from
+# the flake's packages. This file does not depend on `self`, so it can also be imported directly
+# when both packages are set explicitly.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  inherit (lib)
+    mkEnableOption
+    mkIf
+    mkOption
+    types
+    ;
+
+  cfg = config.services.openchamber-fleet-connector;
+
+  stateDirectory = "openchamber-fleet-connector";
+  defaultKeyFile = "/var/lib/${stateDirectory}/iroh.key";
+  generatedAllowlist = "/etc/openchamber-fleet/allowlist";
+  connectorConfig = "/etc/openchamber-fleet/connector.json";
+
+  # A path literal is copied to the store when it is interpolated; a plain string is left alone.
+  # `allowlistFile` is normally a runtime path (`/var/lib/...`) supplied by a secret manager.
+  allowlistPath =
+    if cfg.allowlistFile == null then
+      generatedAllowlist
+    else if builtins.isPath cfg.allowlistFile then
+      "${cfg.allowlistFile}"
+    else
+      toString cfg.allowlistFile;
+
+  # Parse a decimal string without relying on `builtins.fromJSON`, which rejects leading zeros.
+  pow10 = n: lib.foldl' (acc: _: acc * 10) 1 (lib.range 1 n);
+  toDec = value: builtins.fromJSON ("1" + value) - pow10 (builtins.stringLength value);
+
+  isAllowlistKeyLine =
+    line: builtins.match "[[:space:]]*[0-9a-fA-F]{64}([[:space:]].*)?" line != null;
+  isCommentOrBlank = line: builtins.match "[[:space:]]*(#.*)?" line != null;
+  isAllowlistLine = line: isAllowlistKeyLine line || isCommentOrBlank line;
+
+  relayValid =
+    cfg.relay == "n0"
+    || cfg.relay == "disabled"
+    || builtins.match "https?://[^/?#[:space:]]+(/.*)?" cfg.relay != null;
+
+  ipv4HostValid =
+    host:
+    let
+      octets = builtins.match "(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})" host;
+    in
+    octets != null && builtins.all (octet: toDec octet <= 255) octets;
+
+  ipv6HostValid =
+    host:
+    let
+      halves = lib.splitString "::" host;
+      hasDouble = builtins.length halves == 2;
+      groupsOf = side: if side == "" then [ ] else lib.splitString ":" side;
+      isGroup = group: builtins.match "[0-9a-fA-F]{1,4}" group != null;
+      lastOf =
+        side:
+        let
+          groups = groupsOf side;
+          count = builtins.length groups;
+        in
+        if count == 0 then "" else builtins.elemAt groups (count - 1);
+      # A trailing dotted group is IPv4 and counts as two 16-bit groups.
+      countOf =
+        side:
+        let
+          groups = groupsOf side;
+        in
+        builtins.length groups + (if lib.hasInfix "." (lastOf side) then 1 else 0);
+      sideValid =
+        final: side:
+        let
+          groups = groupsOf side;
+          count = builtins.length groups;
+          last = lastOf side;
+          prefix = if count == 0 then [ ] else lib.take (count - 1) groups;
+        in
+        count == 0
+        || (
+          builtins.all isGroup prefix
+          && (if lib.hasInfix "." last then final && ipv4HostValid last else isGroup last)
+        );
+      head = builtins.elemAt halves 0;
+      tail = if hasDouble then builtins.elemAt halves 1 else "";
+      count = countOf head + countOf tail;
+    in
+    builtins.length halves <= 2
+    && sideValid (!hasDouble) head
+    && (if hasDouble then sideValid true tail else true)
+    && (if hasDouble then count <= 7 else count == 8);
+
+  bindParts =
+    let
+      bracketed = builtins.match "[[]([0-9a-fA-F:.]+)[]]:([0-9]{1,5})" cfg.bind;
+      plain = lib.splitString ":" cfg.bind;
+      plainHost = if builtins.length plain == 2 then builtins.elemAt plain 0 else null;
+      plainPort = if builtins.length plain == 2 then builtins.elemAt plain 1 else null;
+      portOf = value: if value == null then null else toDec value;
+    in
+    if bracketed != null then
+      {
+        valid =
+          ipv6HostValid (builtins.elemAt bracketed 0)
+          && portOf (builtins.elemAt bracketed 1) >= 1
+          && portOf (builtins.elemAt bracketed 1) <= 65535;
+        port = portOf (builtins.elemAt bracketed 1);
+      }
+    else if plainHost != null then
+      {
+        valid = ipv4HostValid plainHost && portOf plainPort >= 1 && portOf plainPort <= 65535;
+        port = portOf plainPort;
+      }
+    else
+      {
+        valid = false;
+        port = 0;
+      };
+in
+{
+  options.services.openchamber-fleet-connector = {
+    enable = mkEnableOption "the fleet-connector iroh node service";
+
+    package = mkOption {
+      type = types.package;
+      description = "The `fleet-connector` package to run.";
+    };
+
+    agentPackage = mkOption {
+      type = types.package;
+      description = "The `fleet-agent` package the connector spawns for every session.";
+    };
+
+    user = mkOption {
+      type = types.str;
+      default = "fleet-connector";
+      description = "Unix user the connector and agent sessions run as.";
+    };
+
+    group = mkOption {
+      type = types.str;
+      default = "fleet-connector";
+      description = "Unix group of the connector user.";
+    };
+
+    createUser = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Create the connector user and group. Disable when they are managed elsewhere.";
+    };
+
+    keyFile = mkOption {
+      type = types.path;
+      default = defaultKeyFile;
+      description = ''
+        Connector endpoint key. Created with mode 0600 on first start; the state directory is
+        0700 and owned by the service user.
+      '';
+    };
+
+    allowlist = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "0123…cdef workstation" ];
+      description = ''
+        Controller endpoint IDs, one `<64 hex> [label]` entry per line. Entries starting with `#`
+        are comments. Mutually exclusive with `allowlistFile`. The list is written to
+        /etc/openchamber-fleet/allowlist.
+      '';
+    };
+
+    allowlistFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = ''
+        Existing allowlist file. Mutually exclusive with `allowlist`. The connector re-reads it
+        per accept and every `revocationCheckMs`; it must not be group/other writable.
+      '';
+    };
+
+    relay = mkOption {
+      type = types.str;
+      default = "n0";
+      description = ''
+        `n0` for the n0 relay and discovery, `disabled` for direct UDP only, or a custom http(s)
+        relay URL.
+      '';
+    };
+
+    bind = mkOption {
+      type = types.str;
+      default = "0.0.0.0:4433";
+      description = "UDP socket address the QUIC endpoint binds.";
+    };
+
+    openFirewall = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Open the bind port as UDP in the NixOS firewall.";
+    };
+
+    limits = {
+      sessionsPerPeer = mkOption {
+        type = types.ints.between 1 16;
+        default = 16;
+        description = "Maximum concurrent sessions from one controller endpoint.";
+      };
+
+      sessions = mkOption {
+        type = types.ints.between 1 64;
+        default = 64;
+        description = "Maximum concurrent sessions across all controllers.";
+      };
+    };
+
+    idleTimeoutMs = mkOption {
+      type = types.ints.positive;
+      default = 60000;
+      description = "QUIC idle timeout in milliseconds.";
+    };
+
+    keepAliveMs = mkOption {
+      type = types.ints.positive;
+      default = 15000;
+      description = "QUIC keep-alive interval in milliseconds.";
+    };
+
+    shutdownGraceMs = mkOption {
+      type = types.ints.between 0 60000;
+      default = 5000;
+      description = "Grace between closing agent stdin and signalling the agent process group.";
+    };
+
+    revocationCheckMs = mkOption {
+      type = types.ints.positive;
+      default = 30000;
+      description = "How often live sessions are revalidated against the allowlist.";
+    };
+
+    agentEnv = mkOption {
+      type = types.attrsOf types.str;
+      default = { };
+      description = "Extra environment for every spawned agent. The connector fixes PATH/HOME/LANG.";
+    };
+  };
+
+  config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = (cfg.allowlist != [ ]) != (cfg.allowlistFile != null);
+        message = "services.openchamber-fleet-connector: set exactly one of `allowlist` or `allowlistFile`.";
+      }
+      {
+        assertion = cfg.allowlistFile != null || builtins.all isAllowlistLine cfg.allowlist;
+        message = "services.openchamber-fleet-connector.allowlist: every entry must be blank, a `#` comment, or `<64 hex> [label]`.";
+      }
+      {
+        assertion = cfg.allowlistFile != null || builtins.any isAllowlistKeyLine cfg.allowlist;
+        message = "services.openchamber-fleet-connector.allowlist: the list contains no controller endpoint ID.";
+      }
+      {
+        assertion = relayValid;
+        message = "services.openchamber-fleet-connector.relay: use \"n0\", \"disabled\" or an http(s) URL.";
+      }
+      {
+        assertion = bindParts.valid;
+        message = "services.openchamber-fleet-connector.bind: use a valid IP socket address with a port from 1 to 65535, for example \"0.0.0.0:4433\".";
+      }
+    ];
+
+    users.users = mkIf cfg.createUser {
+      ${cfg.user} = {
+        isSystemUser = true;
+        group = cfg.group;
+        home = "/var/lib/${stateDirectory}";
+      };
+    };
+
+    users.groups = mkIf cfg.createUser {
+      ${cfg.group} = { };
+    };
+
+    systemd.tmpfiles.rules = [
+      "d /var/lib/${stateDirectory} 0700 ${cfg.user} ${cfg.group} -"
+    ];
+
+    environment.etc."openchamber-fleet/connector.json" = {
+      mode = "0644";
+      text = builtins.toJSON {
+        version = 1;
+        key = toString cfg.keyFile;
+        allowlist = allowlistPath;
+        agent = "${cfg.agentPackage}/bin/fleet-agent";
+        agentEnv = cfg.agentEnv;
+        relay = cfg.relay;
+        bind = cfg.bind;
+        limits = {
+          sessionsPerPeer = cfg.limits.sessionsPerPeer;
+          sessions = cfg.limits.sessions;
+        };
+        idleTimeoutMs = cfg.idleTimeoutMs;
+        keepAliveMs = cfg.keepAliveMs;
+        shutdownGraceMs = cfg.shutdownGraceMs;
+        revocationCheckMs = cfg.revocationCheckMs;
+      };
+    };
+
+    environment.etc."openchamber-fleet/allowlist" = mkIf (cfg.allowlistFile == null) {
+      mode = "0644";
+      text = lib.concatStringsSep "\n" cfg.allowlist + "\n";
+    };
+
+    networking.firewall.allowedUDPPorts = mkIf cfg.openFirewall [ bindParts.port ];
+
+    systemd.services.fleet-connector = {
+      description = "fleet-connector iroh transport";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      # ADR-0011: a configuration switch must not kill every session and job.
+      restartIfChanged = false;
+
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${cfg.package}/bin/fleet-connector run --config ${connectorConfig}";
+        User = cfg.user;
+        Group = cfg.group;
+        Restart = "on-failure";
+        RestartSec = 2;
+        # SIGHUP revalidates the allowlist without restarting the service or its sessions.
+        ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+        StateDirectory = stateDirectory;
+        StateDirectoryMode = "0700";
+        NoNewPrivileges = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        LimitNOFILE = 65536;
+        TasksMax = 4096;
+        # Deliberately absent: ProtectSystem=strict and PrivateTmp. Agent sessions run arbitrary
+        # user work and the Unix user is the authority boundary (ADR-0011).
+      };
+    };
+  };
+}
