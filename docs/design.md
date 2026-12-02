@@ -101,7 +101,10 @@ no listener, no credential store, no upgrade daemon.
 - `cli`, `plugin`, `jobs` and `supervisor`: thin adapters carrying owner, host pool policy, expected
   manifest, preferred replica and manifest pin through the lifecycle.
 
-No transport logic outside `v1/transport.ts`; no agent logic in the plugin.
+No transport logic outside `v1/transport.ts`; no agent logic in the plugin. Plan tokens and
+supervisor admission bind the endpoint identity (`ssh:port`). Endpoint-bound approvals always carry
+the endpoint and never identify a machine by the alias alone; where the approval pattern includes
+the alias, it is an additional discriminator.
 
 ## 5. Why not rsync/bash
 

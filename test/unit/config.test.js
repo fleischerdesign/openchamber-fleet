@@ -86,7 +86,7 @@ describe('fleet.json validation (CFG-01…CFG-08)', () => {
   test('applies defaults and strips a trailing slash from root', () => {
     const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'u@h', root: '/srv/x/' } } });
     const config = loadConfig(dir);
-    assert.equal(config.hosts.a.port, 22);
+    assert.equal(config.hosts.a.transport.port, 22);
     assert.equal(config.hosts.a.root, '/srv/x');
     assert.equal(config.shell, "bash");
   });
@@ -122,8 +122,8 @@ describe('split host registry and project configuration', () => {
 
     const config = loadConfig(workspace, { configDir });
     assert.equal(config.name, 'nixfiles');
-    assert.equal(config.hosts.mob.ssh, 'philipp@10.10.100.30');
-    assert.equal(config.hosts.mob.port, 2222);
+    assert.equal(config.hosts.mob.transport.ssh, 'philipp@10.10.100.30');
+    assert.equal(config.hosts.mob.transport.port, 2222);
     assert.equal(config.hosts.mob.root, '/srv/nixfiles');
     assert.equal(config.source, 'project');
   });
@@ -145,7 +145,7 @@ describe('split host registry and project configuration', () => {
       excludes: ['target/'],
     }, { configDir });
 
-    assert.equal(loadConfig(first, { configDir }).hosts.mob.ssh, 'philipp@10.10.100.30');
+    assert.equal(loadConfig(first, { configDir }).hosts.mob.transport.ssh, 'philipp@10.10.100.30');
     const secondConfig = loadConfig(second, { configDir });
     assert.equal(secondConfig.label, path.basename(second).toLowerCase());
     assert.equal(secondConfig.source, 'project');
@@ -440,8 +440,8 @@ describe('split host registry and project configuration', () => {
     assert.equal(migrated.source, 'project');
     assert.equal(migrated.name, 'legacy');
     assert.deepEqual(Object.keys(migrated.hosts).sort(), ['new', 'old']);
-    assert.equal(migrated.hosts.old.ssh, 'u@old');
-    assert.equal(migrated.hosts.old.port, 2222);
+    assert.equal(migrated.hosts.old.transport.ssh, 'u@old');
+    assert.equal(migrated.hosts.old.transport.port, 2222);
     assert.equal(migrated.hosts.old.root, '/srv/old');
     assert.equal(migrated.hosts.new.root, '~/.cache/openchamber-fleet/legacy');
     assert.deepEqual(migrated.excludes, ['secret/']);
@@ -528,7 +528,7 @@ describe('split host registry and project configuration', () => {
     const documents = initProjectConfig(second, { alias: 'mob', ssh: 'u@h', name: 'second', configDir });
     // A new project does not pin machines; it uses the global registry.
     assert.equal(documents.project.hosts, undefined);
-    assert.equal(loadConfig(second, { configDir }).hosts.mob.ssh, 'u@h');
+    assert.equal(loadConfig(second, { configDir }).hosts.mob.transport.ssh, 'u@h');
     assert.throws(
       () => initProjectConfig(third, { alias: 'mob', ssh: 'u@other', configDir }),
       /different SSH target/,
@@ -825,7 +825,7 @@ describe('projectless default workspace', () => {
     const resolved = loadSessionConfig(chat, { configDir });
     assert.equal(resolved.fallback, true);
     assert.equal(resolved.config.name, 'default-project');
-    assert.equal(loadHostsOnlyConfig(chat, { configDir }).hosts.mob.ssh, 'u@h');
+    assert.equal(loadHostsOnlyConfig(chat, { configDir }).hosts.mob.transport.ssh, 'u@h');
     assert.throws(() => loadSessionConfig(unconfigured, { configDir }), (error) => error.code === 'config-missing');
 
     saveDefaults(null, { configDir });

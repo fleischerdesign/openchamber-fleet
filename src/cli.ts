@@ -23,6 +23,7 @@ import { processOwner } from './v1/claim.js';
 import type { RunSyncMode } from './run.js';
 import { scratchConfig } from './scratch.js';
 import { AgentError, exitCodeFor } from './v1/errors.js';
+import { endpointIdentity } from './v1/transport.js';
 import {
   connectSsh,
   downloadFile,
@@ -473,7 +474,7 @@ async function cmdSync(parsed: Parsed): Promise<void> {
       workspaceId: config.name,
       source: config.dir,
       root: host.root,
-      hostIdentity: `${host.ssh}:${host.port}`,
+      hostIdentity: endpointIdentity(host.transport),
       excludes,
       mode: plan ? 'plan' : 'apply',
       adopt: flagSet(parsed.flags, 'adopt'),
@@ -1021,7 +1022,7 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
       workspaceId: config.name,
       source: config.dir,
       root: host.root,
-      hostIdentity: `${host.ssh}:${host.port}`,
+      hostIdentity: endpointIdentity(host.transport),
       excludes,
       mode: 'plan',
       owner: processOwner(),
@@ -1060,7 +1061,7 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
       workspaceId: config.name,
       source: config.dir,
       root: host.root,
-      hostIdentity: `${host.ssh}:${host.port}`,
+      hostIdentity: endpointIdentity(host.transport),
       excludes,
       mode: 'apply',
       owner: processOwner(),

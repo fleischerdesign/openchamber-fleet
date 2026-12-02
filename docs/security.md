@@ -83,6 +83,9 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   environment.
 - The `fleet.run` / `fleet.exec` / `shell` approvals are evaluated before the request is written.
   The supervisor executes only that approved argv; it is not a second policy engine.
+- Plan tokens and supervisor admission bind the endpoint identity (`ssh:port`). Endpoint-bound
+  approvals always carry the endpoint and never identify a machine by the alias alone; where the
+  pattern includes the alias, it is an additional discriminator.
 - A supervisor of another version is drained, not killed: it stops claiming new requests, finishes
   accepted work and exits; the successor starts afterwards. During drain it is alive but not
   advertised for new jobs, so the plugin falls back instead of spooling into a closed window. An older supervisor without drain

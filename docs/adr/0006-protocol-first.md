@@ -19,7 +19,8 @@ One protocol, `fleet.agent.v1`, spoken over SSH stdio to a Rust agent that is sp
 connection:
 
 - **Transport:** SSH stdio, fixed argv, no listener, no PTY. SSH supplies authentication, host
-  verification and encryption.
+  verification and encryption. *Amendment (ADR-0010):* SSH stdio is the default transport adapter;
+  see ADR-0010.
 - **Framing:** `u32 length | kind | payload`; JSON-RPC control, stream-id/sequence data frames,
   1 MiB bounds.
 - **State:** node-owned. `flock` lease, generation + manifest, journal, content-addressed blobs.

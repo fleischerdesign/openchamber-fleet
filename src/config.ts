@@ -12,6 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { FleetError } from './errors.js';
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
+import { endpointFields } from './v1/transport.js';
+import type { HostTransport } from './v1/transport.js';
 
 const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
 const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
@@ -32,8 +34,7 @@ export function workspaceLabel(config: Pick<WorkspaceConfig, 'name' | 'label'>):
 
 export interface HostConfig {
   readonly alias: string;
-  readonly ssh: string;
-  readonly port: number;
+  readonly transport: HostTransport;
   readonly root: string;
   readonly tags: readonly string[];
   readonly allow?: readonly HostOperation[];
@@ -41,6 +42,27 @@ export interface HostConfig {
   readonly maxReplicas: number;
   /** Default eviction age for idle derived replicas. */
   readonly replicaIdleHours: number;
+}
+
+interface HostTargetEntry {
+  readonly ssh: string;
+  readonly port?: number;
+  readonly tags?: readonly string[];
+  readonly allow?: readonly HostOperation[];
+  readonly maxReplicas?: number;
+  readonly replicaIdleHours?: number;
+}
+
+function resolveHost(alias: string, entry: HostTargetEntry, root: string): HostConfig {
+  return {
+    alias,
+    transport: { kind: 'ssh', ssh: entry.ssh, port: entry.port ?? 22 },
+    root,
+    tags: entry.tags ?? [],
+    ...(entry.allow === undefined ? {} : { allow: entry.allow }),
+    maxReplicas: entry.maxReplicas ?? DEFAULT_MAX_REPLICAS,
+    replicaIdleHours: entry.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS,
+  };
 }
 
 export function hostAllows(host: Pick<HostConfig, 'allow'>, operation: HostOperation): boolean {
@@ -271,16 +293,7 @@ export function loadHostsOnlyConfig(directory: string = process.cwd(), options: 
   const registry = readHostRegistry(paths.hostsFile, false);
   const hosts: Record<string, HostConfig> = {};
   for (const [alias, entry] of Object.entries(registry.hosts)) {
-    hosts[alias] = {
-      alias,
-      ssh: entry.ssh,
-      port: entry.port ?? 22,
-      root: defaultRemoteRoot(alias),
-      tags: entry.tags ?? [],
-      ...(entry.allow === undefined ? {} : { allow: entry.allow }),
-      maxReplicas: entry.maxReplicas ?? DEFAULT_MAX_REPLICAS,
-      replicaIdleHours: entry.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS,
-    };
+    hosts[alias] = resolveHost(alias, entry, defaultRemoteRoot(alias));
   }
   return {
     name: 'no project',
@@ -481,9 +494,10 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
       };
       for (const [legacyAlias, legacyHost] of Object.entries(legacyConfig.hosts)) {
         const entry = registryHosts[legacyAlias];
-        const legacyPort = legacyHost.port === 22 ? undefined : legacyHost.port;
+        const legacyEndpoint = endpointFields(legacyHost.transport);
+        const legacyPort = legacyEndpoint.port === 22 ? undefined : legacyEndpoint.port;
         const merged = {
-          ssh: legacyHost.ssh,
+          ssh: legacyEndpoint.ssh,
           ...(legacyPort === undefined ? {} : { port: legacyPort }),
           ...(legacyHost.tags.length === 0 ? {} : { tags: [...legacyHost.tags] }),
           // A legacy file has no policy. Reusing an existing alias keeps the
@@ -498,7 +512,7 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
         };
         if (!entry) {
           registryHosts[legacyAlias] = merged;
-        } else if (entry.ssh !== legacyHost.ssh || (entry.port ?? 22) !== legacyHost.port) {
+        } else if (entry.ssh !== legacyEndpoint.ssh || (entry.port ?? 22) !== legacyEndpoint.port) {
           if (!options.force) {
             throw new FleetError('config-invalid', `legacy host ${JSON.stringify(legacyAlias)} conflicts with the shared registry`, {
               file: paths.hostsFile,
@@ -684,16 +698,7 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
         // appended so two clones cannot claim the same tree.
         ? `${configuredRoot.replace(/\/+$/, '')}/${workspaceName}`
         : configuredRoot;
-    hosts[alias] = {
-      alias,
-      ssh: entry.ssh,
-      port: entry.port ?? 22,
-      root,
-      tags: entry.tags ?? [],
-      ...(entry.allow === undefined ? {} : { allow: entry.allow }),
-      maxReplicas: entry.maxReplicas ?? DEFAULT_MAX_REPLICAS,
-      replicaIdleHours: entry.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS,
-    };
+    hosts[alias] = resolveHost(alias, entry, root);
   }
 
   return {
@@ -760,16 +765,14 @@ function loadLegacyConfig(file: string, options: LoadConfigOptions = {}, allowCo
     const replicaIdleHours = entry.replicaIdleHours === undefined
       ? registered?.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS
       : requireReplicaIdleHours(entry.replicaIdleHours, `hosts.${alias}.replicaIdleHours`);
-    hosts[alias] = {
-      alias,
+    hosts[alias] = resolveHost(alias, {
       ssh,
       port,
-      root,
       tags,
       ...(allow === undefined ? {} : { allow: [...allow] }),
       maxReplicas,
       replicaIdleHours,
-    };
+    }, root);
   }
 
   return {
@@ -961,9 +964,10 @@ function documentsFromConfig(config: WorkspaceConfig, paths: ConfigPaths, source
   const hosts: Record<string, HostRegistryEntry> = {};
   const roots: Record<string, string> = {};
   for (const [alias, host] of Object.entries(config.hosts)) {
+    const endpoint = endpointFields(host.transport);
     hosts[alias] = {
-      ssh: host.ssh,
-      ...(host.port === 22 ? {} : { port: host.port }),
+      ssh: endpoint.ssh,
+      ...(endpoint.port === 22 ? {} : { port: endpoint.port }),
       ...(host.tags.length === 0 ? {} : { tags: [...host.tags] }),
       ...(host.allow === undefined ? {} : { allow: [...host.allow] }),
       ...(host.maxReplicas === DEFAULT_MAX_REPLICAS ? {} : { maxReplicas: host.maxReplicas }),

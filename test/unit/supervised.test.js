@@ -78,7 +78,7 @@ function harness(store, directory = '/tmp/project') {
 }
 
 function config(name = 'supervised') {
-  const host = { alias: 'node', ssh: 'test@127.0.0.1', port: 22, root: '/tmp', tags: [] };
+  const host = { alias: 'node', transport: { kind: 'ssh', ssh: 'test@127.0.0.1', port: 22 }, root: '/tmp', tags: [] };
   return {
     name,
     dir: '/tmp/project',

@@ -16,6 +16,14 @@ export const TERMINAL_STATES = new Set([
     'interrupted',
     'unknown',
 ]);
+/** Serialize a resolved host for the durable job record; the JSON shape never changes. */
+export function jobHostOf(host) {
+    return { alias: host.alias, ssh: host.transport.ssh, port: host.transport.port, root: host.root };
+}
+/** Rebuild the live transport from a durable record. */
+export function transportOfJobHost(jobHost) {
+    return { kind: 'ssh', ssh: jobHost.ssh, port: jobHost.port };
+}
 export const JOB_ID = /^job-[a-f0-9]{16,64}$/;
 export const INSTANCE_ID = /^[A-Za-z0-9._-]{1,128}$/;
 export function newJobId() {

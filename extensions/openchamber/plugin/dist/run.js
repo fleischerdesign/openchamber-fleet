@@ -2,6 +2,7 @@
 import { AgentError } from './v1/errors.js';
 import { compileAgentMatcher, compileMatcherDigest, execCommand, openWorkspace, openWorkspaceReadOnly, openWorkspaceUnmanaged, pinManifest, poolStatus, syncWorkspace, } from './v1/operations.js';
 import { acquireClaim } from './v1/claim.js';
+import { endpointIdentity } from './v1/transport.js';
 import { scanWorkspace } from './v1/workspace.js';
 import { compileMatcherAst } from './v1/matcher.js';
 const defaultOperations = {
@@ -68,7 +69,7 @@ export async function syncForRun(client, config, host, options, operations = def
                 workspaceId: config.name,
                 source: config.dir,
                 root: host.root,
-                hostIdentity: `${host.ssh}:${host.port}`,
+                hostIdentity: endpointIdentity(host.transport),
                 excludes,
                 mode,
                 ...(claim === undefined ? {} : { claim }),

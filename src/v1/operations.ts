@@ -11,12 +11,11 @@ import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import type { CompiledMatcher, MatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
 import type { Entry, SourceReport } from './workspace.js';
-import { spawnTransport, sshTransport } from './transport.js';
-import type { AgentTransport } from './transport.js';
+import { openTransport, spawnTransport } from './transport.js';
+import type { AgentTransport, HostTransport } from './transport.js';
 
 export interface Host {
-  readonly ssh: string;
-  readonly port: number;
+  readonly transport: HostTransport;
   readonly root: string;
 }
 
@@ -45,12 +44,19 @@ const REQUIRED_CAPABILITIES = [
   'transfer@1',
 ] as const;
 
-export async function connectSsh(host: Host, options: ConnectOptions = {}): Promise<AgentClient> {
+export async function connectHost(host: Host, options: ConnectOptions = {}): Promise<AgentClient> {
   return AgentClient.connect(
-    sshTransport(host, options.agentPath ?? 'fleet-agent', options.env, options.sshPath),
+    openTransport(host.transport, {
+      agentPath: options.agentPath ?? 'fleet-agent',
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
+    }),
     { capabilities: [...REQUIRED_CAPABILITIES] },
   );
 }
+
+/** The SSH adapter kept as a public alias; the seam itself is `connectHost`. */
+export const connectSsh = connectHost;
 
 /** Test/in-process transport: run the agent binary directly. */
 export function connectProcess(command: string, args: readonly string[] = ['stdio']): Promise<AgentClient> {
@@ -425,7 +431,7 @@ export interface SyncOptions {
   readonly unmanaged?: boolean;
   /** Token returned by a plan; an apply refuses to use a different desired state. */
   readonly planToken?: string;
-  /** SSH target plus port; binds an approval to the machine. */
+  /** Endpoint identity (`ssh:port`); binds a plan token to the machine, never to the alias. */
   readonly hostIdentity?: string;
   /** Pool policy for a self-owned claim; a supplied claim already carries one. */
   readonly maxReplicas?: number;

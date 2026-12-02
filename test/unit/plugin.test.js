@@ -341,7 +341,7 @@ test('background exec and job outputs match their declared schemas', async () =>
       env: {},
       shell: 'bash',
     };
-    const host = { alias: 'node', ssh: 'test@127.0.0.1', port: 1, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
+    const host = { alias: 'node', transport: { kind: 'ssh', ssh: 'test@127.0.0.1', port: 1 }, root: '/replica', tags: [], maxReplicas: 4, replicaIdleHours: 168 };
     const sync = {
       changes: 1,
       generation: 2,
