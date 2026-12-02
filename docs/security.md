@@ -4,30 +4,35 @@
 
 ```
 controller (session host)                     node
-┌──────────────────────────┐   SSH stdio    ┌──────────────────────────┐
+┌──────────────────────────┐   transport    ┌──────────────────────────┐
 │ canonical tree, secrets  │ ─────────────▶ │ replica, executed commands│
 └──────────────────────────┘ ◀───────────── └──────────────────────────┘
 ```
 
 The node is **semi-trusted**: it receives a copy of the workspace and every command you run there.
-Anything in the tree — including `.env` files and fixtures — is readable by the SSH user on the
-node. There is no inbound listener and no agent credential store; SSH is the only door.
+Anything in the tree — including `.env` files and fixtures — is readable by the SSH user (or the
+connector user) on the node. The agent has no inbound listener and no credential store; SSH's sshd,
+or the optional iroh `fleet-connector`, is the door.
 
-**Arbitrary execution is the real capability.** The agent runs commands as the SSH user, so it can
+**Arbitrary execution is the real capability.** The agent runs commands as its Unix user, so it can
 already read that user's browser profiles, display session and devices. Capability grants added
 later (screen, input, browser) are **audit and accident prevention**, not a sandbox. A real sandbox
 would need a separate identity and a broker; v1 does not pretend to have one.
 
 ## Transport and handshake
 
-- Public-key SSH only; `BatchMode=yes`; host keys verified with `StrictHostKeyChecking=yes`.
+- SSH: public-key only; `BatchMode=yes`; host keys verified with `StrictHostKeyChecking=yes`.
+- iroh: TLS 1.3 with mutual raw public keys; the controller pins the node endpoint ID, the node
+  allowlists controller endpoint IDs, the default is deny, and there is no shared secret or
+  trust-on-first-use.
 - No PTY; protocol bytes on stdout, logs on stderr.
-- The remote command is a fixed argv: `ssh … host <agent-path> stdio`. The agent path is validated
-  against a safe character set before it becomes part of the SSH command.
+- The remote command is a fixed argv: `ssh … host <agent-path> stdio` for SSH, and `fleet-agent
+  stdio` for the connector. The SSH agent path is validated against a safe character set before it
+  becomes part of the command.
 - The handshake reports protocol, agent version, installation id and capabilities; a required
   capability the agent lacks aborts the session. A capability is advertised only after its handler
-  exists. Read-only planning negotiates `workspace.preview`; protocol 1.1 is required, so a 1.0
-  agent is refused at the handshake instead of failing after a journal exists.
+  exists. Read-only planning negotiates `workspace.preview`; protocol 1.3 is required, so any
+  other version is refused at the handshake instead of failing after a journal exists.
 
 ## Files and paths
 
@@ -92,15 +97,15 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   advertised for new jobs, so the plugin falls back instead of spooling into a closed window. An older supervisor without drain
   support is reported as `restart required` instead of pretending a safe handover. A supervisor
   crash, an OpenChamber service stop or a machine reboot is reported as `interrupted`. The remote
-  agent kills its process group when the SSH session closes, so the interruption does not leave an
-  orphan. A detached job does not survive a machine reboot.
+  agent kills its process group when the transport session closes, so the interruption does not
+  leave an orphan. A detached job does not survive a machine reboot.
 
 ## What is not protected
 
 - A malicious node can lie about what it ran and what it produced. SHA-256 proves byte identity,
   not honest computation.
-- The canonical tree crosses the wire under SSH's transport encryption only; it is not encrypted at
-  rest on the node.
+- The canonical tree crosses the wire under the transport's encryption only (SSH or iroh TLS 1.3);
+  it is not encrypted at rest on the node.
 - Commands run with the remote user's full privileges. Use a dedicated user if that matters.
 - Secrets inside the workspace are replicated. Exclude them or keep them out of the tree.
 - OpenCode permissions are policy checks, not a sandbox. `fleet_exec` evaluates a host/cwd/env-key
@@ -129,6 +134,7 @@ would need a separate identity and a broker; v1 does not pretend to have one.
 
 ## Reporting
 
-No remote runtime service, no listener, no credential store. A vulnerability is a way to execute
-something the caller did not ask for, read outside the workspace, escape the root guard or exhaust
-the agent. Report privately to the maintainer.
+The agent is a stdio process with no listener and no credential store; the optional iroh connector
+is a node service, and its trust boundary is in [connector.md](connector.md). A vulnerability is a
+way to execute something the caller did not ask for, read outside the workspace, escape the root
+guard or exhaust the agent. Report privately to the maintainer.

@@ -79,16 +79,74 @@ jobs:
           path: dist/fleet-agent-${{ matrix.target }}
           if-no-files-found: error
 
+  transport:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cross: false
+            bins: "fleet-connector fleet-iroh"
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cross: true
+            bins: "fleet-connector fleet-iroh"
+          - target: aarch64-apple-darwin
+            os: macos-14
+            cross: false
+            bins: "fleet-iroh"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build agent for the transport tests
+        if: matrix.os == 'ubuntu-22.04' && matrix.cross == false
+        run: cargo build --locked --manifest-path agent/Cargo.toml
+      - name: Transport tests
+        if: matrix.os == 'ubuntu-22.04' && matrix.cross == false
+        run: cargo test --locked --manifest-path transport/Cargo.toml
+        env:
+          FLEET_AGENT_BIN: ${{ github.workspace }}/agent/target/debug/fleet-agent
+      - name: Build with cargo
+        if: matrix.cross == false
+        run: |
+          for bin in ${{ matrix.bins }}; do
+            cargo build --release --locked --manifest-path transport/Cargo.toml \
+              --target ${{ matrix.target }} --bin "$bin"
+          done
+      - name: Build with cross
+        if: matrix.cross == true
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: "--release --locked --manifest-path transport/Cargo.toml --bin fleet-connector --bin fleet-iroh"
+      - name: Stage the binaries
+        run: |
+          mkdir -p dist
+          for bin in ${{ matrix.bins }}; do
+            cp "transport/target/${{ matrix.target }}/release/$bin" "dist/$bin-${{ matrix.target }}"
+            chmod +x "dist/$bin-${{ matrix.target }}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-transport-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
   nix:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v32
-      - name: Build the Nix controller package
-        run: nix build .#controller --print-build-logs
+      - name: Build the Nix packages
+        run: nix build .#controller .#fleet-agent .#fleet-transport .#fleet-connector .#fleet-iroh --print-build-logs
 
   release:
-    needs: [extension, agent, nix]
+    needs: [extension, agent, transport, nix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

@@ -22,7 +22,8 @@ fleet download <remote-path> --host <alias> --dest <local-path> [--replica N] [-
 fleet gc --host <alias> [--apply] [--min-age <duration>] [--json]
 ```
 
-Every command opens one SSH session, performs one operation and closes it. `FLEET_AGENT_PATH`
+Every command opens one transport session (SSH by default, iroh for an iroh host), performs one
+operation and closes it. `FLEET_AGENT_PATH`
 overrides the agent binary name. Every command accepts `--config-dir <dir>`; the default is
 `$XDG_CONFIG_HOME/openchamber-fleet`.
 
@@ -198,7 +199,7 @@ failing status.
 | 1 | the remote command failed (its own exit code is preserved when it fits 1–125) |
 | 2 | usage error |
 | 3 | configuration error |
-| 4 | transport or protocol error (SSH, handshake, host key, capability) |
+| 4 | transport or protocol error (SSH, iroh, handshake, host key, capability) |
 | 5 | lease busy or recovery required |
 | 6 | replica state: generation mismatch, plan mismatch, blob, recovery, `STATE_TOO_OLD`, `STATE_TOO_NEW`, internal agent error; also `fleet run --sync plan` when changes are pending |
 

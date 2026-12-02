@@ -4,7 +4,7 @@ Fleet keeps machine definitions and project settings separate:
 
 ```text
 $XDG_CONFIG_HOME/openchamber-fleet/
-  hosts.json                 # machines: SSH targets and tags, shared by projects
+  hosts.json                 # machines: SSH or iroh targets and tags, shared by projects
   workspaces/<project-id>.json   # project requirements, roots and excludes
   defaults.json              # optional: project used by projectless chats
 ```
@@ -55,7 +55,7 @@ eviction age; a caller may override it per claim (`idleMs`). Eviction is opportu
 time, never a background timer: idle counts from the last recorded claim or release, held replicas
 and replica 0 are skipped, and an evicted replica tree (including untracked files) is removed. If
 the agent is killed before it records a release, the claim time remains the last record, so the
-replica can become eligible sooner than a full idle period after the job ended; a dropped SSH
+replica can become eligible sooner than a full idle period after the job ended; a dropped transport
 connection ends in EOF and records the release normally. Replicas above a lowered cap are evicted
 by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a later
 sweep. Reusing an existing registry

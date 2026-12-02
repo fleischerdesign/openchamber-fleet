@@ -1,6 +1,6 @@
 # ADR-0011: iroh transport
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 
@@ -56,7 +56,7 @@ The ALPN is `openchamber-fleet/agent-stdio/1`.
 The connector MUST close the agent's stdin first and MUST NOT signal first: the agent has no signal
 handler and exec jobs run in their own process group, so a signal-first teardown leaks work. When
 the controller→node direction ends, the connector closes stdin and then escalates a bounded grace →
-SIGTERM → SIGKILL to the agent's process group; S1 (Rust crate) will fix the grace. The side that
+SIGTERM → SIGKILL to the agent's process group. The grace is `shutdownGraceMs` (default 5 s). The side that
 reads the last byte closes the connection; for stdout that is the helper. Helper exit status
 is the transport outcome, not the agent's exit code: `AgentTransport` has no exit-code field and the
 client reacts to EOF.
@@ -105,8 +105,9 @@ Timeouts mirror the SSH adapter:
 | Keep-alive | 15 s | one QUIC keep-alive per interval |
 | Idle | 60 s | no keep-alive response marks the session lost; a running command is not aged out |
 
-The contract fixes both vocabularies but not their mapping; S1 will settle it. `BUSY` and
-`SHUTDOWN` map by name, and a `REVOKED` close reports as `denied`.
+The mapping is fixed in `CloseCode::helper_exit` (`transport/src/lib.rs`) and
+`transport/src/client.rs`: `BUSY` and `SHUTDOWN` map by name, `DENIED` and `REVOKED` report as
+`denied`, `PROTOCOL` and `INTERNAL` as `internal`, and an unknown close code is `internal`.
 
 ### Identity, pairing, authorization
 
@@ -146,7 +147,8 @@ Config can select a custom relay URL or `direct` (`relay: "disabled"`), which di
 discovery and requires a reachable UDP address. The controller helper resolves and never publishes:
 no pkarr publish and no portmapper. `direct` therefore means neither relay nor n0 discovery.
 
-S1 will settle the connector's relay and allowlist configuration.
+The connector parses this configuration as `ConnectorConfig` version 1: strict JSON, unknown keys
+rejected, every path absolute. The NixOS module writes it to `/etc/openchamber-fleet/connector.json`.
 
 ### Configuration and durable jobs
 
@@ -176,34 +178,35 @@ S1 will settle the connector's relay and allowlist configuration.
 An entry carries `ssh`/`port` or `transport`, never both; a mixed entry is rejected. SSH entries
 keep `ssh`/`port` and serialize byte-identically, including the omitted `port` at 22. The legacy
 `fleet.json` stays SSH-only. `relay` is `"n0"`, the string `"disabled"` or a relay URL; omitting it
-means n0. `addrs` is an optional list of UDP socket addresses. S2 (controller union) will land the
-parser and validation.
+means n0. `addrs` is an optional list of UDP socket addresses. The controller implements the union and its
+validation.
 
 A durable `JobHost` keeps its SSH shape byte-identically and gains
 `{alias, root, transport:{kind:'iroh', …}}` with no `ssh` or `port`. Old readers reject the iroh
-shape structurally, so a 0.14 supervisor never runs an iroh job over SSH. S2 will land the union
-and its validators.
+shape structurally, so a 0.14 supervisor never runs an iroh job over SSH. The supervisor implements
+the union and its validators.
 
 `StartRequest` carries `helperPath` and `keyPath` for iroh, and no `agentPath`, `sshPath` or
 `sshEnv`; SSH keeps today's fields. The helper and key paths travel in the request because the
-supervisor's environment is an explicit allowlist. S2 will land this shape.
+supervisor's environment is an explicit allowlist. The supervisor implements this shape.
 
 Supervisor protocol moves from 2 to 3. A 0.15 plugin MUST still recognize a live protocol-2
 supervisor (known set {1,2,3}) so it can drain it and run new work runtime-bound. It MUST NOT
-grace-interrupt the older supervisor's running SSH records. Only protocol 3 accepts new work. S2
-will land the reader and the drain.
+grace-interrupt the older supervisor's running SSH records. Only protocol 3 accepts new work. The
+plugin implements the reader and the drain.
 
 ### Lifecycle, packaging, operations
 
 - The connector is a long-lived node service (systemd/NixOS module) with `restartIfChanged = false`.
   A configuration switch MUST NOT kill every session and job.
 - Release artifacts: connector for linux x86_64 and aarch64; helper for linux x86_64 and aarch64 and
-  macOS arm64. Nix packages for both. S3 (E2E/nix/release/docs) will land them.
+  macOS arm64. The repository ships them as release artifacts and as the Nix packages
+  `fleet-transport`, `fleet-connector` and `fleet-iroh`.
 - The connector runs as a dedicated user; per-user instances give controllers different Unix
   authority.
 - Rollback: a 0.14 build cannot read a protocol-3 lock and cannot clear it. After a crash-downgrade,
   the operator removes `supervisor.lock` from the state root (`$FLEET_STATE_DIR`, default
-  `~/.local/state/openchamber-fleet`) by hand. S3 will document the step.
+  `~/.local/state/openchamber-fleet`) by hand; `docs/connector.md` documents the step.
 
 ### Trust boundary and gaps versus SSH
 
@@ -217,16 +220,16 @@ will land the reader and the drain.
 - Unauthenticated work is bounded by the systemd unit's task, fd and memory limits plus the 60 s
   QUIC idle timeout. iroh/noq's `max_incoming` (default 65536) only caps connections not yet
   accepted, so it does not bound handshakes already in progress; the connector adds no second
-  pre-handshake counter. Admitted sessions are capped at 16 per peer and 64 in total. S3 owns the
-  unit.
+  pre-handshake counter. Admitted sessions are capped at 16 per peer and 64 in total. The NixOS
+  module owns the unit.
 - Payload and workspace data are protected on the wire. The node and the relay's metadata are not.
 
 ## Test evidence
 
 - S1: Rust loopback tests with relay and discovery disabled: a full 1.3 session, byte equality,
-  half-close both ways, the close-code→helper-exit table (end-to-end mapping per code is S3),
-  allowlist reload and revocation, limits, process-group cleanup after stdin EOF, and the helper's
-  own 64 KiB stderr cap with its marker.
+  half-close both ways, the close-code→helper-exit table and the helper's mapping, allowlist reload
+  and revocation, limits, process-group cleanup after stdin EOF, and the helper's own 64 KiB stderr
+  cap with its marker.
 - S1 negative: unlisted peer `DENIED` before a spawn, exhausted limit `BUSY`, second bidi stream
   `PROTOCOL`, group-writable or missing allowlist denying all, revoked session `REVOKED`.
 - S2: Node tests through a stub helper: `openTransport`, `endpointIdentity`, `endpointFields`
@@ -234,10 +237,13 @@ will land the reader and the drain.
   shapes, and a record-migration test where a 0.14 reader rejects the iroh shape structurally.
 - S2 supervision: known set {1,2,3}, drain of a live protocol-2 supervisor without
   grace-interrupting its records, and no new work below protocol 3.
-- S3: real-binary E2E over loopback: connector, helper and agent with no relay; sync and exec; a
-  64 KiB stderr flood; wrong node ID as `unreachable`; unlisted controller as `denied`; helper kill
-  leaving no agent process group.
-- S3: a relay test through a local relay (or n0 when reachable) is non-gating.
+- S3: real-binary E2E over loopback: `fleet-connector`, `fleet-iroh` and a shell agent with relay
+  disabled; one line bridged through the real binaries; SIGTERM drains the session, the connector
+  exits 0 and the helper reports `shutdown` (exit 9). The in-process suite covers the 64 KiB stderr
+  cap, a killed helper leaving no agent process group, unlisted peers, limits and revocation.
+- S3: the NixOS module check evaluates the module and pins the rendered unit, connector JSON,
+  allowlist, tmpfiles and firewall port; an invalid allowlist, relay, bind or limit fails evaluation.
+- S3: a relay test through a local relay (or n0 when reachable) is ignored by default and non-gating.
 
 ## Consequences
 
@@ -249,11 +255,10 @@ will land the reader and the drain.
 - Cold start (bind, discovery, relay) is slower than SSH with connection reuse. Measure it; a
   multi-second cold start is a revisit trigger for a persistent helper, not a reason to multiplex
   now.
-- Normative docs need an editorial amendment: SPEC §2's "the only v1 transport is SSH stdio" and
-  §1.2's "network listeners" MUST say the agent remains a process with no listener, that an adapter
-  may own a connector delivering one authenticated, encrypted, ordered byte stream per session, and
-  that SSH stdio is the reference adapter. The wire format does not change. S3 will land the
-  amendment and flip this ADR to accepted.
+- SPEC §2 and §1.2 carry the editorial amendment: the agent remains a process with no listener, an
+  adapter may own a connector delivering one authenticated, encrypted, ordered byte stream per
+  session, and SSH stdio is the reference adapter. The wire format does not change. This ADR is
+  accepted.
 
 ## Rejected alternatives
 
@@ -282,7 +287,7 @@ will land the reader and the drain.
 ## Open questions
 
 - What is the measured cold start (bind, discovery, relay) against an established SSH connection?
-- Is manual `rm supervisor.lock` after a crash-downgrade acceptable, or does 0.15 need a documented
-  downgrade tool?
+- Is the documented manual `rm supervisor.lock` after a crash-downgrade enough, or should a later
+  release ship a downgrade tool?
 - Do two plugin versions ever share one state root? If so, the lock reader needs a forward-compatible
   rule instead of a known protocol set.
