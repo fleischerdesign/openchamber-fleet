@@ -2,6 +2,9 @@
 
 ```
 tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
+tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...
+           [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
+tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]
 tug init ... --workspace-file       # opt-in legacy tug.json in the repository
 tug default [<project-dir>] [--clear] [--json]
 tug doctor [--host <alias>] [--agent-path PATH]
@@ -27,14 +30,27 @@ operation and closes it. `TUG_AGENT_PATH`
 overrides the agent binary name. Every command accepts `--config-dir <dir>`; the default is
 `$XDG_CONFIG_HOME/tug`.
 
-`tug init` writes the host registry and the project configuration there, never into the
-repository. A project without a file is `CONFIG_MISSING`; run `tug init` in the project before
-using sync, exec or a managed workspace. `tug init` is also the explicit way to add a host or
-create overrides. The host registry is reusable by every project. A project can restrict hosts
-with `requires` or an explicit `hosts` allowlist. A host's `allow` field is controller policy for
-the operations `workspace`, `scratch` and `transfer`; omitted means all and an explicit empty array
+`tug init --host <alias> --ssh <user@host>` (or `--node <hex64>`) registers the host and writes the
+project configuration under the local XDG directory, never into the repository. A project without a
+file is `CONFIG_MISSING`; run `tug init` in the project or call the `tug_init` tool before using
+sync, exec or a managed workspace. `tug init` is also the explicit way to add a host or create
+overrides. The host registry is reusable by every project. A project can restrict hosts with
+`requires` or an explicit `hosts` allowlist. A host's `allow` field is controller policy for the
+operations `workspace`, `scratch` and `transfer`; omitted means all and an explicit empty array
 denies all. Tags remain suitability, not authorization. Selecting an alias that already exists
 keeps its SSH target and its policy; `--force` replaces the target but preserves the policy.
+
+The self-init form needs no target: `tug init --host <existing-alias>` selects an alias that is
+already in the registry, and `--requires`/`--excludes`/`--from` may be used without `--host`. It
+writes only the project file, never `hosts.json`, and never adopts a replica. `--from` copies a
+previous remote URL or 32-hex project id; the source remains in place. A fresh project needs
+`--excludes` (use `--excludes ""` for an empty list); Tug never invents a default. An equivalent
+remote spelling of the current `origin` is found automatically and its settings copied. The written
+file is always `scope: "checkout"` and carries no per-host roots. A name-scoped `from` source is
+refused unless `--force` is given. A legacy `tug.json` is not migrated by the self-init path; use
+the host-registration form. An OpenChamber internal chat directory is refused; use scratch or open a
+project. The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
+`--name`, `--scope`, `--force` or directory argument.
 `--scope name` creates one shared replica identity; the default for a project initialized over an
 existing host registry is `checkout`, and a fresh project with no legacy configuration uses its
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity

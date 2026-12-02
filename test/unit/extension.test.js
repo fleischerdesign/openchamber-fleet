@@ -54,7 +54,7 @@ describe('OpenChamber extension package', () => {
       session: { get: async () => ({ location: { directory: process.cwd() } }), synthetic: async () => ({}) },
     });
     try {
-      assert.equal(tools.length, 13);
+      assert.equal(tools.length, 14);
       assert.ok(tools.some((tool) => tool.name === 'tug_exec' && tool.output));
     } finally {
       await cleanup();

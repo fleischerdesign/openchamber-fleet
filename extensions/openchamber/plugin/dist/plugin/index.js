@@ -1,7 +1,7 @@
 /** Official OpenCode V2 plugin surface over tug.agent.v1. */
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { hostAllows, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
+import { hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import { parseDurationMs } from '../duration.js';
 import { agentPathOverride, migrateControllerState } from '../migrate.js';
 import { TugError, friendlyErrorMessage } from '../errors.js';
@@ -12,7 +12,7 @@ import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../protocol/errors.js';
-import { transferSourceIdentity, transferTargetIdentity, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
+import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
@@ -126,7 +126,7 @@ async function workspaceOfTarget(ctx, context, target) {
     }
     catch (error) {
         if (error instanceof AgentError && error.code === 'CONFIG_MISSING' && target === undefined) {
-            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Run `tug init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
+            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Run `tug init` or call `tug_init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
         }
         throw error;
     }
@@ -505,6 +505,97 @@ export default {
                 },
             });
             tools.add({
+                name: 'tug_init',
+                description: 'Create the local project configuration for this session directory from the existing shared host registry. It never writes into the repository, never changes the host registry and never adopts another checkout. It also recovers settings from an equivalent remote spelling or from a previous remote URL / 32-hex project id. A fresh project must name its excludes explicitly.',
+                options: { codemode: false },
+                input: schema({
+                    requires: stringArray,
+                    hosts: stringArray,
+                    excludes: stringArray,
+                    from: string,
+                }),
+                output: output({
+                    workspace: string,
+                    label: string,
+                    workspaceId: string,
+                    projectId: string,
+                    created: boolean,
+                    projectFile: string,
+                    source: string,
+                    followsRegistry: boolean,
+                    hosts: stringArray,
+                    requires: stringArray,
+                    excludes: stringArray,
+                    nextStep: string,
+                }, ['workspace', 'label', 'workspaceId', 'projectId', 'created', 'projectFile', 'source', 'followsRegistry', 'hosts', 'requires', 'excludes', 'nextStep']),
+                async execute(input, context) {
+                    const directory = await sessionDirectoryOf(ctx, context);
+                    const strings = (value, name) => {
+                        if (value === undefined)
+                            return undefined;
+                        if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || entry.length === 0)) {
+                            throw new AgentError('INVALID_REQUEST', `${name} must be an array of non-empty strings`);
+                        }
+                        return value.map(String);
+                    };
+                    const requires = strings(input.requires, 'requires');
+                    const hosts = strings(input.hosts, 'hosts');
+                    const excludes = strings(input.excludes, 'excludes');
+                    let from;
+                    if (input.from !== undefined) {
+                        if (typeof input.from !== 'string' || input.from.length === 0) {
+                            throw new AgentError('INVALID_REQUEST', 'from must be a previous remote URL or a 32-hex project id');
+                        }
+                        from = input.from;
+                    }
+                    try {
+                        const result = await createProjectFromRegistry(directory, {
+                            ...(requires === undefined ? {} : { requires }),
+                            ...(hosts === undefined ? {} : { hosts }),
+                            ...(excludes === undefined ? {} : { excludes }),
+                            ...(from === undefined ? {} : { from }),
+                            authorize: async (descriptor) => {
+                                const text = JSON.stringify(descriptor);
+                                await assertPermission(ctx, context, 'tug.init', [text], {
+                                    projectId: descriptor.projectId,
+                                    workspaceRoot: descriptor.workspaceRoot,
+                                    projectFile: descriptor.projectFile,
+                                    source: descriptor.source,
+                                    ...(descriptor.sourceId === undefined ? {} : { sourceId: descriptor.sourceId }),
+                                    scope: descriptor.scope,
+                                    followsRegistry: descriptor.followsRegistry,
+                                    hosts: descriptor.hosts.map((entry) => entry.alias),
+                                    requires: descriptor.requires,
+                                    excludes: descriptor.excludes,
+                                    envKeys: descriptor.envKeys,
+                                    rootBase: descriptor.rootBase,
+                                }, [text]);
+                            },
+                        });
+                        const config = result.config;
+                        return jsonResult({
+                            workspace: workspaceLabel(config),
+                            label: workspaceLabel(config),
+                            workspaceId: config.name,
+                            projectId: result.projectId,
+                            created: result.created,
+                            projectFile: result.projectFile,
+                            source: result.descriptor?.source ?? 'existing',
+                            followsRegistry: result.followsRegistry,
+                            hosts: result.hosts.map((entry) => entry.alias),
+                            requires: [...result.requires],
+                            excludes: [...config.excludes],
+                            nextStep: result.created
+                                ? 'Review the project configuration, then run tug_sync with mode=plan.'
+                                : 'The project already exists; run tug_sync with mode=plan.',
+                        }, { projectId: result.projectId, projectFile: result.projectFile, created: result.created });
+                    }
+                    catch (error) {
+                        throw configErrorOf(error);
+                    }
+                },
+            });
+            tools.add({
                 name: 'tug_sync',
                 description: 'Plan or apply workspace replication to a configured Tug host. Use mode=plan before apply when changes need review. grantOwnership consents to the foreign paths the plan lists.',
                 options: { codemode: false },
@@ -593,20 +684,71 @@ export default {
                         }, [descriptor]);
                     }
                     const progress = progressReporter(context);
-                    const result = await withClient(host, context, (client) => syncWorkspace(client, {
-                        workspaceId: config.name,
-                        source: config.dir,
-                        root: host.root,
-                        hostIdentity: endpointIdentity(host.transport),
-                        excludes,
-                        mode,
-                        owner: ownerOf(context),
-                        ...hostPolicy(host),
-                        ...(typeof input.planToken === 'string' ? { planToken: input.planToken } : {}),
-                        ...(input.grantOwnership === true ? { grantOwnership: true } : {}),
-                        signal: context?.signal,
-                        onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-                    }), { closeOnAbort: false });
+                    const requestedPlanToken = typeof input.planToken === 'string' ? input.planToken : undefined;
+                    const result = await withClient(host, context, async (client) => {
+                        let approvedPlanToken = requestedPlanToken;
+                        if (mode === 'apply' && input.grantOwnership === true) {
+                            // A grant is its own consent. Preview first so the approval binds the exact matcher,
+                            // ownership digest and sample paths, and reuse the preview token for the apply.
+                            const preview = await syncWorkspace(client, {
+                                workspaceId: config.name,
+                                source: config.dir,
+                                root: host.root,
+                                hostIdentity: endpointIdentity(host.transport),
+                                excludes,
+                                mode: 'plan',
+                                owner: ownerOf(context),
+                                ...hostPolicy(host),
+                                signal: context?.signal,
+                                onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+                            });
+                            if (requestedPlanToken !== undefined
+                                && preview.planToken !== undefined
+                                && requestedPlanToken !== preview.planToken) {
+                                throw new AgentError('PLAN_STALE', 'the local source, policy or ownership set changed since it was approved; plan again');
+                            }
+                            const matcherDigest = await compileMatcherDigest(client, excludes);
+                            const samplePaths = preview.foreign.slice(0, 20).map((entry) => entry.path);
+                            const descriptor = JSON.stringify({
+                                workspaceId: config.name,
+                                host: host.alias,
+                                ...endpointFields(host.transport),
+                                endpointIdentity: endpointIdentity(host.transport),
+                                root: host.root,
+                                ...(preview.replicaId === undefined ? {} : { replicaId: preview.replicaId }),
+                                matcherDigest,
+                                ...(preview.foreignDigest === undefined ? {} : { foreignDigest: preview.foreignDigest }),
+                                foreign: preview.foreign.length,
+                                paths: samplePaths,
+                                planToken: preview.planToken ?? null,
+                            });
+                            await assertPermission(ctx, context, 'tug.own', [descriptor], {
+                                workspace: workspaceLabel(config),
+                                host: host.alias,
+                                ...(preview.replicaId === undefined ? {} : { replicaId: preview.replicaId }),
+                                matcherDigest,
+                                foreignDigest: preview.foreignDigest ?? null,
+                                foreign: preview.foreign.length,
+                                paths: samplePaths,
+                                planToken: preview.planToken ?? null,
+                            }, [descriptor]);
+                            approvedPlanToken = preview.planToken ?? requestedPlanToken;
+                        }
+                        return syncWorkspace(client, {
+                            workspaceId: config.name,
+                            source: config.dir,
+                            root: host.root,
+                            hostIdentity: endpointIdentity(host.transport),
+                            excludes,
+                            mode,
+                            owner: ownerOf(context),
+                            ...hostPolicy(host),
+                            ...(approvedPlanToken === undefined ? {} : { planToken: approvedPlanToken }),
+                            ...(input.grantOwnership === true ? { grantOwnership: true } : {}),
+                            signal: context?.signal,
+                            onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+                        });
+                    }, { closeOnAbort: false });
                     return jsonResult(syncOutput(config, host, mode, result), { host: host.alias, mode, planDigest: result.planDigest });
                 },
             });

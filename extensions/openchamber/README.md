@@ -34,9 +34,10 @@ $XDG_CONFIG_HOME/tug/
   workspaces/<project-id>.json
 ```
 
-Use `tug init --host workstation --ssh philipp@10.10.100.20` or edit both documents in the
-extension panel. Nothing is written to the repository. The panel refuses a stale save and a host
-removal that another project still selects. The panel is the configuration and observability surface;
+Use `tug init --host workstation --ssh philipp@10.10.100.20`, `tug init --host workstation`
+(an existing alias) or edit both documents in the extension panel. `tug_init` can create the
+project file from the existing registry without a new target. Nothing is written to the
+repository. The panel refuses a stale save and a host removal that another project still selects. The panel is the configuration and observability surface;
 the agent runs work through the tools. `tug_run` synchronizes first when needed, so there is no
 user-facing sync toggle. A chat without a project uses OpenChamber's internal chat-data directory; the
 status section then uses the configured default workspace (`tug default <project-dir>`) and names it,
@@ -45,6 +46,8 @@ legacy `tug.json` is not required.
 
 ## Agent workflow
 
+- `tug_init` creates the missing project file from the existing host registry; it never writes the
+  repository or registry and never adopts a replica.
 - `tug_run` is the normal execution tool: it synchronizes, runs, and returns a compact result.
 - `tug_hosts` lists aliases and tags; `tug_run` accepts `host: "auto"` with tags.
 - `tug_jobs` lists the session's background jobs; `tug_job_status` and `tug_job_cancel` inspect
@@ -79,8 +82,10 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
 
 ## Security
 
+- `tug_init` asks `tug.init` before writing the project file; a denial leaves no file.
 - `tug_exec` evaluates OpenCode `shell` permissions for the exact remote argv.
-- `tug_sync` apply and `tug_recover` use dedicated `tug.sync` / `tug.recover` actions.
+- `tug_sync` apply, the `tug.own` ownership grant and `tug_recover` use dedicated actions. A
+  strict user can allow `tug.sync` but deny `tug.own`.
 - `tug_fetch` evaluates `edit` and, outside the project, `external_directory`.
 - Status and sync planning are read-only.
 - A configured SSH host is a trust declaration; permissions are not a remote sandbox.

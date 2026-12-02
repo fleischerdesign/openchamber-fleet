@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { mayAccessSession, sessionAccessCache } from '../../dist/plugin/session-access.js';
+import { mayAccessSession, sessionAccessCache, sessionParentId } from '../../dist/plugin/session-access.js';
 
 function context(tree) {
   const calls = [];
@@ -11,7 +11,9 @@ function context(tree) {
         get: async ({ sessionID }) => {
           calls.push(sessionID);
           if (!(sessionID in tree)) throw new Error(`unknown session ${sessionID}`);
-          return { parentID: tree[sessionID] };
+          const value = tree[sessionID];
+          if (value !== null && typeof value === 'object') return value;
+          return { parentID: value };
         },
       },
     },
@@ -29,6 +31,54 @@ describe('session job access', () => {
     const { ctx } = context({ ses_child: 'ses_parent', ses_parent: 'ses_root', ses_root: null });
     assert.equal(await mayAccessSession(ctx, 'ses_parent', 'ses_child'), true);
     assert.equal(await mayAccessSession(ctx, 'ses_root', 'ses_child'), true);
+  });
+
+  test('OpenChamber ownWork metadata grants ancestor access without a parentID', async () => {
+    for (const kind of ['operator-child', 'workflow-agent']) {
+      const { ctx } = context({
+        ses_child: { parentID: null, metadata: { openchamber: { kind, parentID: 'ses_lead' } } },
+        ses_lead: { parentID: null },
+      });
+      assert.equal(await mayAccessSession(ctx, 'ses_lead', 'ses_child'), true, kind);
+    }
+    assert.equal(sessionParentId({
+      parentID: null,
+      metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_lead' } },
+    }), 'ses_lead');
+  });
+
+  test('another kind, malformed metadata or a missing metadata parent denies', async () => {
+    for (const metadata of [
+      { openchamber: { kind: 'child', parentID: 'ses_lead' } },
+      { openchamber: { kind: 'operator-child' } },
+      { openchamber: { kind: 'workflow-agent', parentID: 42 } },
+      { openchamber: 'ses_lead' },
+      'ses_lead',
+    ]) {
+      const { ctx } = context({
+        ses_child: { parentID: null, metadata },
+        ses_lead: { parentID: null },
+      });
+      assert.equal(await mayAccessSession(ctx, 'ses_lead', 'ses_child'), false, JSON.stringify(metadata));
+    }
+    assert.equal(sessionParentId(undefined), undefined);
+  });
+
+  test('parentID takes precedence over OpenChamber metadata', async () => {
+    const { ctx } = context({
+      ses_child: {
+        parentID: 'ses_direct',
+        metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_other' } },
+      },
+      ses_direct: { parentID: null },
+      ses_other: { parentID: null },
+    });
+    assert.equal(await mayAccessSession(ctx, 'ses_direct', 'ses_child'), true);
+    assert.equal(await mayAccessSession(ctx, 'ses_other', 'ses_child'), false);
+    assert.equal(sessionParentId({
+      parentID: 'ses_direct',
+      metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_other' } },
+    }), 'ses_direct');
   });
 
   test('a sibling, a child and an unrelated session are denied', async () => {

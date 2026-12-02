@@ -229,8 +229,10 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    `known` skips entries and plans/commits from the store, and `entries` streams the manifest.
    `sync.plan` returns `foreign`, `ownershipRequired` and `foreignDigest`. An apply without a grant
    stops with `OWNERSHIP_REQUIRED` and the list; `grantOwnership` sends the digest that the plan
-   showed. `sync.commit` returns the actual manifest digest, which updates the claim, plus
-   `sweepSkipped`.
+   showed. On the plugin path the tool previews the plan first and asks the separate `tug.own`
+   permission with that digest, count and sample paths; the apply reuses the preview token, so the
+   grant is bound to what the user approved. `sync.commit` returns the actual manifest digest,
+   which updates the claim, plus `sweepSkipped`.
 5. **Exec.** `exec.start` sends the same `claimId`, `expectedManifestDigest` and generation. If the
    claim is not yet marked synced and the expected manifest differs, the controller calls
    `ensureReplica`: `known` plans/commits from the store, `noop` does nothing, and `entries` is

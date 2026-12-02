@@ -116,8 +116,10 @@ tug init --host edge --node 0123…cdef --relay disabled --addr 203.0.113.7:4164
 tug init --host edge --node 0123…cdef --tag linux --root /srv/tug
 ```
 
-`tug init` accepts either `--ssh`/`--port` or `--node`/`--relay`/`--addr`, never both. `--addr`
-may be repeated; `--workspace-file` remains the legacy SSH-only form.
+The host-registration form of `tug init` accepts either `--ssh`/`--port` or
+`--node`/`--relay`/`--addr`, never both. `--addr` may be repeated; `--workspace-file` remains the
+legacy SSH-only form. The self-init form (`--host <existing alias>` without a target, or
+`--requires`/`--from`/`--excludes`) is described under project identity below.
 
 ## Project configuration
 
@@ -125,14 +127,14 @@ Machines belong to the host registry, not to a project. A project describes what
 its excludes and optional replica-root overrides.
 
 A project file is **required**. Without one the controller reports `CONFIG_MISSING` (the wire code
-is `CONFIG_MISSING`); run `tug init` in the project. There is no synthesized project and no
-default exclude list. The panel's editor view is the exception: it opens a default project form
-with the existing host registry so the first save can create the project file without dropping
-hosts other projects use.
+is `CONFIG_MISSING`); run `tug init` in the project or call the `tug_init` tool. There is no
+synthesized project and no default exclude list. The panel's editor view is the exception: it opens
+a default project form with the existing host registry so the first save can create the project
+file without dropping hosts other projects use.
 
-`tug init` writes `workspaces.json` and the shared host registry in the local XDG configuration
-directory. A fresh project with no legacy configuration and no existing host registry keeps the
-plain `name` scope. A project initialized over an existing host registry, or with
+`tug init` and `tug_init` write `workspaces/<project-id>.json` and never the repository. A fresh
+project with no legacy configuration and no existing host registry keeps the plain `name` scope. A
+project initialized over an existing host registry, or with
 `--scope checkout`, stores `scope: "checkout"`: the settings file is shared by clones, but each
 checkout computes its own workspace id and root. That id is
 `defaultWorkspaceName + "-" + first 10 hex characters of SHA-256(projectId + NUL + canonical root)`,
@@ -140,6 +142,12 @@ the same identity the removed derived view used, so existing state is found agai
 is the explicit opt-in to one shared replica id across checkouts. An existing explicit scope is
 preserved; a later panel save cannot silently switch it. The panel's save path creates the project
 file when it is missing.
+
+`tug init --host <existing-alias>` (without `--ssh`/`--node`), `--requires`, `--from` and
+`--excludes` are the self-init form. It selects from the existing host registry, writes no
+`hosts.json` and never adopts a replica. The `tug_init` tool exposes the same selection as
+`requires`, `hosts`, `excludes` and `from`; it has no `ssh`/`node`/`root`/`name`/`scope`/`force`/
+`directory` property.
 
 ```json
 {
@@ -192,18 +200,49 @@ Unknown keys are an error.
 
 ## Project identity
 
-The project settings file is keyed by the repository's `remote.origin.url`, so clones and worktrees
-share the same local project settings. Without a git remote, the canonical workspace path is used.
-Moving a non-git directory therefore creates a new settings identity. A checkout-scoped workspace
-id also includes the canonical checkout path, so two checkouts never share a replica by accident.
-A file written by the panel or `tug init` over an existing host registry records
-`scope: "checkout"` and keeps that guarantee. An explicit `tug init --scope name` file uses its
-`name` and remains opt-in sharing.
+The project settings file is keyed by `sha256(remote.origin.url without .git)`, so clones and
+worktrees share the same local project settings. Without a git remote, the canonical workspace path
+is used. Moving a non-git directory therefore creates a new settings identity. A checkout-scoped
+workspace id also includes the canonical checkout path, so two checkouts never share a replica by
+accident. A file written by the panel, `tug init` or `tug_init` over an existing host registry
+records `scope: "checkout"` and keeps that guarantee. An explicit `tug init --scope name` file uses
+its `name` and remains opt-in sharing.
 
 The remote URL is a grouping heuristic, not a global repository identity: SSH and HTTPS spellings of
 the same repository do not share settings, and identical relative URLs can collide. A change to
 `origin` changes the settings identity; a move with the same `origin` keeps the settings but not the
-checkout-scoped workspace id. Use `--scope name` when a team intentionally wants one identity across checkouts.
+checkout-scoped workspace id.
+
+### Self-init and recovery
+
+`tug_init` (and `tug init` with an existing alias, or `--from`/`--requires`/`--excludes`) creates
+the missing project file from the local host registry. It never writes the repository, never
+changes `hosts.json` and never adopts an unmanaged replica. The sources are, in order:
+
+1. `from`: a previous remote URL or a 32-hex project id. Its settings are copied to the new project
+   id; the source is never moved or deleted. A name-scoped source is refused by the tool; the CLI
+   may copy it with `--force`.
+2. An equivalent spelling of the current `remote.origin.url`: `https://H/P`, `https://H/P.git`,
+   `git@H:P`, `git@H:P.git`, `ssh://git@H[:22]/P` and `ssh://git@H[:22]/P.git`. Exactly one
+   existing project file is copied. More than one is refused with the ids listed.
+3. A fresh project. It is created only with an explicit `excludes` list (`[]` is allowed); Tug
+   never invents a default.
+
+The new file is always `scope: "checkout"`, named from the checkout directory, and carries no
+`roots` or `rootBase`. A copied project keeps its requirements, host filter, excludes, environment
+and shell; per-host replica roots belong to the old identity and are not inherited. The host list
+is the explicit `hosts`/`requires` selection when given, otherwise the project follows the whole
+registry. An unknown alias or tag is an error. The create is exclusive: mode `0600`, a temporary
+file linked into place, and concurrent calls produce one `created: true` and one `created: false`.
+
+The tool asks for the dedicated `tug.init` permission before writing; a denial leaves no file. An
+existing project file is returned unchanged and asks for no permission. A legacy `tug.json` is
+refused and points to the CLI migration; an OpenChamber internal chat directory is refused and
+points to scratch.
+
+Use `--scope name` when a team intentionally wants one identity across checkouts. That remains a
+human-only CLI decision, as do host registration, retargeting, `allow`/pool limits, `--adopt`,
+`--accept-root`, `tug default` and `--force`.
 
 ## Default workspace for projectless chats
 
@@ -225,7 +264,7 @@ tug default --clear                      # remove it
 
 The default is a real project directory; Tug loads that project's normal split configuration.
 It is consulted **only** for OpenChamber internal chat directories. A real project without Tug
-configuration is `CONFIG_MISSING` until `tug init`; it never borrows another project.
+configuration is `CONFIG_MISSING` until `tug init` or `tug_init`; it never borrows another project.
 `tug_hosts` and `tug_jobs` also work in a projectless chat without a default.
 
 `tug.json` is not part of this. It remains a legacy fallback for old checkouts and is never
@@ -364,14 +403,17 @@ any replica.
 
 `tug_sync`/`tug sync` without a grant reports `OWNERSHIP_REQUIRED` and lists the paths; it never
 deletes or overwrites them. `tug_sync` has a `grantOwnership` flag, and `tug workspaces own`
-plans, lists and then grants with `--yes`. The grant is durable per compiled matcher: later foreign
-paths under the same excludes are covered, while a different exclusion set needs a new consent. A
-policy change whose ownership set is empty needs no grant. Every 1.3 sync consults this; there is
-no plain claim or lease sync path. Excluded and mount paths are never swept, and a directory that
-still holds retained content is reported as retained instead of being scheduled for deletion. A
-delete path that changes between the plan and the commit is reported as `sweepSkipped`; an
-ownership overwrite that was replaced is a recoverable `PLAN_MISMATCH` instead of writing over the
-replacement.
+plans, lists and then grants with `--yes`. On the tool path, `grantOwnership: true` asks for
+`tug.sync` and then a separate `tug.own` approval whose descriptor carries the matcher digest,
+foreign digest, count and sample paths from a read-only plan; the apply reuses that plan token. A
+strict user can therefore allow `tug.sync` but deny `tug.own`, which blocks the grant. The grant is
+durable per compiled matcher: later foreign paths under the same excludes are covered, while a
+different exclusion set needs a new consent. A policy change whose ownership set is empty needs no
+grant. Every 1.3 sync consults this; there is no plain claim or lease sync path. Excluded and mount
+paths are never swept, and a directory that still holds retained content is reported as retained
+instead of being scheduled for deletion. A delete path that changes between the plan and the commit
+is reported as `sweepSkipped`; an ownership overwrite that was replaced is a recoverable
+`PLAN_MISMATCH` instead of writing over the replacement.
 
 ## Replica root
 

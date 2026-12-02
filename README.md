@@ -47,7 +47,7 @@ SSH stdio or tug-iroh  ───────────────────
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
    there. For an iroh host, install `tug-connector` and enable the NixOS module instead; see
    [docs/connector.md](docs/connector.md).
-4. Open the Tug panel, add the host and project, and use the ten tools from any OpenCode session.
+4. Open the Tug panel, add the host and project, and use the fourteen tools from any OpenCode session.
    Normal work uses `tug_run`: it synchronizes the workspace first when it changed, then executes.
 
 The extension bundles the controller and the OpenCode plugin. The `tug` CLI is optional. A ZIP or
@@ -62,6 +62,9 @@ npm install -g ./fleischerdesign-tug-<version>.tgz
 # in the project: writes the local host registry + project configuration,
 # never a file in the repository
 tug init --host workstation --ssh philipp@10.10.100.20
+
+# an existing registry alias can create the project without a new target
+tug init --host workstation --requires linux --excludes 'target/,node_modules/'
 
 tug run --host workstation -- cargo test --all-features
 tug run --host auto --tag linux -- cargo test --all-features
@@ -116,7 +119,7 @@ at the same generation, so a snapshot is identified by `(generation, manifestDig
 replicas are evicted opportunistically at claim time, not by a background timer; a claim racing an
 eviction rechecks identity and never takes a recreated empty tree. Foreground `never` on an adopted
 workspace verifies without a store; an unpublished filtered manifest is `SYNC_REQUIRED`. The
-agent-facing tools are `tug_run`, `tug_sync`, `tug_exec`, `tug_fetch`,
+agent-facing tools are `tug_init`, `tug_run`, `tug_sync`, `tug_exec`, `tug_fetch`,
 `tug_upload`, `tug_download`, `tug_hosts`, `tug_status`, `tug_jobs`, `tug_job_status`,
 `tug_job_cancel`, `tug_recover` and `tug_gc`.
 
@@ -142,8 +145,8 @@ The extension contributes native tool cards/tables, a project configuration pane
 Status section and the OpenCode plugin. It is a normal runtime extension: install it from Settings →
 Extensions and approve the declared service and plugin permissions. The panel edits the same local
 XDG configuration as the CLI: hosts are machine-level, projects state requirements and own
-excludes. A project file is required; run `tug init` in the project. Without one the controller
-reports `CONFIG_MISSING`. On first run the panel fills both editors from the existing host
+excludes. A project file is required; run `tug init` or call `tug_init` in the project. Without one
+the controller reports `CONFIG_MISSING`. On first run the panel fills both editors from the existing host
 registry, reports `configMissing`, and only writes the project file when the form is saved; it
 never invents a workspace. A host's `allow` field can limit it to scratch or transfers. Nothing is written to the repository. It uses only public
 OpenChamber SDK and OpenCode plugin APIs; Nix is an optional packaging path, not a runtime
@@ -152,11 +155,11 @@ requirement.
 A chat without a project uses OpenChamber's internal chat-data directory. Tug then falls back to a
 configured **default workspace** (`tug default /path/to/project`); the status section names it and
 the tools operate on that project. A real project without Tug configuration is `CONFIG_MISSING`
-until `tug init`; it never silently borrows another project. A legacy workspace file is never
-required.
+until `tug init` or `tug_init`; it never silently borrows another project. A legacy workspace file
+is never required.
 
 Without OpenChamber, install the npm package and add `@fleischerdesign/tug/plugin` to OpenCode's plugin
-list. That path provides the ten tools and the CLI, but not the OpenChamber panel or status section.
+list. That path provides the fourteen tools and the CLI, but not the OpenChamber panel or status section.
 
 `tug_run` and `tug_exec` accept `background: true`. The tool returns a `jobId`, the agent can end
 its turn, and the plugin resumes the same session through OpenCode's official `session.synthetic` API
@@ -198,11 +201,19 @@ for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.
 `supervisor.lock` from the state root by hand: 0.14 cannot read a protocol-3 lock and cannot clear
 it itself.
 
-Permissions follow OpenCode rules: `tug_run` evaluates the combined sync-and-run descriptor under
-`tug.run` and the exact command under `shell`; raw `tug_exec` uses `tug.exec` and `shell`.
-Fetch evaluates `edit` and `external_directory`; sync apply/recovery use dedicated `tug.sync` /
-`tug.recover` actions. Status, planning and recovery inspection are read-only; `adopt` is an
-explicit CLI-only apply action.
+Permissions follow OpenCode rules. The policy-driven tool actions are `tug.init`, `tug.sync`,
+`tug.own`, `tug.run`, `tug.exec`, `tug.recover`, `tug.job.cancel` and `tug.gc`; `shell`, `read`,
+`edit` and `external_directory` remain the standard host permissions. `tug_init` asks `tug.init`
+before writing the project file; an existing file asks for nothing. `tug_run` evaluates the
+combined sync-and-run descriptor under `tug.run` and the exact command under `shell`; raw
+`tug_exec` uses `tug.exec` and `shell`. Fetch evaluates `edit` and `external_directory`; sync
+apply asks `tug.sync`, and an ownership grant additionally asks `tug.own` with the plan's matcher
+digest, foreign digest, count and sample paths. A strict user can allow `tug.sync` but deny
+`tug.own`. Status, planning and recovery inspection are read-only.
+
+Human-only operations have no model-facing key: host registry add/retarget/allow/pool limits,
+`--adopt`, `--accept-root`, `tug default`, `scope: "name"` and `--force`. A trusted user can set
+`permissionDefaultMode: auto` or explicit allow rules; strict users keep the asks.
 
 Hosts can carry tags in the local host registry, for example `"tags": ["linux", "gpu"]`. The agent
 uses `tug_hosts` to inspect them and `tug_run` with `host: "auto"` plus tags to select a machine;

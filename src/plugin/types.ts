@@ -32,6 +32,8 @@ export interface SessionInfo {
   location?: { directory?: string };
   /** Set on child sessions; top-level sessions omit it or report null. */
   parentID?: string | null;
+  /** OpenChamber records `ownWork` lineage here when the OpenCode session has no `parentID`. */
+  metadata?: Record<string, unknown>;
 }
 
 export interface SyntheticInput {

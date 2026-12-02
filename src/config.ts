@@ -15,6 +15,7 @@ import { LEGACY_ROOT_BASE, LEGACY_WORKSPACE_FILE, WORKSPACE_FILE, configDirOverr
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
 import {
   endpointFields,
+  endpointIdentity,
   normalizeIrohAddr,
   normalizeIrohNodeId,
   normalizeIrohRelay,
@@ -192,6 +193,51 @@ export interface InitProjectOptions extends LoadConfigOptions {
   readonly force?: boolean;
 }
 
+export interface CreateProjectFromRegistryOptions {
+  /** Preferred capability filter; every selected host must carry every tag. */
+  readonly requires?: readonly string[];
+  /** Explicit registry aliases; omitted follows the whole registry. */
+  readonly hosts?: readonly string[];
+  /** A fresh project must name its excludes explicitly; `[]` is allowed. */
+  readonly excludes?: readonly string[];
+  /** A previous remote URL or a 32-hex project id whose settings are copied. */
+  readonly from?: string;
+  readonly configDir?: string;
+  /** CLI-only: a name-scoped source may be copied with `--force`; the tool never allows it. */
+  readonly allowNameScope?: boolean;
+  /** Called after validation and before the exclusive create. A rejection writes nothing. */
+  readonly authorize?: (descriptor: ProjectCreationDescriptor) => void | Promise<void>;
+}
+
+export interface ProjectCreationDescriptor {
+  readonly projectId: string;
+  readonly workspaceRoot: string;
+  readonly projectFile: string;
+  readonly source: 'fresh' | 'equivalent-remote' | 'from';
+  readonly sourceId?: string;
+  readonly scope: 'checkout';
+  readonly followsRegistry: boolean;
+  readonly hosts: Array<{ alias: string; endpointIdentity: string }>;
+  readonly requires: string[];
+  readonly excludes: string[];
+  /** Environment variable names only; values never enter an approval descriptor. */
+  readonly envKeys: string[];
+  readonly rootBase: null;
+}
+
+export interface CreatedProject {
+  readonly created: boolean;
+  readonly projectId: string;
+  readonly projectFile: string;
+  readonly workspaceRoot: string;
+  readonly config: WorkspaceConfig;
+  readonly project: ProjectConfigFile;
+  readonly followsRegistry: boolean;
+  readonly hosts: Array<{ alias: string; endpointIdentity: string }>;
+  readonly requires: string[];
+  readonly descriptor?: ProjectCreationDescriptor;
+}
+
 export interface SaveConfigOptions extends LoadConfigOptions {
   readonly expectedRevision?: string;
 }
@@ -363,17 +409,121 @@ function workspaceRoot(cwd: string): string {
 }
 
 function projectIdFor(root: string): string {
-  let identity = root;
+  const remote = originRemote(root);
+  if (remote) return projectIdForRemote(remote);
+  return crypto.createHash('sha256').update(root).digest('hex').slice(0, 32);
+}
+
+function projectIdForRemote(remote: string): string {
+  return hashProjectIdentity(remote.trim());
+}
+
+function hashProjectIdentity(identity: string): string {
+  return crypto.createHash('sha256').update(identity.replace(/\.git$/, '')).digest('hex').slice(0, 32);
+}
+
+function originRemote(root: string): string | undefined {
   try {
     const remote = execFileSync('git', ['-C', root, 'config', '--get', 'remote.origin.url'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (remote) identity = remote.replace(/\.git$/, '');
+    return remote.length === 0 ? undefined : remote;
   } catch {
-    // A local-only checkout has no remote; the canonical path is the identity.
+    return undefined;
   }
-  return crypto.createHash('sha256').update(identity).digest('hex').slice(0, 32);
+}
+
+interface RemoteIdentity {
+  readonly host: string;
+  readonly path: string;
+  readonly port?: number;
+}
+
+function remoteIdentity(remote: string): RemoteIdentity | undefined {
+  const trimmed = remote.trim();
+  if (trimmed.length === 0) return undefined;
+  if (trimmed.includes('://')) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return undefined;
+    }
+    // A local file remote has no host/path split that a network spelling can express.
+    if (url.protocol === 'file:') return undefined;
+    const pathname = url.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (url.hostname.length === 0 || pathname.length === 0) return undefined;
+    const port = url.port.length === 0 ? undefined : Number(url.port);
+    if (port !== undefined && !Number.isInteger(port)) return undefined;
+    return { host: url.hostname, path: pathname, ...(port === undefined ? {} : { port }) };
+  }
+  const scp = /^(?:[^@/]+@)?([^:/]+):(.+)$/.exec(trimmed);
+  if (!scp) return undefined;
+  const host = scp[1];
+  const pathname = scp[2]?.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!host || !pathname) return undefined;
+  return { host, path: pathname };
+}
+
+/** Spellings of the same repository that `projectIdFor` hashes to another id. */
+function equivalentRemotes(remote: string): string[] {
+  const parts = remoteIdentity(remote);
+  if (!parts) return [];
+  const repository = parts.path.replace(/\.git$/, '');
+  if (repository.length === 0) return [];
+  const spellings = new Set<string>();
+  spellings.add(`https://${parts.host}/${repository}`);
+  spellings.add(`https://${parts.host}/${repository}.git`);
+  spellings.add(`git@${parts.host}:${repository}`);
+  spellings.add(`git@${parts.host}:${repository}.git`);
+  const ports = new Set<number | undefined>([undefined, 22]);
+  if (parts.port !== undefined) ports.add(parts.port);
+  for (const port of ports) {
+    const suffix = port === undefined ? '' : `:${port}`;
+    spellings.add(`ssh://git@${parts.host}${suffix}/${repository}`);
+    spellings.add(`ssh://git@${parts.host}${suffix}/${repository}.git`);
+  }
+  return [...spellings];
+}
+
+function workspacesDir(configDir: string): string {
+  return path.join(configDir, 'workspaces');
+}
+
+function matchingProjectIds(configDir: string, remotes: readonly string[]): string[] {
+  const ids = new Set(remotes.map((remote) => projectIdForRemote(remote)));
+  return [...ids].filter((id) => fs.existsSync(path.join(workspacesDir(configDir), `${id}.json`)));
+}
+
+function resolveSourceProject(configDir: string, from: string): { readonly id: string; readonly file: string } {
+  const trimmed = from.trim();
+  if (trimmed.length === 0) {
+    throw new TugError('config-invalid', 'from must name a previous remote URL or a 32-hex project id');
+  }
+  if (/^[0-9a-fA-F]{32}$/.test(trimmed)) {
+    const id = trimmed.toLowerCase();
+    const file = path.join(workspacesDir(configDir), `${id}.json`);
+    if (!fs.existsSync(file)) {
+      throw new TugError('config-invalid', `unknown source project ${JSON.stringify(trimmed)}`, {
+        hint: 'pass the previous remote URL or an existing 32-hex project id',
+      });
+    }
+    return { id, file };
+  }
+  const direct = projectIdForRemote(trimmed);
+  const directFile = path.join(workspacesDir(configDir), `${direct}.json`);
+  if (fs.existsSync(directFile)) return { id: direct, file: directFile };
+  const ids = matchingProjectIds(configDir, [trimmed, ...equivalentRemotes(trimmed)]);
+  if (ids.length === 1) return { id: ids[0]!, file: path.join(workspacesDir(configDir), `${ids[0]}.json`) };
+  if (ids.length > 1) {
+    throw new TugError('config-invalid', `from ${JSON.stringify(trimmed)} matches more than one project: ${ids.join(', ')}`, {
+      hint: 'pass the exact 32-hex project id',
+    });
+  }
+  throw new TugError('config-invalid', `unknown source project ${JSON.stringify(trimmed)}`, {
+    hint: 'pass the previous remote URL or an existing 32-hex project id',
+  });
 }
 
 export function defaultWorkspaceName(cwd: string = process.cwd()): string {
@@ -396,7 +546,7 @@ export function loadConfig(cwd: string = process.cwd(), options: LoadConfigOptio
     if (legacy) return loadLegacyConfig(legacy, options);
     throw new TugError('config-missing', `no Tug project configuration at ${paths.projectFile}`, {
       file: paths.projectFile,
-      hint: 'run `tug init` in the project to create it',
+      hint: 'run `tug init` in the project or call the `tug_init` tool to create it',
     });
   }
   return loadSplitConfig(paths);
@@ -668,6 +818,212 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
   };
 }
 
+/**
+ * Create the project file for this checkout from the shared host registry, without writing into
+ * the repository or changing the registry. A missing project is recovered from an equivalent
+ * remote spelling or an explicit source, never by silently adopting another project's settings.
+ */
+export async function createProjectFromRegistry(
+  cwd: string = process.cwd(),
+  options: CreateProjectFromRegistryOptions = {},
+): Promise<CreatedProject> {
+  const loadOptions: LoadConfigOptions = options.configDir === undefined ? {} : { configDir: options.configDir };
+  const paths = configPaths(cwd, loadOptions);
+
+  if (fs.existsSync(paths.projectFile)) {
+    const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
+    const registry = readHostRegistry(paths.hostsFile, false);
+    validateProjectSelection(project, registry, paths);
+    return {
+      created: false,
+      projectId: paths.projectId,
+      projectFile: paths.projectFile,
+      workspaceRoot: paths.workspaceRoot,
+      config: loadSplitConfig(paths),
+      project,
+      followsRegistry: project.hosts === undefined,
+      hosts: selectedHostDetails(project, registry),
+      requires: [...(project.requires ?? [])],
+    };
+  }
+
+  if (isOpenChamberInternalDirectory(paths.workspaceRoot)) {
+    throw new TugError(
+      'config-invalid',
+      'an OpenChamber internal chat directory cannot be a Tug project',
+      { hint: 'use target="scratch" for scratch work, or open a project directory' },
+    );
+  }
+  const legacy = legacyWorkspacePath(paths.workspaceRoot);
+  if (legacy) {
+    throw new TugError(
+      'config-invalid',
+      `${path.basename(legacy)} is a legacy workspace file and is not migrated by tug_init`,
+      { file: legacy, hint: 'run `tug init --host <alias> --ssh <user@host>` in the project to migrate it' },
+    );
+  }
+
+  const registry = readHostRegistry(paths.hostsFile, false);
+  const name = defaultWorkspaceName(paths.workspaceRoot);
+
+  let source: ProjectCreationDescriptor['source'] = 'fresh';
+  let sourceId: string | undefined;
+  let sourceProject: ProjectConfigFile | undefined;
+  if (options.from !== undefined) {
+    const resolved = resolveSourceProject(paths.configDir, options.from);
+    source = 'from';
+    sourceId = resolved.id;
+    sourceProject = readProjectConfig(resolved.file, false, name);
+  } else {
+    const remote = originRemote(paths.workspaceRoot);
+    if (remote) {
+      const ids = matchingProjectIds(paths.configDir, [remote, ...equivalentRemotes(remote)]);
+      if (ids.length > 1) {
+        throw new TugError(
+          'config-invalid',
+          `the current remote matches more than one project: ${ids.join(', ')}`,
+          { hint: 'pass `from` with the 32-hex project id whose settings should be copied' },
+        );
+      }
+      if (ids.length === 1) {
+        source = 'equivalent-remote';
+        sourceId = ids[0];
+        sourceProject = readProjectConfig(
+          path.join(workspacesDir(paths.configDir), `${sourceId}.json`),
+          false,
+          name,
+        );
+      }
+    }
+  }
+
+  if (sourceProject?.scope === 'name' && options.allowNameScope !== true) {
+    throw new TugError(
+      'config-invalid',
+      `source project ${JSON.stringify(sourceId)} is name-scoped and cannot be copied by tug_init`,
+      { hint: 'run `tug init --from <source> --force` in the CLI to copy a name-scoped project' },
+    );
+  }
+
+  const hosts = options.hosts === undefined ? sourceProject?.hosts : [...options.hosts];
+  const requires = options.requires === undefined
+    ? [...(sourceProject?.requires ?? [])]
+    : [...options.requires];
+  const excludes = options.excludes === undefined
+    ? sourceProject === undefined ? undefined : [...sourceProject.excludes]
+    : [...options.excludes];
+  if (excludes === undefined) {
+    throw new TugError(
+      'config-invalid',
+      'tug_init needs an explicit excludes list for a new project',
+      { hint: 'pass excludes (an empty array is allowed); Tug never invents a default exclude set' },
+    );
+  }
+  // Refuse an invalid pattern before the permission question and before any file exists.
+  compileExcludes(excludes);
+
+  const draft = {
+    version: CONFIG_VERSION,
+    name,
+    scope: 'checkout',
+    ...(hosts === undefined ? {} : { hosts }),
+    ...(requires.length === 0 ? {} : { requires }),
+    excludes,
+    env: { ...(sourceProject?.env ?? {}) },
+    shell: sourceProject?.shell ?? 'bash',
+  };
+  const project = parseProjectConfig(draft, paths.projectFile, name);
+  const knownTags = new Set(
+    Object.values(registry.hosts).flatMap((entry) => entry.tags ?? []),
+  );
+  const unknownTags = (project.requires ?? []).filter((tag) => !knownTags.has(tag));
+  if (unknownTags.length > 0) {
+    throw new TugError('config-invalid', `unknown host tag(s): ${unknownTags.join(', ')}`, {
+      file: paths.hostsFile,
+      hint: 'add the tag to a registry host or remove it from requires',
+    });
+  }
+  validateProjectSelection(project, registry, paths);
+  compileExcludes(project.excludes);
+
+  const followsRegistry = project.hosts === undefined;
+  const hostDetails = selectedHostDetails(project, registry);
+  const descriptor: ProjectCreationDescriptor = {
+    projectId: paths.projectId,
+    workspaceRoot: paths.workspaceRoot,
+    projectFile: paths.projectFile,
+    source,
+    ...(sourceId === undefined ? {} : { sourceId }),
+    scope: 'checkout',
+    followsRegistry,
+    hosts: hostDetails,
+    requires: [...(project.requires ?? [])],
+    excludes: [...project.excludes],
+    envKeys: Object.keys(project.env).sort(),
+    rootBase: null,
+  };
+  if (options.authorize) await options.authorize(descriptor);
+
+  // `roots` is deliberately absent: a copied project carries requirements and excludes, not
+  // another checkout's replica roots. The exclusive create makes a concurrent second call lose.
+  const { roots: _roots, ...fileProject } = project;
+  if (!writeProjectExclusive(paths.projectFile, fileProject)) {
+    const existing = readProjectConfig(paths.projectFile, false, name);
+    return {
+      created: false,
+      projectId: paths.projectId,
+      projectFile: paths.projectFile,
+      workspaceRoot: paths.workspaceRoot,
+      config: loadSplitConfig(paths),
+      project: existing,
+      followsRegistry: existing.hosts === undefined,
+      hosts: selectedHostDetails(existing, registry),
+      requires: [...(existing.requires ?? [])],
+    };
+  }
+  return {
+    created: true,
+    projectId: paths.projectId,
+    projectFile: paths.projectFile,
+    workspaceRoot: paths.workspaceRoot,
+    config: loadSplitConfig(paths),
+    project,
+    followsRegistry,
+    hosts: hostDetails,
+    requires: [...(project.requires ?? [])],
+    descriptor,
+  };
+}
+
+function selectedHostDetails(
+  project: ProjectConfigFile,
+  registry: HostRegistry,
+): Array<{ alias: string; endpointIdentity: string }> {
+  return selectedAliases(project, registry)
+    .sort()
+    .map((alias) => {
+      const entry = registry.hosts[alias]!;
+      const transport = resolveHost(alias, entry, defaultRemoteRoot(alias)).transport;
+      return { alias, endpointIdentity: endpointIdentity(transport) };
+    });
+}
+
+function writeProjectExclusive(file: string, value: unknown): boolean {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  try {
+    fs.linkSync(temporary, file);
+    fs.chmodSync(file, 0o600);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 function configRevision(paths: ConfigPaths): string {
   const files = [paths.hostsFile, paths.projectFile];
   // While a legacy file is still the active view, its contents are part of the
@@ -880,7 +1236,7 @@ function readHostRegistry(file: string, missingEmpty: boolean): HostRegistry {
     if (missingEmpty) return emptyHostRegistry();
     throw new TugError('config-missing', `no Tug host registry at ${file}`, {
       file,
-      hint: 'run `tug init` in the project to create it',
+      hint: 'run `tug init --host <alias> --ssh <user@host>` in the project to create it',
     });
   }
   return parseHostRegistry(readJson(file), file);
@@ -891,7 +1247,7 @@ function readProjectConfig(file: string, missingEmpty: boolean, nameFallback: st
     if (missingEmpty) return defaultProjectConfig(nameFallback);
     throw new TugError('config-missing', `no Tug project configuration at ${file}`, {
       file,
-      hint: 'run `tug init` in the project to create it',
+      hint: 'run `tug init` in the project or call the `tug_init` tool to create it',
     });
   }
   return parseProjectConfig(readJson(file), file, nameFallback);
