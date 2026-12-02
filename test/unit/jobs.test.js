@@ -149,6 +149,28 @@ describe('background Fleet jobs', () => {
     await registry.cleanup();
   });
 
+  test('a parent may list and inspect its child job, a sibling may not', async () => {
+    const { ctx, storage } = harness();
+    storage.set('fleet-job:child', storedRecord({
+      key: 'job-tests\0node\0job-child',
+      jobId: 'job-2222222222222222',
+      sessionID: 'ses_child',
+      startedAt: Date.now(),
+      state: 'running',
+    }));
+    const tree = { ses_child: 'ses_lead', ses_lead: null };
+    ctx.session.get = async ({ sessionID }) => {
+      if (!Object.hasOwn(tree, sessionID)) throw new Error(`unknown session ${sessionID}`);
+      return { parentID: tree[sessionID] };
+    };
+    const registry = new FleetJobRegistry(ctx, 'fleet-agent', fakeExecutor('unused', deferred()).executor);
+    assert.deepEqual((await registry.list('ses_lead')).map((job) => job.jobId), ['job-2222222222222222']);
+    assert.equal((await registry.status('job-2222222222222222', 'ses_lead')).jobId, 'job-2222222222222222');
+    await assert.rejects(registry.status('job-2222222222222222', 'ses_sibling'), /another session/);
+    await assert.rejects(registry.cancel('job-2222222222222222', 'ses_sibling'), /another session/);
+    await registry.cleanup();
+  });
+
   test('plugin cleanup interrupts active jobs without resuming the session', async () => {
     const { ctx, notifications } = harness();
     const pending = deferred();

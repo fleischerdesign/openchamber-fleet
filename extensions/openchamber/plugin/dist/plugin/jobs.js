@@ -3,6 +3,7 @@ import { jobKey } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
 import { connectSsh, startExecCommand } from '../v1/operations.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
+import { mayAccessSession, sessionAccessCache } from './session-access.js';
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown', 'interrupted']);
 const defaultExecutor = { connect: connectSsh, start: startExecCommand };
@@ -145,8 +146,9 @@ export class FleetJobRegistry {
         for (const active of this.jobs.values()) {
             if (active.record.jobId !== jobId)
                 continue;
-            if (active.record.sessionID !== sessionID)
+            if (!(await mayAccessSession(this.ctx, sessionID, active.record.sessionID))) {
                 throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+            }
             return active.record;
         }
         if (this.ctx.storage) {
@@ -156,8 +158,9 @@ export class FleetJobRegistry {
                 for (const entry of page.entries) {
                     if (!isStoredJob(entry.value) || entry.value.jobId !== jobId)
                         continue;
-                    if (entry.value.sessionID !== sessionID)
+                    if (!(await mayAccessSession(this.ctx, sessionID, entry.value.sessionID))) {
                         throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+                    }
                     return entry.value;
                 }
                 after = page.next;
@@ -175,8 +178,6 @@ export class FleetJobRegistry {
                     if (!isStoredJob(entry.value))
                         continue;
                     const record = entry.value;
-                    if (record.sessionID !== sessionID)
-                        continue;
                     if (record.startedAt + RETENTION_MS < Date.now())
                         continue;
                     records.set(record.key, record);
@@ -184,12 +185,15 @@ export class FleetJobRegistry {
                 after = page.next;
             } while (after);
         }
-        for (const active of this.jobs.values()) {
-            if (active.record.sessionID !== sessionID)
-                continue;
+        for (const active of this.jobs.values())
             records.set(active.record.key, active.record);
+        const mayAccess = sessionAccessCache(this.ctx);
+        const visible = [];
+        for (const record of records.values()) {
+            if (await mayAccess(sessionID, record.sessionID))
+                visible.push(record);
         }
-        return [...records.values()].sort((left, right) => right.startedAt - left.startedAt).slice(0, 50);
+        return visible.sort((left, right) => right.startedAt - left.startedAt).slice(0, 50);
     }
     async cancel(jobId, sessionID) {
         const record = await this.status(jobId, sessionID);

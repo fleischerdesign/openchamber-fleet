@@ -5,6 +5,7 @@ import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
 import { DEFAULT_POLL_MS, RECONCILE_GRACE_MS, SUPERVISOR_PROTOCOL, isTerminal, jobKey, newJobId, } from '../jobs/protocol.js';
 import { AgentError } from '../v1/errors.js';
 import { isStoredJob, markNotified, notificationID, notifyJob, storageKey } from './notify.js';
+import { mayAccessSession, sessionAccessCache } from './session-access.js';
 function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -160,8 +161,9 @@ export class SupervisedJobRegistry {
         const record = this.store.readJob(jobId);
         if (!record)
             return null;
-        if (record.sessionID !== sessionID)
+        if (!(await mayAccessSession(this.ctx, sessionID, record.sessionID))) {
             throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+        }
         if (!isTerminal(record.state))
             this.watch(jobId);
         return this.stored(record);
@@ -174,17 +176,21 @@ export class SupervisedJobRegistry {
         catch {
             return [];
         }
-        return jobs
-            .filter((record) => record.sessionID === sessionID)
-            .map((record) => this.stored(record))
-            .slice(0, 50);
+        const allowed = sessionAccessCache(this.ctx);
+        const visible = [];
+        for (const record of jobs) {
+            if (await allowed(sessionID, record.sessionID))
+                visible.push(this.stored(record));
+        }
+        return visible.slice(0, 50);
     }
     async cancel(jobId, sessionID) {
         const record = this.store.readJob(jobId);
         if (!record)
             return null;
-        if (record.sessionID !== sessionID)
+        if (!(await mayAccessSession(this.ctx, sessionID, record.sessionID))) {
             throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+        }
         if (isTerminal(record.state))
             return this.stored(record);
         if (!this.present()) {

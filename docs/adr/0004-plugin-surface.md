@@ -29,6 +29,22 @@ Rules:
   full log always exists on disk.
 - No daemon, no background watcher, no panel. The plugin does nothing until a tool is called.
 
+### Session workspace (amended)
+
+A tool call resolves its workspace from the **calling session's** directory
+(`ctx.session.get(sessionID).location.directory`). A call without a session — the CLI, direct
+tests — uses the plugin location.
+
+Resolution is fail-closed. When the session cannot be read, or reports no absolute directory, the
+tool fails with `SESSION_UNRESOLVED`; it never falls back to the server directory. A fallback would
+resolve to another valid checkout, and since the plan token, the ownership grant and the permission
+check are bound to the workspace, a run on the wrong tree would look like valid evidence.
+
+There is deliberately no per-call `workspace` or `directory` parameter. It would let one approval
+act on another checkout. A lead whose children work in different worktrees sends the work to a
+child whose session lives there, or uses the CLI with an explicit cwd. Results report
+`workspaceId` alongside the label, so a caller can check which tree a run used.
+
 ## Consequences
 
 - The same functionality is scriptable without an agent (`fleet` CLI) and usable from CI.
