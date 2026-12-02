@@ -102,9 +102,11 @@ no listener, no credential store, no upgrade daemon.
   manifest, preferred replica and manifest pin through the lifecycle.
 
 No transport logic outside `v1/transport.ts`; no agent logic in the plugin. Plan tokens and
-supervisor admission bind the endpoint identity (`ssh:port`). Endpoint-bound approvals always carry
-the endpoint and never identify a machine by the alias alone; where the approval pattern includes
-the alias, it is an additional discriminator.
+supervisor admission bind the endpoint identity (`ssh:port` for SSH, `iroh:<nodeId>` for iroh).
+Endpoint-bound approvals always carry the endpoint and never identify a machine by the alias alone;
+where the approval pattern includes the alias, it is an additional discriminator. Relay URLs and
+direct UDP addresses are routing hints; they are not part of identity. An iroh session is one
+`fleet-iroh` helper process bridging one QUIC stream to the agent's stdio, with no SSH fallback.
 
 ## 5. Why not rsync/bash
 
@@ -332,10 +334,16 @@ expected manifest to `startExecCommand`, which acquires a claim (preferring the 
 materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
-the job outcome. A protocol-1 supervisor is structurally recognised but gets no new work: the
-plugin requests a cooperative drain once, runs in-process and releases the pin until the old
-supervisor exits, and never grace-interrupts its jobs. A dead protocol-1 lock is cleared and replaced
-by protocol 2.
+the job outcome. A protocol-1 or protocol-2 supervisor is structurally recognised but gets no new
+work: the plugin requests a cooperative drain once, runs in-process and releases the pin until the
+old supervisor exits, and never grace-interrupts its jobs. A dead recognised lock is cleared and
+replaced by the current protocol. Supervisor protocol 3 is the current one; the known set is
+`{1, 2, 3}`. Only protocol 3 is admitted for new work.
+
+Rollback note: a 0.14 build cannot read a protocol-3 lock, so its `readLock` returns null and its
+acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
+remove `supervisor.lock` from the state root (`$FLEET_STATE_DIR`, default
+`~/.local/state/openchamber-fleet`) by hand before 0.14 can start a supervisor.
 
 Only `REPLICA_POOL_EXHAUSTED` keeps the job queued: its request, pending entry and pin stay, and it
 retries after 1 s, 2 s, 4 s … capped at 30 s. The window ends 10 minutes after `requestedAt`, when

@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { supervisorVersionDecision } from '../../dist/jobs/health.js';
 import { supervisorAlive, supervisorHealthy, lockActive, currentBootTime } from '../../dist/jobs/health.js';
+import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';
 
 function record(overrides = {}) {
   return {
-    protocol: 2,
+    protocol: SUPERVISOR_PROTOCOL,
     version: '0.9.1',
     instance: 'instance',
     pid: 123,

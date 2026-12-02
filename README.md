@@ -162,7 +162,9 @@ The directory is `0700`, the files are `0600`. A runtime pointer in the OS temp 
 plugin find the service's state root even if `HOME` differs. `FLEET_STATE_DIR` overrides the root for
 tests and advanced setups, and `FLEET_SUPERVISOR=off` keeps jobs runtime-bound. The supervisor stays
 resident while the extension service is alive; it exits after the service heartbeat has been gone
-for 90 seconds and no job is active.
+for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.14, remove
+`supervisor.lock` from the state root by hand: 0.14 cannot read a protocol-3 lock and cannot clear
+it itself.
 
 Permissions follow OpenCode rules: `fleet_run` evaluates the combined sync-and-run descriptor under
 `fleet.run` and the exact command under `shell`; raw `fleet_exec` uses `fleet.exec` and `shell`.

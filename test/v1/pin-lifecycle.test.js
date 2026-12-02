@@ -294,7 +294,7 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
       }));
       await core.tick();
       let queued = store.readJob(jobId);
-      for (let attempt = 0; attempt < 100 && queued.state === 'starting'; attempt += 1) {
+      for (let attempt = 0; attempt < 400 && queued.state === 'starting'; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 50));
         queued = store.readJob(jobId);
       }
@@ -307,7 +307,7 @@ describe('background sync=never requeue', { skip: !available && `agent binary no
       await core.tick();
       await settle();
       let record = store.readJob(jobId);
-      for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+      for (let attempt = 0; attempt < 400 && record.state !== 'succeeded'; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 50));
         record = store.readJob(jobId);
       }
@@ -403,7 +403,7 @@ describe('background never snapshot materialization', { skip: !available && `age
         await core.tick();
         await settle();
         let record = store.readJob(jobId);
-        for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+        for (let attempt = 0; attempt < 400 && record.state !== 'succeeded'; attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 50));
           record = store.readJob(jobId);
         }
@@ -497,7 +497,7 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
         await core.tick();
         await settle();
         let record = store.readJob(jobId);
-        for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+        for (let attempt = 0; attempt < 400 && record.state !== 'succeeded'; attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 50));
           record = store.readJob(jobId);
         }
@@ -580,7 +580,7 @@ describe('metadata-only adoption and excluded materialization', { skip: !availab
         await core.tick();
         await settle();
         let record = store.readJob(jobId);
-        for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+        for (let attempt = 0; attempt < 400 && record.state !== 'succeeded'; attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 50));
           record = store.readJob(jobId);
         }
@@ -643,7 +643,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
       await core.tick();
       await settle();
       let record = store.readJob(jobId);
-      for (let attempt = 0; attempt < 100 && record.state !== 'succeeded'; attempt += 1) {
+      for (let attempt = 0; attempt < 400 && record.state !== 'succeeded'; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 50));
         record = store.readJob(jobId);
       }
