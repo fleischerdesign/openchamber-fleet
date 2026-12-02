@@ -6,6 +6,7 @@
 //! bytes with no additional framing.
 
 pub mod allowlist;
+pub mod client;
 pub mod config;
 pub mod connector;
 pub mod key;
