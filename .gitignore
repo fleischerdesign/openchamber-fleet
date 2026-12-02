@@ -3,6 +3,7 @@ dist/
 *.tsbuildinfo
 .DS_Store
 agent/target/
+transport/target/
 !extensions/openchamber/plugin/
 !extensions/openchamber/plugin/dist/
 !extensions/openchamber/plugin/dist/**
