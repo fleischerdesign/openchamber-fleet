@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
-    "openchamber-tug/plugin"
+    "@fleischerdesign/tug/plugin"
   ]
 }

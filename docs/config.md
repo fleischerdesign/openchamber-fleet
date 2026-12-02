@@ -3,7 +3,7 @@
 Tug keeps machine definitions and project settings separate:
 
 ```text
-$XDG_CONFIG_HOME/openchamber-tug/
+$XDG_CONFIG_HOME/tug/
   hosts.json                 # machines: SSH or iroh targets and tags, shared by projects
   workspaces/<project-id>.json   # project requirements, roots and excludes
   defaults.json              # optional: project used by projectless chats
@@ -109,7 +109,7 @@ entry. A host that changes between SSH and iroh is a different target and needs 
 The controller runs a per-session `tug-iroh` helper that bridges one QUIC stream to the agent's
 stdio. Resolve it from `TUG_IROH_BIN` (a relative value is resolved against the working
 directory), otherwise from `tug-iroh` on `PATH`; there is no SSH fallback. The controller key is
-`TUG_IROH_KEY`, otherwise `<TUG_STATE_DIR or ~/.local/state/openchamber-tug>/iroh.key`.
+`TUG_IROH_KEY`, otherwise `<TUG_STATE_DIR or ~/.local/state/tug>/iroh.key`.
 
 ```bash
 tug init --host edge --node 0123…cdef --relay disabled --addr 203.0.113.7:41641
@@ -237,7 +237,7 @@ A projectless chat can run without any workspace by selecting an explicit scratc
 a private remote directory per session, not a replica:
 
 ```text
-~/.cache/openchamber-tug/scratch/<session-hash>
+~/.cache/tug/scratch/<session-hash>
 ```
 
 It has no source tree and no normal sync lifecycle. On a replica-pool agent it is registered with
@@ -375,7 +375,7 @@ replacement.
 
 ## Replica root
 
-The default is `~/.cache/openchamber-tug/<project-name>`. A per-project `roots` entry overrides it
+The default is `~/.cache/tug/<project-name>`. A per-project `roots` entry overrides it
 for one host.
 
 The root must be a dedicated directory. The agent refuses `/`, system directories, the node's home

@@ -364,8 +364,8 @@ describe('iroh endpoint identity, args and paths', () => {
 
     assert.equal(irohKeyPath({ TUG_IROH_KEY: 'keys/iroh.key' }, directory), path.join(directory, 'keys/iroh.key'));
     assert.equal(irohKeyPath({ TUG_STATE_DIR: '/state/root' }), '/state/root/iroh.key');
-    assert.ok(irohKeyPath({ TUG_STATE_DIR: 'relative/state', HOME: '/home/person' }).endsWith('/.local/state/openchamber-tug/iroh.key'));
-    assert.ok(irohKeyPath({ HOME: '/home/person' }).endsWith('/.local/state/openchamber-tug/iroh.key'));
+    assert.ok(irohKeyPath({ TUG_STATE_DIR: 'relative/state', HOME: '/home/person' }).endsWith('/.local/state/tug/iroh.key'));
+    assert.ok(irohKeyPath({ HOME: '/home/person' }).endsWith('/.local/state/tug/iroh.key'));
   });
 });
 
@@ -542,7 +542,7 @@ describe('iroh durable job records', () => {
 describe('iroh endpoint-bound permission descriptors', () => {
   // sha256(JSON.stringify([])); the descriptor hashes the merged environment.
   const ENV_DIGEST = '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945';
-  const ROOT = '~/.cache/openchamber-tug/iroh-golden';
+  const ROOT = '~/.cache/tug/iroh-golden';
   const context = {
     sessionID: 'ses_iroh_descriptors',
     agent: 'build',

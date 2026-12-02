@@ -1,4 +1,4 @@
-//! iroh transport for openchamber-tug.
+//! iroh transport for tug.
 //!
 //! `tug-connector` runs on the node and turns one authenticated QUIC connection into one
 //! `tug-agent stdio` process. `tug-iroh` runs on the controller and bridges its own stdio to
@@ -13,7 +13,7 @@ pub mod key;
 pub mod trust;
 
 /// The only ALPN this transport speaks.
-pub const ALPN: &[u8] = b"openchamber-tug/agent-stdio/1";
+pub const ALPN: &[u8] = b"tug/agent-stdio/1";
 
 /// Application close codes carried by `Connection::close`.
 ///
@@ -66,6 +66,11 @@ impl CloseCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alpn_is_product_scoped() {
+        assert_eq!(ALPN, b"tug/agent-stdio/1");
+    }
 
     #[test]
     fn close_codes_and_helper_exits_are_exact() {

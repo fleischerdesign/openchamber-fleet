@@ -41,7 +41,7 @@ const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || '';
 const MAX_BODY = 1024 * 1024;
 
 if (!port || !token || !dataDir) {
-  process.stderr.write('openchamber-tug service: missing service environment\n');
+  process.stderr.write('tug service: missing service environment\n');
   process.exit(1);
 }
 
@@ -418,14 +418,14 @@ const stateRoot = configuredStateRoot();
 const version = packageVersion();
 let lastSupervisor: SupervisorState | null = null;
 const logSupervisor = (message: string): void => {
-  console.warn(`openchamber-tug supervisor: ${message}`);
+  console.warn(`tug supervisor: ${message}`);
 };
 const ensure = (): void => {
   void ensureSupervisor({ stateRoot, version, log: logSupervisor }).then((state) => {
     if (state === lastSupervisor) return;
     lastSupervisor = state;
     if (state === 'unavailable') logSupervisor('unavailable; background jobs stay bound to the OpenCode runtime');
-    else if (state !== 'disabled') console.log(`openchamber-tug supervisor: ${state}`);
+    else if (state !== 'disabled') console.log(`tug supervisor: ${state}`);
   }).catch((error: unknown) => {
     logSupervisor(error instanceof Error ? error.message : String(error));
   });

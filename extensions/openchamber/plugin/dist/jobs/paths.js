@@ -16,7 +16,7 @@ export function configuredStateRoot(env = process.env) {
     const override = stateDirOverride(env);
     if (override && path.isAbsolute(override))
         return path.resolve(override);
-    return path.join(homeOf(env), '.local', 'state', 'openchamber-tug');
+    return path.join(homeOf(env), '.local', 'state', 'tug');
 }
 function runtimeIdentity(env) {
     if (typeof process.getuid === 'function')
@@ -34,7 +34,7 @@ function safeUserName() {
 }
 /** Directory for the service heartbeat and the pointer to the state root. */
 export function runtimeStateDir(env = process.env) {
-    return path.join(os.tmpdir(), `openchamber-tug-${runtimeIdentity(env)}`);
+    return path.join(os.tmpdir(), `tug-${runtimeIdentity(env)}`);
 }
 export function runtimePointerPath(env = process.env) {
     return path.join(runtimeStateDir(env), 'state.json');

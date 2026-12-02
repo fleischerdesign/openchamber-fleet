@@ -1,5 +1,5 @@
 {
-  description = "openchamber-tug — run work on a machine that has the cores";
+  description = "tug — run work on a machine that has the cores";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -65,27 +65,27 @@
         (builtins.fromJSON (builtins.readFile ./extensions/openchamber/package.json)).version;
       mkExtension =
         pkgs:
-        pkgs.runCommand "openchamber-tug-extension-${extensionVersion}" { } ''
+        pkgs.runCommand "tug-extension-${extensionVersion}" { } ''
           mkdir -p $out
           cp -R ${./extensions/openchamber}/. $out/
         '';
       mkController =
         pkgs:
         pkgs.buildNpmPackage {
-          pname = "openchamber-tug";
+          pname = "tug";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-Up8V0E63Dl6y3oxbTyr0g4q7MemJ4+2z/y7ZqTihLJA=";
+          npmDepsHash = "sha256-+qMGBHr292l6FuyZCX4EdiXe1qTdk0h3T1zCVyNFzQg=";
           buildPhase = ''
             npm run build
           '';
           installPhase = ''
-            mkdir -p $out/lib/node_modules/openchamber-tug $out/bin
-            cp -r package.json dist bin extensions docs README.md LICENSE $out/lib/node_modules/openchamber-tug/
+            mkdir -p $out/lib/node_modules/@fleischerdesign/tug $out/bin
+            cp -r package.json dist bin extensions docs README.md LICENSE $out/lib/node_modules/@fleischerdesign/tug/
             cat > $out/bin/tug <<EOF
             #!${pkgs.runtimeShell}
             export PATH=${pkgs.openssh}/bin:${pkgs.git}/bin:\$PATH
-            exec ${pkgs.nodejs}/bin/node $out/lib/node_modules/openchamber-tug/bin/tug.js "\$@"
+            exec ${pkgs.nodejs}/bin/node $out/lib/node_modules/@fleischerdesign/tug/bin/tug.js "\$@"
             EOF
             chmod +x $out/bin/tug
           '';
@@ -110,7 +110,7 @@
         { pkgs, lib, ... }:
         {
           imports = [ ./nix/connector-module.nix ];
-          services.openchamber-tug-connector = {
+          services.tug-connector = {
             package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.tug-connector;
             agentPackage = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.tug-agent;
           };
@@ -139,11 +139,11 @@
           transport = mkTransport pkgs;
           extension = mkExtension pkgs;
           build-and-test = pkgs.buildNpmPackage {
-            pname = "openchamber-tug-checks";
+            pname = "tug-checks";
             version = packageVersion;
             src = self;
             doCheck = true;
-            npmDepsHash = "sha256-Up8V0E63Dl6y3oxbTyr0g4q7MemJ4+2z/y7ZqTihLJA=";
+            npmDepsHash = "sha256-+qMGBHr292l6FuyZCX4EdiXe1qTdk0h3T1zCVyNFzQg=";
             nativeBuildInputs = with pkgs; [
               openssh
               git
@@ -173,7 +173,7 @@
                   modules = [
                     self.nixosModules.tug-connector
                     {
-                      services.openchamber-tug-connector = {
+                      services.tug-connector = {
                         enable = true;
                       } // connector;
                       system.stateVersion = "24.11";
@@ -192,12 +192,12 @@
                 system:
                 builtins.fromJSON (
                   builtins.unsafeDiscardStringContext
-                    system.config.environment.etc."openchamber-tug/connector.json".text
+                    system.config.environment.etc."tug/connector.json".text
                 );
               inlineConfig = configOf evaluated;
               fileConfig = configOf fileEvaluated;
               keyMigration =
-                evaluated.config.services.openchamber-tug-connector._keyMigrationScript;
+                evaluated.config.services.tug-connector._keyMigrationScript;
               rendered = pkgs.writeText "connector-module-check.json" (
                 # `fromJSON` refuses strings with store-path context and this check is an evaluation
                 # smoke test, not a build of the packages, so drop the context here.
@@ -206,7 +206,7 @@
                     builtins.unsafeDiscardStringContext
                       evaluated.config.systemd.units."tug-connector.service".text;
                   config = inlineConfig;
-                  allowlist = evaluated.config.environment.etc."openchamber-tug/allowlist".text;
+                  allowlist = evaluated.config.environment.etc."tug/allowlist".text;
                   tmpfiles = evaluated.config.systemd.tmpfiles.rules;
                   firewall = evaluated.config.networking.firewall.allowedUDPPorts;
                   restartIfChanged = evaluated.config.systemd.services.tug-connector.restartIfChanged;
@@ -217,9 +217,9 @@
             in
             # A path literal must still point the connector at the stable /etc path, so a switch
             # replaces the file in place and revocation does not depend on a manual restart.
-            assert inlineConfig.allowlist == "/etc/openchamber-tug/allowlist";
-            assert fileConfig.allowlist == "/etc/openchamber-tug/allowlist";
-            assert fileEvaluated.config.environment.etc ? "openchamber-tug/allowlist";
+            assert inlineConfig.allowlist == "/etc/tug/allowlist";
+            assert fileConfig.allowlist == "/etc/tug/allowlist";
+            assert fileEvaluated.config.environment.etc ? "tug/allowlist";
             pkgs.runCommand "connector-module-check" { } ''
               mkdir -p $out old new
               printf 'key-material\n' > old/iroh.key

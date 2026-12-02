@@ -49,7 +49,7 @@ class Claim {
                 // A failed release is not a released claim. Leave it to connection close and make the
                 // cause visible without masking the operation that was already in flight.
                 const reason = error instanceof Error ? error.message : String(error);
-                console.warn(`[openchamber-tug] claim ${this.id} was not released: ${reason}`);
+                console.warn(`[tug] claim ${this.id} was not released: ${reason}`);
             }
             finally {
                 this.releasing = undefined;

@@ -44,9 +44,9 @@ describe('controller state migration', () => {
 
     assert.equal(fs.existsSync(oldConfig), false);
     assert.equal(fs.existsSync(oldState), false);
-    assert.equal(fs.readFileSync(path.join(xdg, 'openchamber-tug', 'hosts.json'), 'utf8'), '{"version":1,"hosts":{}}');
-    assert.equal(fs.readFileSync(path.join(home, '.local', 'state', 'openchamber-tug', 'iroh.key'), 'utf8'), 'key-bytes');
-    assert.equal(fs.existsSync(path.join(home, '.local', 'state', 'openchamber-tug', 'jobs', 'j.json')), true);
+    assert.equal(fs.readFileSync(path.join(xdg, 'tug', 'hosts.json'), 'utf8'), '{"version":1,"hosts":{}}');
+    assert.equal(fs.readFileSync(path.join(home, '.local', 'state', 'tug', 'iroh.key'), 'utf8'), 'key-bytes');
+    assert.equal(fs.existsSync(path.join(home, '.local', 'state', 'tug', 'jobs', 'j.json')), true);
   });
 
   test('is idempotent', () => {
@@ -56,15 +56,15 @@ describe('controller state migration', () => {
     fs.mkdirSync(path.join(home, '.local', 'state', 'openchamber-fleet'), { recursive: true });
     migrateControllerState(envFor(home, xdg));
     migrateControllerState(envFor(home, xdg));
-    assert.equal(fs.existsSync(path.join(xdg, 'openchamber-tug')), true);
-    assert.equal(fs.existsSync(path.join(home, '.local', 'state', 'openchamber-tug')), true);
+    assert.equal(fs.existsSync(path.join(xdg, 'tug')), true);
+    assert.equal(fs.existsSync(path.join(home, '.local', 'state', 'tug')), true);
   });
 
   test('refuses when both directories exist and names both paths', () => {
     const home = temp('home');
     const xdg = temp('xdg');
     const oldState = path.join(home, '.local', 'state', 'openchamber-fleet');
-    const newState = path.join(home, '.local', 'state', 'openchamber-tug');
+    const newState = path.join(home, '.local', 'state', 'tug');
     fs.mkdirSync(oldState, { recursive: true });
     fs.mkdirSync(newState, { recursive: true });
 

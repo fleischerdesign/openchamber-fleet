@@ -1,11 +1,11 @@
-# openchamber-tug
+# tug
 
 A tug moves what cannot move itself.
 
 Run an OpenCode/OpenChamber agent's work on a machine that has the cores, while the session stays
 where it is.
 
-`openchamber-tug` replicates a workspace to another machine and executes a command there — over
+`tug` replicates a workspace to another machine and executes a command there — over
 one versioned protocol, spoken to a small Rust agent through SSH stdio or an opt-in iroh connector.
 No rsync, no shell-script transport; SSH needs no listener, and the iroh connector is the only
 optional daemon.
@@ -38,11 +38,11 @@ SSH stdio or tug-iroh  ───────────────────
 
 ### OpenChamber extension (no Nix)
 
-1. Download `openchamber-tug-extension-<version>.zip` from the latest GitHub release, or clone this
+1. Download `tug-extension-<version>.zip` from the latest GitHub release, or clone this
    repository and use `extensions/openchamber`.
 2. In OpenChamber, open **Settings → Extensions** and install the ZIP or folder. Approve the local
    service (`ssh`, `git`) and the OpenCode plugin permission. The extension appears as
-   `openchamber-tug`.
+   `tug`.
 3. On the target machine, install the matching `tug-agent` release binary, or build it with
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
    there. For an iroh host, install `tug-connector` and enable the NixOS module instead; see
@@ -57,7 +57,7 @@ folder install runs from OpenChamber's writable extension catalog and needs no N
 
 ```bash
 # release tarball; or: npm ci && npm run build && npm link
-npm install -g ./openchamber-tug-<version>.tgz
+npm install -g ./fleischerdesign-tug-<version>.tgz
 
 # in the project: writes the local host registry + project configuration,
 # never a file in the repository
@@ -82,7 +82,7 @@ tug download report.json --host workstation --dest ./report.json --scratch
 there is no export/import step and no loss of replicas or identity.
 
 - **Controller directories.** `$XDG_CONFIG_HOME/openchamber-fleet` and
-  `~/.local/state/openchamber-fleet` are renamed to their `openchamber-tug` counterparts. The job
+  `~/.local/state/openchamber-fleet` are renamed to their `tug` counterparts. The job
   spool, `supervisor.json` and `iroh.key` move with them, so the controller identity is unchanged.
   If both names exist, Tug refuses to start with `MIGRATION_CONFLICT` and names both paths.
 - **Node state.** `~/.local/state/fleet-agent` becomes `~/.local/state/tug-agent`, and each
@@ -90,7 +90,7 @@ there is no export/import step and no loss of replicas or identity.
   atomically and `stat.json` caches are dropped. An open journal refuses the migration
   (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first.
 - **Connector key.** The NixOS module copies `/var/lib/openchamber-fleet-connector/iroh.key` to
-  `/var/lib/openchamber-tug-connector/iroh.key` before the first start (root, mode 0600) and leaves
+  `/var/lib/tug-connector/iroh.key` before the first start (root, mode 0600) and leaves
   the old file in place, so node identity and controller pins survive.
 - **Environment variables.** Use `TUG_*`. `FLEET_CONFIG_DIR`, `FLEET_STATE_DIR`, `FLEET_AGENT_PATH`,
   `FLEET_SSH_PATH` and `FLEET_IROH_BIN` are read for one release with a warning; test hooks are not
@@ -99,7 +99,7 @@ there is no export/import step and no loss of replicas or identity.
   `tug init --workspace-file` are named `tug.json`.
 - **Existing workspace roots** under `~/.cache/openchamber-fleet/...` keep their path; it is recorded
   in the migrated host/project configuration. Only the default for new workspaces becomes
-  `~/.cache/openchamber-tug/...`. Moving an existing root would orphan the agent state that records it.
+  `~/.cache/tug/...`. Moving an existing root would orphan the agent state that records it.
 - **Ephemeral records.** Detached `fleet-job:` records and `fleet-plan-v2:` tokens are not migrated.
   Jobs end with their session and plan tokens are short-lived, so finish or discard any open work
   before upgrading.
@@ -123,8 +123,8 @@ agent-facing tools are `tug_run`, `tug_sync`, `tug_exec`, `tug_fetch`,
 ### Nix (optional)
 
 ```bash
-nix profile install github:fleischerdesign/openchamber-tug#tug-agent
-nix profile install github:fleischerdesign/openchamber-tug#controller
+nix profile install github:fleischerdesign/tug#tug-agent
+nix profile install github:fleischerdesign/tug#controller
 ```
 
 The flake also exposes `packages.<system>.extension`, the portable package for declarative runtime
@@ -135,7 +135,7 @@ installs.
 The repository builds three artifacts from one controller core:
 
 - the `tug` CLI/library,
-- a dependency-free OpenCode V2 plugin (`openchamber-tug/plugin`),
+- a dependency-free OpenCode V2 plugin (`@fleischerdesign/tug/plugin`),
 - a complete OpenChamber extension in [`extensions/openchamber`](extensions/openchamber).
 
 The extension contributes native tool cards/tables, a project configuration panel, a read-only Work
@@ -155,7 +155,7 @@ the tools operate on that project. A real project without Tug configuration is `
 until `tug init`; it never silently borrows another project. A legacy workspace file is never
 required.
 
-Without OpenChamber, install the npm package and add `openchamber-tug/plugin` to OpenCode's plugin
+Without OpenChamber, install the npm package and add `@fleischerdesign/tug/plugin` to OpenCode's plugin
 list. That path provides the ten tools and the CLI, but not the OpenChamber panel or status section.
 
 `tug_run` and `tug_exec` accept `background: true`. The tool returns a `jobId`, the agent can end
@@ -166,7 +166,7 @@ re-notified once after a plugin restart.
 
 When the OpenChamber extension service is available, background jobs run in a **detached local
 supervisor**, not in the OpenCode plugin runtime. The service launches it with the app runtime; it
-owns the transport connection and writes atomic records under `~/.local/state/openchamber-tug`. An
+owns the transport connection and writes atomic records under `~/.local/state/tug`. An
 OpenCode runtime restart or plugin reload therefore leaves the job running, and the next plugin
 instance resumes the session when it finishes. The supervisor holds no listener and needs no new
 credential. On an OpenChamber service stop or machine reboot it is gone, and the job is reported as
@@ -181,7 +181,7 @@ evaluated before the request is written; the supervisor executes only the approv
 ### Detached job state
 
 ```
-~/.local/state/openchamber-tug/
+~/.local/state/tug/
   supervisor.json   discovery and heartbeat
   supervisor.lock   one supervisor per user
   supervisor.log    bounded operator log; no argv or environment
@@ -226,7 +226,7 @@ there is no per-run switch in the UI.
   bash wrapper. The iroh connector is the only optional node service.
 - The agent is a Rust binary; the release publishes Linux x86_64/aarch64 builds. On macOS, build it
   from source with `cargo install --path agent` (or `cargo install --git
-  https://github.com/fleischerdesign/openchamber-tug tug-agent`).
+  https://github.com/fleischerdesign/tug tug-agent`).
 - Linux is covered by the flake gate. macOS is not covered by CI; it uses Unix APIs only and needs
   a source build of the agent. Release binaries are published for Linux. Windows is unsupported.
 - SSH key authentication, host keys verified (`StrictHostKeyChecking=yes`). For iroh, both sides

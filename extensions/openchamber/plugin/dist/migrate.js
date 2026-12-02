@@ -7,9 +7,9 @@ import { TugError } from './errors.js';
 export const WORKSPACE_FILE = 'tug.json';
 /** The pre-0.16 workspace file, still accepted as input. */
 export const LEGACY_WORKSPACE_FILE = 'fleet.json';
-const CONFIG_DIR = 'openchamber-tug';
+const CONFIG_DIR = 'tug';
 const LEGACY_CONFIG_DIR = 'openchamber-fleet';
-const STATE_DIR = 'openchamber-tug';
+const STATE_DIR = 'tug';
 const LEGACY_STATE_DIR = 'openchamber-fleet';
 /** Existing projects keep the roots 0.15 computed for them. */
 export const LEGACY_ROOT_BASE = '~/.cache/openchamber-fleet';

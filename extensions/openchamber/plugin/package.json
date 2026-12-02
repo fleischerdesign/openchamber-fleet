@@ -1,5 +1,5 @@
 {
-  "name": "openchamber-tug-plugin",
+  "name": "@fleischerdesign/tug-plugin",
   "version": "0.2.0",
   "private": true,
   "type": "module",

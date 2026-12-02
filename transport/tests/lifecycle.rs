@@ -9,7 +9,7 @@ use iroh::{Endpoint, EndpointId, RelayMode};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const WRONG_ALPN: &[u8] = b"openchamber-tug/not-this-one";
+const WRONG_ALPN: &[u8] = b"tug/not-this-one";
 
 #[tokio::test]
 async fn wrong_alpn_is_unreachable_and_spawns_nothing() {

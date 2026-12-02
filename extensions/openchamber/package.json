@@ -1,5 +1,5 @@
 {
-  "name": "@fleischerdesign/openchamber-tug-extension",
+  "name": "@fleischerdesign/tug-extension",
   "version": "0.16.0",
   "private": true,
   "type": "module",
@@ -8,7 +8,7 @@
     "engines": {
       "openchamber": ">=2.8.0"
     },
-    "id": "openchamber-tug",
+    "id": "tug",
     "name": "Tug",
     "icon": "server",
     "contributes": {

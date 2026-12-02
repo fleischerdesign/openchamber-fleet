@@ -152,7 +152,7 @@ describe('endpoint-bound permission descriptors', () => {
       );
       assert.equal(
         upload.resources[0],
-        `box@philipp@10.0.0.5:2222:~/.cache/openchamber-tug/scratch/7c3459631c0141eb:${path.join(workspace, 'source.txt')}->remote.txt`,
+        `box@philipp@10.0.0.5:2222:~/.cache/tug/scratch/7c3459631c0141eb:${path.join(workspace, 'source.txt')}->remote.txt`,
       );
 
       const download = await capture(

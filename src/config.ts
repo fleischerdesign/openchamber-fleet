@@ -206,7 +206,7 @@ export interface SessionWorkspace {
   readonly fallback: boolean;
 }
 
-export function defaultRemoteRoot(name: string, rootBase = '~/.cache/openchamber-tug'): string {
+export function defaultRemoteRoot(name: string, rootBase = '~/.cache/tug'): string {
   return `${rootBase.replace(/\/+$/, '')}/${name}`;
 }
 
@@ -217,7 +217,7 @@ export function configDirOf(options: LoadConfigOptions = {}): string {
   const base = process.env.XDG_CONFIG_HOME
     ? path.resolve(process.env.XDG_CONFIG_HOME)
     : path.join(os.homedir(), '.config');
-  return path.join(base, 'openchamber-tug');
+  return path.join(base, 'tug');
 }
 
 export function configPaths(cwd: string = process.cwd(), options: LoadConfigOptions = {}): ConfigPaths {

@@ -415,7 +415,7 @@ export function storedJobOutput(record) {
     };
 }
 export default {
-    id: 'openchamber-tug',
+    id: 'tug',
     async setup(ctx) {
         migrateControllerState();
         const registry = new BackgroundJobs(ctx, agentPath());

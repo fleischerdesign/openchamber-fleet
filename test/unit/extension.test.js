@@ -11,12 +11,14 @@ const root = path.resolve('extensions/openchamber');
 describe('OpenChamber extension package', () => {
   test('manifest parses with the public SDK and covers every Tug tool', async () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-    assert.equal(manifest.openchamber.id, 'openchamber-tug');
+    assert.equal(manifest.name, '@fleischerdesign/tug-extension');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'plugin/package.json'), 'utf8')).name, '@fleischerdesign/tug-plugin');
+    assert.equal(manifest.openchamber.id, 'tug');
     assert.equal(manifest.openchamber.id.startsWith('openchamber-builtin-'), false);
     const parsed = parseManifestJson(JSON.stringify(manifest));
     assert.equal(parsed.ok, true, parsed.ok ? undefined : parsed.error);
     if (!parsed.ok) return;
-    assert.equal(parsed.manifest.contributes.panel.id, 'openchamber-tug');
+    assert.equal(parsed.manifest.contributes.panel.id, 'tug');
     assert.equal(parsed.manifest.contributes.panel.name, 'Tug');
     assert.equal(parsed.manifest.contributes.panel.icon, 'server');
     assert.equal(parsed.manifest.engines.openchamber, '>=2.8.0');

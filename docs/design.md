@@ -301,7 +301,7 @@ at handshake; there is no fallback to `workspace.lease`.
 The OpenCode plugin's background jobs can outlive an OpenCode runtime restart without turning Tug
 into a remote daemon. The extension service launches a local supervisor with the app runtime; the
 supervisor owns the transport connection and writes atomic job records under
-`~/.local/state/openchamber-tug`. The plugin writes start/cancel requests and reads records through
+`~/.local/state/tug`. The plugin writes start/cancel requests and reads records through
 the same directory. There is no listener and no new credential.
 
 The agent still spawns per connection. Its new teardown rule is that closing the stdio session
@@ -345,7 +345,7 @@ replaced by the current protocol. Supervisor protocol 3 is the current one; the 
 Rollback note: a 0.14 build cannot read a protocol-3 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
 remove `supervisor.lock` from the state root (`$TUG_STATE_DIR`, default
-`~/.local/state/openchamber-tug`) by hand before 0.14 can start a supervisor. A 0.14 plugin
+`~/.local/state/tug`) by hand before 0.14 can start a supervisor. A 0.14 plugin
 beside a live protocol-3 supervisor is not supported: it cannot see the protocol-3 discovery, so it
 would treat that supervisor's running records as orphaned. Do not share one state root between a
 0.15 and a 0.14 install.

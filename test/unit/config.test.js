@@ -93,7 +93,7 @@ describe('tug.json validation (CFG-01…CFG-08)', () => {
 
   test('defaults the replica root from the workspace name', () => {
     const dir = writeConfig({ name: 'proj', hosts: { a: { ssh: 'u@h' } } });
-    assert.equal(loadConfig(dir).hosts.a.root, '~/.cache/openchamber-tug/proj');
+    assert.equal(loadConfig(dir).hosts.a.root, '~/.cache/tug/proj');
   });
 
   test('accepts 1000 excludes', () => {
@@ -443,7 +443,7 @@ describe('split host registry and project configuration', () => {
     assert.equal(migrated.hosts.old.transport.ssh, 'u@old');
     assert.equal(migrated.hosts.old.transport.port, 2222);
     assert.equal(migrated.hosts.old.root, '/srv/old');
-    assert.equal(migrated.hosts.new.root, '~/.cache/openchamber-tug/legacy');
+    assert.equal(migrated.hosts.new.root, '~/.cache/tug/legacy');
     assert.deepEqual(migrated.excludes, ['secret/']);
     assert.deepEqual(migrated.env, { TOKEN: 'token' });
     assert.equal(migrated.shell, 'zsh');
@@ -798,7 +798,7 @@ describe('split host registry and project configuration', () => {
     assert.equal(saved.project.hosts[0], 'build');
     assert.equal(saved.project.scope, 'checkout');
     const loaded = loadConfig(workspace, { configDir });
-    assert.equal(loaded.hosts.build.root, '~/.cache/openchamber-tug/' + loaded.name);
+    assert.equal(loaded.hosts.build.root, '~/.cache/tug/' + loaded.name);
   });
 });
 

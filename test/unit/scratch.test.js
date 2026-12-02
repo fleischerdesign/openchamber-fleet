@@ -22,7 +22,7 @@ test('scratch identity is stable, filesystem-safe and root-based', () => {
   assert.deepEqual(first, second);
   assert.match(first.id, /^[0-9a-f]{16}$/);
   assert.equal(first.workspaceId, `scratch-${first.id}`);
-  assert.equal(first.root, `~/.cache/openchamber-tug/scratch/${first.id}`);
+  assert.equal(first.root, `~/.cache/tug/scratch/${first.id}`);
   assert.notDeepEqual(first, scratchIdentity('ses_other'));
 });
 

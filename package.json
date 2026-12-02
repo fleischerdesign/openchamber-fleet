@@ -1,5 +1,5 @@
 {
-  "name": "openchamber-tug",
+  "name": "@fleischerdesign/tug",
   "version": "0.16.0",
   "description": "Replicate a workspace to a remote machine and run one command there — for OpenCode and OpenChamber agents.",
   "license": "MIT",
@@ -39,11 +39,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fleischerdesign/openchamber-tug.git"
+    "url": "git+https://github.com/fleischerdesign/tug.git"
   },
-  "homepage": "https://github.com/fleischerdesign/openchamber-tug#readme",
+  "homepage": "https://github.com/fleischerdesign/tug#readme",
   "bugs": {
-    "url": "https://github.com/fleischerdesign/openchamber-tug/issues"
+    "url": "https://github.com/fleischerdesign/tug/issues"
   },
   "keywords": [
     "opencode",

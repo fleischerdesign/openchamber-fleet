@@ -1147,7 +1147,7 @@ function printHelp(): void {
     '  tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--tag a,b] [--force]',
     '  tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
     '             [--root PATH] [--name NAME] [--tag a,b] [--force]',
-    '               writes $XDG_CONFIG_HOME/openchamber-tug/ (use --workspace-file for a repository workspace file)',
+    '               writes $XDG_CONFIG_HOME/tug/ (use --workspace-file for a repository workspace file)',
     '  tug default [<project-dir>] [--clear] [--json]',
     '               set/show the workspace used by projectless chats',
     '  tug doctor [--host <alias>] [--agent-path PATH]',

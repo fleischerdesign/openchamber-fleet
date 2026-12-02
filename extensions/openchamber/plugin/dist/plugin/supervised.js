@@ -292,11 +292,11 @@ export class SupervisedJobRegistry {
         try {
             this.store.requestDrain(record.instance);
             this.drainRequested.add(record.instance);
-            console.warn(`[openchamber-tug] requested protocol-${record.protocol} supervisor ${record.pid} to drain; jobs run in-process until the handover`);
+            console.warn(`[tug] requested protocol-${record.protocol} supervisor ${record.pid} to drain; jobs run in-process until the handover`);
         }
         catch (error) {
             // Do not mark it requested: the next tick retries a failed write.
-            console.warn(`[openchamber-tug] could not request supervisor ${record.pid} to drain: ${messageOf(error)}`);
+            console.warn(`[tug] could not request supervisor ${record.pid} to drain: ${messageOf(error)}`);
         }
     }
     async tick() {
@@ -405,7 +405,7 @@ export class SupervisedJobRegistry {
                     this.store.writeJob(interrupted);
                 }
                 catch (error) {
-                    console.warn('[openchamber-tug] could not persist interrupted job:', messageOf(error));
+                    console.warn('[tug] could not persist interrupted job:', messageOf(error));
                     continue;
                 }
                 const stored = this.stored(interrupted);

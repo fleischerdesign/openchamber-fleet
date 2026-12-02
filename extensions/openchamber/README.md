@@ -13,12 +13,12 @@ Prerequisites on the machine Tug connects to:
 Then:
 
 - In OpenChamber: Settings → Extensions → install this folder, the release
-  `openchamber-tug-extension-<version>.zip`, or the Git repository subdirectory
+  `tug-extension-<version>.zip`, or the Git repository subdirectory
   `extensions/openchamber`.
 - Approve the local service (`ssh`, `git`) and the OpenCode plugin permission. The extension appears
-  as `openchamber-tug`.
-- In OpenCode without OpenChamber: install the `openchamber-tug` npm package and add
-  `openchamber-tug/plugin` to the plugin list.
+  as `tug`.
+- In OpenCode without OpenChamber: install the `@fleischerdesign/tug` npm package and add
+  `@fleischerdesign/tug/plugin` to the plugin list.
 
 The extension contributes the Tug OpenCode plugin, native tool cards/tables, a project
 configuration panel, and a read-only Work Status section. It is a normal runtime extension, does not
@@ -29,7 +29,7 @@ patch OpenChamber or OpenCode, and does not require Nix.
 Hosts are machine-level and shared by projects. A project selects aliases and owns its excludes:
 
 ```text
-$XDG_CONFIG_HOME/openchamber-tug/
+$XDG_CONFIG_HOME/tug/
   hosts.json
   workspaces/<project-id>.json
 ```
@@ -61,7 +61,7 @@ its turn. When the job reaches a terminal state, the plugin uses OpenCode's offi
 notification was not delivered is re-notified once after a plugin restart.
 
 The extension service launches a **detached local supervisor** with the app runtime. It owns the
-SSH connection and writes atomic records under `~/.local/state/openchamber-tug`; the plugin writes
+SSH connection and writes atomic records under `~/.local/state/tug`; the plugin writes
 start and cancel requests and reads the records. An OpenCode runtime restart, plugin unload or
 location eviction therefore leaves the job running, and the new plugin instance resumes the session
 when it finishes. The supervisor has no listener and no new credential. It uses the app runtime

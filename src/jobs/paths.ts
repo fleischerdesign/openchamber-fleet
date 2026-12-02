@@ -22,7 +22,7 @@ function homeOf(env: NodeJS.ProcessEnv): string {
 export function configuredStateRoot(env: NodeJS.ProcessEnv = process.env): string {
   const override = stateDirOverride(env);
   if (override && path.isAbsolute(override)) return path.resolve(override);
-  return path.join(homeOf(env), '.local', 'state', 'openchamber-tug');
+  return path.join(homeOf(env), '.local', 'state', 'tug');
 }
 
 function runtimeIdentity(env: NodeJS.ProcessEnv): string {
@@ -41,7 +41,7 @@ function safeUserName(): string {
 
 /** Directory for the service heartbeat and the pointer to the state root. */
 export function runtimeStateDir(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(os.tmpdir(), `openchamber-tug-${runtimeIdentity(env)}`);
+  return path.join(os.tmpdir(), `tug-${runtimeIdentity(env)}`);
 }
 
 export function runtimePointerPath(env: NodeJS.ProcessEnv = process.env): string {

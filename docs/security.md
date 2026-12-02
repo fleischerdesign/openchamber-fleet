@@ -81,7 +81,7 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   is a child process with a minimal environment: `HOME`, `PATH`, the temp directory, the SSH agent
   socket and Tug's own paths. The service token and the host's other secrets are not passed.
 - The supervisor and the plugin exchange atomic JSON files under
-  `~/.local/state/openchamber-tug`; there is no listener, port or new token. Directories are
+  `~/.local/state/tug`; there is no listener, port or new token. Directories are
   `0700`, files `0600`, and the supervisor log excludes argv and environment values.
 - A start request contains the environment the agent approved for that one job. It is deleted as
   soon as the supervisor claims it; the durable job record keeps the argv and output tails, never the

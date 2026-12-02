@@ -18,9 +18,9 @@ let
     types
     ;
 
-  cfg = config.services.openchamber-tug-connector;
+  cfg = config.services.tug-connector;
 
-  stateDirectory = "openchamber-tug-connector";
+  stateDirectory = "tug-connector";
   legacyStateDirectory = "openchamber-fleet-connector";
   defaultKeyFile = "/var/lib/${stateDirectory}/iroh.key";
   legacyKeyFile = "/var/lib/${legacyStateDirectory}/iroh.key";
@@ -39,8 +39,8 @@ let
       ${pkgs.coreutils}/bin/install -m 0600 "''${ownerArgs[@]}" "$oldKey" "$newKey"
     fi
   '';
-  generatedAllowlist = "/etc/openchamber-tug/allowlist";
-  connectorConfig = "/etc/openchamber-tug/connector.json";
+  generatedAllowlist = "/etc/tug/allowlist";
+  connectorConfig = "/etc/tug/connector.json";
 
   # A path literal (or a store path string) is copied to the store. Point the connector at the
   # stable /etc path instead, so a switch replaces the file in place and the connector's per-accept
@@ -163,7 +163,7 @@ let
     || builtins.match "127\\..*" bindParts.host != null;
 in
 {
-  options.services.openchamber-tug-connector = {
+  options.services.tug-connector = {
     enable = mkEnableOption "the tug-connector iroh node service";
 
     package = mkOption {
@@ -217,7 +217,7 @@ in
       description = ''
         Controller endpoint IDs, one `<64 hex> [label]` entry per line. Entries starting with `#`
         are comments. Mutually exclusive with `allowlistFile`. The list is written to
-        /etc/openchamber-tug/allowlist.
+        /etc/tug/allowlist.
       '';
     };
 
@@ -297,7 +297,7 @@ in
         Extra environment for every spawned agent, applied after the connector's fixed
         PATH/HOME/LANG. The default PATH is the systemd unit's minimal path; set `agentEnv.PATH`
         when projects need tools from the system profile. Values are visible in
-        /etc/openchamber-tug/connector.json; do not put secrets here.
+        /etc/tug/connector.json; do not put secrets here.
       '';
     };
   };
@@ -306,33 +306,33 @@ in
     assertions = [
       {
         assertion = (cfg.allowlist != [ ]) != (cfg.allowlistFile != null);
-        message = "services.openchamber-tug-connector: set exactly one of `allowlist` or `allowlistFile`.";
+        message = "services.tug-connector: set exactly one of `allowlist` or `allowlistFile`.";
       }
       {
         assertion = cfg.allowlistFile != null || builtins.all isAllowlistLine cfg.allowlist;
-        message = "services.openchamber-tug-connector.allowlist: every entry must be blank, a `#` comment, or `<64 hex> [label]`.";
+        message = "services.tug-connector.allowlist: every entry must be blank, a `#` comment, or `<64 hex> [label]`.";
       }
       {
         assertion = cfg.allowlistFile != null || builtins.any isAllowlistKeyLine cfg.allowlist;
-        message = "services.openchamber-tug-connector.allowlist: the list contains no controller endpoint ID.";
+        message = "services.tug-connector.allowlist: the list contains no controller endpoint ID.";
       }
       {
         assertion = lib.hasPrefix "/" cfg.keyFile && !(lib.hasPrefix "${builtins.storeDir}/" cfg.keyFile);
-        message = "services.openchamber-tug-connector.keyFile: use an absolute runtime path outside the Nix store.";
+        message = "services.tug-connector.keyFile: use an absolute runtime path outside the Nix store.";
       }
       {
         assertion = builtins.all (name: name != "" && !(lib.hasInfix "=" name)) (
           builtins.attrNames cfg.agentEnv
         );
-        message = "services.openchamber-tug-connector.agentEnv: names must be non-empty and contain no `=`.";
+        message = "services.tug-connector.agentEnv: names must be non-empty and contain no `=`.";
       }
       {
         assertion = relayValid;
-        message = "services.openchamber-tug-connector.relay: use \"n0\", \"disabled\" or an http(s) URL.";
+        message = "services.tug-connector.relay: use \"n0\", \"disabled\" or an http(s) URL.";
       }
       {
         assertion = bindParts.valid;
-        message = "services.openchamber-tug-connector.bind: use a valid IP socket address with a port from 1 to 65535, for example \"0.0.0.0:4433\".";
+        message = "services.tug-connector.bind: use a valid IP socket address with a port from 1 to 65535, for example \"0.0.0.0:4433\".";
       }
     ];
 
@@ -352,7 +352,7 @@ in
       "d /var/lib/${stateDirectory} 0700 ${cfg.user} ${cfg.group} -"
     ];
 
-    environment.etc."openchamber-tug/connector.json" = {
+    environment.etc."tug/connector.json" = {
       mode = "0644";
       text = builtins.toJSON {
         version = 1;
@@ -373,7 +373,7 @@ in
       };
     };
 
-    environment.etc."openchamber-tug/allowlist" =
+    environment.etc."tug/allowlist" =
       mkIf (cfg.allowlistFile == null || allowlistManaged)
         (
           if cfg.allowlistFile == null then

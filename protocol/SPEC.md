@@ -46,7 +46,7 @@ tug-iroh connect --node <64 lowercase hex> --key <path> [--relay n0|disabled|<ur
 
 - One QUIC connection carries exactly one agent session: one bidirectional stream for agent
   stdin/stdout and one connector→helper unidirectional stream for agent stderr. The ALPN is
-  `openchamber-tug/agent-stdio/1`; no other ALPN or extra stream is accepted.
+  `tug/agent-stdio/1`; no other ALPN or extra stream is accepted.
 - The node-side `tug-connector` authenticates the controller endpoint against an allowlist, fixes
   the agent argv and environment, and spawns exactly `tug-agent stdio`. The agent gains no
   listener and never sees transport metadata.

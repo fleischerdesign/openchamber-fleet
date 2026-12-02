@@ -281,7 +281,7 @@ describe('OpenCode plugin surface', () => {
       assert.equal(descriptor.workspaceId, 'plugin-tests');
       assert.equal(descriptor.host, 'node');
       assert.equal(descriptor.ssh, 'test@127.0.0.1');
-      assert.equal(descriptor.root, '~/.cache/openchamber-tug/plugin-tests');
+      assert.equal(descriptor.root, '~/.cache/tug/plugin-tests');
       assert.equal(descriptor.mode, 'apply');
       assert.equal(descriptor.planToken, null);
     } finally {
@@ -316,7 +316,7 @@ describe('OpenCode plugin surface', () => {
       }, context));
       assert.deepEqual(permissions.map((entry) => entry.action), ['read', 'tug.upload']);
       assert.deepEqual(permissions[0].resources, [source]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:${source}->upload.txt`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:${source}->upload.txt`]);
     } finally {
       await cleanup();
     }
@@ -334,7 +334,7 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'tug.download']);
       const target = path.join(workspace, 'download-target.txt');
       assert.deepEqual(permissions[0].resources, [target]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:remote.txt->${target}:replica:auto`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}:remote.txt->${target}:replica:auto`]);
       assert.equal(permissions[1].metadata.replicaId, null);
     } finally {
       await cleanup();
@@ -350,7 +350,7 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions.map((entry) => entry.action), ['edit', 'tug.download']);
       const target = path.join(workspace, 'out', 'out.txt');
       assert.deepEqual(permissions[0].resources, [target]);
-      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/openchamber-tug/plugin-tests:out.txt->${target}:replica:auto`]);
+      assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/tug/plugin-tests:out.txt->${target}:replica:auto`]);
       assert.equal(permissions[1].metadata.replicaId, null);
     } finally {
       await cleanup();

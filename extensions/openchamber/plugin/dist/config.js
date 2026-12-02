@@ -53,7 +53,7 @@ export function hostAllows(host, operation) {
     return host.allow === undefined || host.allow.includes(operation);
 }
 const HOST_OPERATIONS = ['workspace', 'scratch', 'transfer'];
-export function defaultRemoteRoot(name, rootBase = '~/.cache/openchamber-tug') {
+export function defaultRemoteRoot(name, rootBase = '~/.cache/tug') {
     return `${rootBase.replace(/\/+$/, '')}/${name}`;
 }
 export function configDirOf(options = {}) {
@@ -65,7 +65,7 @@ export function configDirOf(options = {}) {
     const base = process.env.XDG_CONFIG_HOME
         ? path.resolve(process.env.XDG_CONFIG_HOME)
         : path.join(os.homedir(), '.config');
-    return path.join(base, 'openchamber-tug');
+    return path.join(base, 'tug');
 }
 export function configPaths(cwd = process.cwd(), options = {}) {
     const root = workspaceRoot(cwd);

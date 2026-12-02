@@ -4,7 +4,7 @@ version = "0.16.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
-description = "iroh transport for openchamber-tug: the node connector and the controller helper"
+description = "iroh transport for tug: the node connector and the controller helper"
 
 [dependencies]
 anyhow = "1"

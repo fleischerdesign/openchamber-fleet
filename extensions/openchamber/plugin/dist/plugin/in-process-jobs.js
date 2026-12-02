@@ -239,7 +239,7 @@ export class InProcessJobRegistry {
         await active.handle.cancel(2000);
         if (this.ctx.storage)
             await this.ctx.storage.set(storageKey(record.key), record).catch((error) => {
-                console.warn('[openchamber-tug] cancellation succeeded but job state could not be persisted:', error instanceof Error ? error.message : String(error));
+                console.warn('[tug] cancellation succeeded but job state could not be persisted:', error instanceof Error ? error.message : String(error));
             });
         return record;
     }
@@ -325,7 +325,7 @@ export class InProcessJobRegistry {
                     await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
             }
         }
-        console.warn('[openchamber-tug] could not persist terminal job state:', record.jobId);
+        console.warn('[tug] could not persist terminal job state:', record.jobId);
         return false;
     }
 }

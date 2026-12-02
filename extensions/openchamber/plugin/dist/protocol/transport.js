@@ -106,7 +106,7 @@ export function irohKeyPath(env = process.env, cwd = process.cwd()) {
     // Match `configuredStateRoot`: a relative override is ignored, never resolved against cwd.
     const stateRoot = overrideRoot !== undefined && path.isAbsolute(overrideRoot)
         ? path.resolve(overrideRoot)
-        : path.join(homeOf(env), '.local', 'state', 'openchamber-tug');
+        : path.join(homeOf(env), '.local', 'state', 'tug');
     return path.join(stateRoot, 'iroh.key');
 }
 export function irohTransportPaths(env = process.env, cwd = process.cwd()) {

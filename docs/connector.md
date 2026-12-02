@@ -8,9 +8,9 @@ its `connect` mode bridges one local stdio session to one node.
 
 ```nix
 {
-  imports = [ inputs.openchamber-tug.nixosModules.tug-connector ];
+  imports = [ inputs.tug.nixosModules.tug-connector ];
 
-  services.openchamber-tug-connector = {
+  services.tug-connector = {
     enable = true;
     allowlist = [
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef workstation"
@@ -19,7 +19,7 @@ its `connect` mode bridges one local stdio session to one node.
 }
 ```
 
-The module generates `/etc/openchamber-tug/connector.json`, creates the
+The module generates `/etc/tug/connector.json`, creates the
 `tug-connector` user and group, and runs the service. The defaults bind
 `0.0.0.0:4433` UDP and use the n0 relay. Set `package` or `agentPackage` only when you do not use
 the flake wrapper. Without the module, run the binary directly with a config that matches
@@ -36,13 +36,13 @@ systemctl restart tug-connector
 ## Node key and identity
 
 The connector creates its key at `keyFile` (default
-`/var/lib/openchamber-tug-connector/iroh.key`) with mode 0600 on first use. The parent state
+`/var/lib/tug-connector/iroh.key`) with mode 0600 on first use. The parent state
 directory is created 0700 and owned by the service user. Start the service once and read the node
 ID from the journal, or run `id` as the service user after creating the state directory:
 
 ```sh
-sudo install -d -o tug-connector -g tug-connector -m 0700 /var/lib/openchamber-tug-connector
-sudo -u tug-connector /path/to/tug-connector id --config /etc/openchamber-tug/connector.json
+sudo install -d -o tug-connector -g tug-connector -m 0700 /var/lib/tug-connector
+sudo -u tug-connector /path/to/tug-connector id --config /etc/tug/connector.json
 ```
 
 Put that 64-character lowercase hex ID in the controller's host entry. The controller names the
@@ -52,9 +52,9 @@ node, and the node names the controller; there is no shared secret and no trust 
 
 The allowlist holds one `<64 hex> [label]` entry per line. Blank lines and lines starting with `#`
 are ignored. Get a controller ID with `tug-iroh id --key <path>` on the controller and put it in
-`services.openchamber-tug-connector.allowlist`, or point `allowlistFile` at a managed file. Set
+`services.tug-connector.allowlist`, or point `allowlistFile` at a managed file. Set
 exactly one of the two. The module writes the inline list to
-`/etc/openchamber-tug/allowlist`. A managed file must be owned by root or the connector user and
+`/etc/tug/allowlist`. A managed file must be owned by root or the connector user and
 must not be group/other writable.
 
 The connector re-reads the file for every accept and revalidates live sessions every
@@ -97,7 +97,7 @@ A 0.14 controller cannot read a protocol-3 supervisor lock and cannot clear it. 
 from a protocol-3 release, remove `supervisor.lock` from the controller's state root by hand:
 
 ```sh
-rm "${TUG_STATE_DIR:-$HOME/.local/state/openchamber-tug}/supervisor.lock"
+rm "${TUG_STATE_DIR:-$HOME/.local/state/tug}/supervisor.lock"
 ```
 
 Only do this when no supervisor is running.

@@ -25,7 +25,7 @@ tug gc --host <alias> [--apply] [--min-age <duration>] [--json]
 Every command opens one transport session (SSH by default, iroh for an iroh host), performs one
 operation and closes it. `TUG_AGENT_PATH`
 overrides the agent binary name. Every command accepts `--config-dir <dir>`; the default is
-`$XDG_CONFIG_HOME/openchamber-tug`.
+`$XDG_CONFIG_HOME/tug`.
 
 `tug init` writes the host registry and the project configuration there, never into the
 repository. A project without a file is `CONFIG_MISSING`; run `tug init` in the project before

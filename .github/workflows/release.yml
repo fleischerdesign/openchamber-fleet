@@ -34,7 +34,7 @@ jobs:
           fi
           mkdir -p release
           npm pack --pack-destination release
-          (cd extensions/openchamber && zip -qr "../../release/openchamber-tug-extension-${version}.zip" .)
+          (cd extensions/openchamber && zip -qr "../../release/tug-extension-${version}.zip" .)
       - uses: actions/upload-artifact@v4
         with:
           name: packages

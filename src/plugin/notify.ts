@@ -113,6 +113,6 @@ export async function notifyJob(ctx: PluginContext, record: StoredJob, resume: b
       if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
     }
   }
-  console.warn('[openchamber-tug] could not deliver background job notification:', lastError instanceof Error ? lastError.message : String(lastError));
+  console.warn('[tug] could not deliver background job notification:', lastError instanceof Error ? lastError.message : String(lastError));
   return false;
 }
