@@ -378,6 +378,7 @@ enum FirstStream {
     Bi(SendStream, RecvStream),
     Revoked,
     Shutdown,
+    Protocol,
     Closed,
     Error(String),
 }
@@ -435,6 +436,7 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
             }
             _ = allow_rx.wait_for(|value| !*value) => break FirstStream::Revoked,
             _ = shutdown_rx.wait_for(|value| *value) => break FirstStream::Shutdown,
+            _ = conn.accept_uni() => break FirstStream::Protocol,
             _ = conn.closed() => break FirstStream::Closed,
         }
     };
@@ -447,6 +449,10 @@ async fn handle_incoming(incoming: Incoming, context: SessionContext) {
         }
         FirstStream::Shutdown => {
             close_and_wait(&conn, CloseCode::Shutdown, "connector is stopping").await;
+            return;
+        }
+        FirstStream::Protocol => {
+            close_and_wait(&conn, CloseCode::Protocol, "peer opened an extra stream").await;
             return;
         }
         FirstStream::Error(error) => {
