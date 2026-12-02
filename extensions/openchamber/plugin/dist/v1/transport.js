@@ -102,7 +102,8 @@ export function irohKeyPath(env = process.env, cwd = process.cwd()) {
     if (override !== undefined && override.length > 0)
         return path.resolve(cwd, override);
     const overrideRoot = env.FLEET_STATE_DIR;
-    const stateRoot = overrideRoot !== undefined && overrideRoot.length > 0
+    // Match `configuredStateRoot`: a relative override is ignored, never resolved against cwd.
+    const stateRoot = overrideRoot !== undefined && path.isAbsolute(overrideRoot)
         ? path.resolve(overrideRoot)
         : path.join(homeOf(env), '.local', 'state', 'openchamber-fleet');
     return path.join(stateRoot, 'iroh.key');

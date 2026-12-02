@@ -360,6 +360,7 @@ describe('iroh endpoint identity, args and paths', () => {
 
     assert.equal(irohKeyPath({ FLEET_IROH_KEY: 'keys/iroh.key' }, directory), path.join(directory, 'keys/iroh.key'));
     assert.equal(irohKeyPath({ FLEET_STATE_DIR: '/state/root' }), '/state/root/iroh.key');
+    assert.ok(irohKeyPath({ FLEET_STATE_DIR: 'relative/state', HOME: '/home/person' }).endsWith('/.local/state/openchamber-fleet/iroh.key'));
     assert.ok(irohKeyPath({ HOME: '/home/person' }).endsWith('/.local/state/openchamber-fleet/iroh.key'));
   });
 });
