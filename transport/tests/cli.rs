@@ -256,6 +256,8 @@ async fn both_binaries_report_the_crate_version() {
     ] {
         let output = run(binary, &["--version"]).await;
         assert!(output.status.success());
-        assert!(stdout(&output).contains("0.14.0"));
+        // Derive the expected version from the crate so a release bump needs no test edit;
+        // the two binaries must still report it themselves.
+        assert!(stdout(&output).contains(env!("CARGO_PKG_VERSION")));
     }
 }
