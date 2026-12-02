@@ -3,14 +3,14 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use tug_transport::ALPN;
-use tug_transport::client::{ClientConfig, build_endpoint};
-use tug_transport::config::RelaySetting;
 use iroh::SecretKey;
 use iroh::endpoint::ConnectionError;
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tug_transport::ALPN;
+use tug_transport::client::{ClientConfig, build_endpoint};
+use tug_transport::config::RelaySetting;
 
 #[tokio::test]
 async fn a_second_session_over_the_per_peer_limit_is_busy() {

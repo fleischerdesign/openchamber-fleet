@@ -10,10 +10,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use iroh::EndpointId;
 use tug_transport::client::{ClientConfig, HelperError, HelperResult, run_connect};
 use tug_transport::config::RelaySetting;
 use tug_transport::key;
-use iroh::EndpointId;
 
 #[derive(Parser)]
 #[command(

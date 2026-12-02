@@ -5809,8 +5809,7 @@ mod tests {
 
     #[test]
     fn artifact_streams_a_file_with_digest() {
-        let base =
-            std::env::temp_dir().join(format!("tug-agent-artifact-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("tug-agent-artifact-{}", std::process::id()));
         let root = base.join("replica");
         let state = base.join("state");
         let _ = fs::remove_dir_all(&base);

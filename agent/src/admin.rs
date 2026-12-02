@@ -2077,11 +2077,8 @@ mod tests {
                 }
                 "replicas" => {
                     fs::create_dir_all(workspace::tug_dir(&root)).unwrap();
-                    std::os::unix::fs::symlink(
-                        &victim,
-                        workspace::tug_dir(&root).join("replicas"),
-                    )
-                    .unwrap();
+                    std::os::unix::fs::symlink(&victim, workspace::tug_dir(&root).join("replicas"))
+                        .unwrap();
                 }
                 "trash" => {
                     fs::create_dir_all(workspace::tug_dir(&root)).unwrap();

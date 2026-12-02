@@ -242,10 +242,7 @@ async fn tug_iroh_usage_errors_are_one_line_and_exit_two() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = stderr(&output);
     assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
-    assert!(
-        stderr.starts_with("tug-iroh: usage:"),
-        "stderr: {stderr:?}"
-    );
+    assert!(stderr.starts_with("tug-iroh: usage:"), "stderr: {stderr:?}");
 }
 
 #[tokio::test]

@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tug_transport::config::ConnectorConfig;
-use tug_transport::connector::{self, Control};
 use iroh::{EndpointId, SecretKey};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tug_transport::config::ConnectorConfig;
+use tug_transport::connector::{self, Control};
 
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(40);
 

@@ -212,8 +212,12 @@ fn migrate_derived(state_dir: &Path, old: &Path, new: &Path) -> Result<(), Strin
         };
         if rewritten != stored {
             value["root"] = serde_json::Value::String(rewritten);
-            workspace::write_json_atomic(&state_file, &value)
-                .map_err(|error| format!("MIGRATION_BLOCKED cannot rewrite {}: {error}", state_file.display()))?;
+            workspace::write_json_atomic(&state_file, &value).map_err(|error| {
+                format!(
+                    "MIGRATION_BLOCKED cannot rewrite {}: {error}",
+                    state_file.display()
+                )
+            })?;
         }
         remove_cache(&entry.path().join(STAT_FILE))?;
     }
@@ -317,11 +321,8 @@ mod tests {
     }
 
     fn temp(name: &str) -> TempDir {
-        let path = env::temp_dir().join(format!(
-            "tug-agent-migrate-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let path =
+            env::temp_dir().join(format!("tug-agent-migrate-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         TempDir(path)
@@ -354,13 +355,19 @@ mod tests {
         let old = home.0.join(LEGACY_HOME_STATE_DIR);
         let new = home.0.join(HOME_STATE_DIR);
         let workspace = old.join(WORKSPACES).join("ws");
-        write_json(&workspace.join(STATE_FILE), &workspace_state(&home.0.join("root"), serde_json::json!({})));
+        write_json(
+            &workspace.join(STATE_FILE),
+            &workspace_state(&home.0.join("root"), serde_json::json!({})),
+        );
         fs::write(old.join("installation-id"), "abc\n").unwrap();
 
         migrate(&home.0, None).unwrap();
 
         assert!(!old.exists());
-        assert_eq!(fs::read_to_string(new.join("installation-id")).unwrap(), "abc\n");
+        assert_eq!(
+            fs::read_to_string(new.join("installation-id")).unwrap(),
+            "abc\n"
+        );
     }
 
     #[test]
@@ -369,7 +376,10 @@ mod tests {
         let root = home.0.join("project");
         fs::create_dir_all(&root).unwrap();
         let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
-        write_json(&state.join(STATE_FILE), &workspace_state(&root, serde_json::json!({})));
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
         let old_marker = marker(&root, OLD_MARKER);
         let derived_state = state.join(REPLICAS).join("1");
         let derived_root = old_marker.join(REPLICAS).join("1");
@@ -389,16 +399,28 @@ mod tests {
         assert!(marker(&root, NEW_MARKER).exists());
         assert!(!derived_state.join(STAT_FILE).exists());
         assert!(!state.join(STAT_FILE).exists());
-        assert_eq!(fs::read_to_string(derived_state.join("manifest.json")).unwrap(), "{}");
+        assert_eq!(
+            fs::read_to_string(derived_state.join("manifest.json")).unwrap(),
+            "{}"
+        );
         let value: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(derived_state.join(STATE_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(derived_state.join(STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(
             value["root"],
-            serde_json::json!(marker(&root, NEW_MARKER).join(REPLICAS).join("1").to_string_lossy())
+            serde_json::json!(marker(&root, NEW_MARKER)
+                .join(REPLICAS)
+                .join("1")
+                .to_string_lossy())
         );
         assert_eq!(
-            fs::read_to_string(marker(&root, NEW_MARKER).join(REPLICAS).join("1").join("file.txt"))
-                .unwrap(),
+            fs::read_to_string(
+                marker(&root, NEW_MARKER)
+                    .join(REPLICAS)
+                    .join("1")
+                    .join("file.txt")
+            )
+            .unwrap(),
             "content"
         );
     }
@@ -409,7 +431,10 @@ mod tests {
         let root = home.0.join("project");
         fs::create_dir_all(&root).unwrap();
         let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
-        write_json(&state.join(STATE_FILE), &workspace_state(&root, serde_json::json!({})));
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
         fs::create_dir_all(marker(&root, OLD_MARKER)).unwrap();
 
         migrate(&home.0, None).unwrap();
@@ -437,14 +462,20 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let old_state = home.0.join(LEGACY_HOME_STATE_DIR);
         let state = old_state.join(WORKSPACES).join("ws");
-        write_json(&state.join(STATE_FILE), &workspace_state(&root, serde_json::json!({})));
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
         fs::create_dir_all(marker(&root, OLD_MARKER)).unwrap();
         fs::create_dir_all(marker(&root, NEW_MARKER)).unwrap();
 
         let error = migrate(&home.0, None).unwrap_err();
 
         assert!(error.contains("MIGRATION_CONFLICT"), "{error}");
-        assert!(old_state.exists(), "a refusal leaves the old state root in place");
+        assert!(
+            old_state.exists(),
+            "a refusal leaves the old state root in place"
+        );
     }
 
     #[test]
@@ -454,13 +485,19 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let old_state = home.0.join(LEGACY_HOME_STATE_DIR);
         let state = old_state.join(WORKSPACES).join("ws");
-        write_json(&state.join(STATE_FILE), &workspace_state(&root, serde_json::json!({})));
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
         fs::write(state.join(JOURNAL_FILE), "{}").unwrap();
 
         let error = migrate(&home.0, None).unwrap_err();
 
         assert!(error.contains("MIGRATION_BLOCKED"), "{error}");
-        assert!(old_state.exists(), "a refusal leaves the old state root in place");
+        assert!(
+            old_state.exists(),
+            "a refusal leaves the old state root in place"
+        );
     }
 
     #[test]
@@ -470,7 +507,10 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let old_state = home.0.join(LEGACY_HOME_STATE_DIR);
         let state = old_state.join(WORKSPACES).join("ws");
-        write_json(&state.join(STATE_FILE), &workspace_state(&root, serde_json::json!({})));
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
         let derived = state.join(REPLICAS).join("1");
         fs::create_dir_all(&derived).unwrap();
         fs::write(derived.join(JOURNAL_FILE), "{}").unwrap();
@@ -490,12 +530,18 @@ mod tests {
         let root = home.0.join("project");
         fs::create_dir_all(&root).unwrap();
         let state = custom.join(WORKSPACES).join("ws");
-        write_json(&state.join(STATE_FILE), &workspace_state(&root, serde_json::json!({})));
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
         fs::create_dir_all(marker(&root, OLD_MARKER)).unwrap();
 
         migrate(&home.0, Some(custom.clone())).unwrap();
 
-        assert!(default_root.exists(), "the default root is not migrated under an override");
+        assert!(
+            default_root.exists(),
+            "the default root is not migrated under an override"
+        );
         assert!(marker(&root, NEW_MARKER).exists());
         assert!(!marker(&root, OLD_MARKER).exists());
     }
