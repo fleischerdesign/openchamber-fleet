@@ -30,9 +30,15 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         config: PathBuf,
     },
+    /// Run the connector service until SIGTERM or SIGINT
+    Run {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+    },
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Id { config } => {
@@ -59,6 +65,19 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(error) => config_error(error),
+            }
+        }
+        Command::Run { config } => {
+            let config = match load_config(&config) {
+                Ok(config) => config,
+                Err(code) => return code,
+            };
+            match connector::run(config).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("fleet-connector: {error:#}");
+                    ExitCode::from(1)
+                }
             }
         }
     }
