@@ -105,6 +105,9 @@
             coreutils
           ];
           checkPhase = ''
+            # Test fixtures are executed as programs; a sandbox has no /usr/bin/env, so rewrite
+            # their shebangs to the store paths the build already provides.
+            patchShebangs test/fixtures
             FLEET_AGENT_BIN=${mkAgent pkgs}/bin/fleet-agent node --test 'test/**/*.test.js'
           '';
           installPhase = ''
