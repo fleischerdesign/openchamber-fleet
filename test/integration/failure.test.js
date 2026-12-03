@@ -27,6 +27,27 @@ async function claim(client, operationId, workspaceId = 'fail-demo', extra = {})
   });
 }
 
+/** Release a claim before closing; a later test on the same workspace must not race the exit. */
+async function release(client, claimId) {
+  if (claimId === undefined) return;
+  await client.request('replica.release', { claimId });
+}
+
+/** Poll until a claim is granted, so death-release is proven without a fixed sleep. */
+async function claimUntilGranted(client, operationId, workspaceId, extra, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await claim(client, operationId, workspaceId, extra);
+    } catch (error) {
+      if (!(error instanceof AgentError) || error.code !== 'REPLICA_POOL_EXHAUSTED' || Date.now() >= deadline) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
 describe('two controllers (WS-03)', { skip: !available && `agent binary not built at ${binary}` }, () => {
   test('the second claim is refused and released when the first connection dies', async () => {
     const first = await connectProcess(binary);
@@ -38,9 +59,9 @@ describe('two controllers (WS-03)', { skip: !available && `agent binary not buil
       await assert.rejects(claim(second, 'op-second', 'fail-demo', { maxReplicas: 1 }), (error) => error instanceof AgentError && error.code === 'REPLICA_POOL_EXHAUSTED');
 
       first.close();
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      const granted = await claim(second, 'op-second', 'fail-demo', { maxReplicas: 1 });
+      const granted = await claimUntilGranted(second, 'op-second', 'fail-demo', { maxReplicas: 1 });
       assert.ok(granted.claimId);
+      await release(second, granted.claimId);
     } finally {
       second.close();
       first.close();
@@ -87,6 +108,7 @@ describe('recovery after a dead controller (FAIL-01)', { skip: !available && `ag
       assert.equal(status.generation, workspace.generation);
       const after = await claim(second, 'op-after', 'fail-demo', { prefer: 0, maxReplicas: 1, createDerived: false });
       assert.ok(after.claimId);
+      await release(second, after.claimId);
     } finally {
       second.close();
     }
@@ -108,6 +130,7 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
         (error) => error instanceof AgentError && error.code === 'PLAN_MISMATCH',
       );
       await client.request('sync.abort', { txnId: begin.txnId, claimId: planLease.claimId });
+      await release(client, planLease.claimId);
     } finally {
       client.close();
     }
@@ -129,6 +152,7 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
       const put = await client.request('blob.put', { txnId: begin.txnId, digest, size: 3 });
       await assert.rejects(client.upload(put.streamId, Buffer.from('abc')), (error) => error instanceof AgentError && error.code === 'BLOB_CORRUPT');
       await client.request('sync.abort', { txnId: begin.txnId, claimId: blobLease.claimId });
+      await release(client, blobLease.claimId);
     } finally {
       client.close();
     }
@@ -148,6 +172,7 @@ describe('refusals (SYNC-06, SYNC-07, WS-04)', { skip: !available && `agent bina
         }),
         (error) => error instanceof AgentError && error.code === 'GENERATION_MISMATCH',
       );
+      await release(client, genLease.claimId);
     } finally {
       client.close();
     }
