@@ -147,7 +147,8 @@ fn migrate_workspace(state_dir: &Path) -> Result<(), String> {
     };
     let old = marker(&root, OLD_MARKER);
     let new = marker(&root, NEW_MARKER);
-    if old.exists() {
+    let legacy = old.exists();
+    if legacy {
         if new.exists() {
             return Err(conflict(&old, &new));
         }
@@ -160,8 +161,14 @@ fn migrate_workspace(state_dir: &Path) -> Result<(), String> {
         })?;
     }
 
-    migrate_derived(&state_dir, &old, &new)?;
-    remove_cache(&state_dir.join(STAT_FILE))?;
+    migrate_derived(state_dir, &old, &new)?;
+    if legacy {
+        // Only a real 0.15 -> 0.16 marker rename drops the cache. A current workspace keeps its
+        // trusted baseline across agent starts; deleting it would make every no-op rehash the
+        // whole managed tree. A crash between the rename and this removal is covered by the cache
+        // schema: the old file no longer describes a trusted baseline and is rebuilt.
+        remove_cache(&state_dir.join(STAT_FILE))?;
+    }
     Ok(())
 }
 
@@ -233,8 +240,10 @@ fn migrate_derived(state_dir: &Path, old: &Path, new: &Path) -> Result<(), Strin
                     state_file.display()
                 )
             })?;
+            // Only a derived replica whose stored root actually moved loses its cache. Every other
+            // cache stays a valid baseline across agent starts.
+            remove_cache(&entry.path().join(STAT_FILE))?;
         }
-        remove_cache(&entry.path().join(STAT_FILE))?;
     }
     Ok(())
 }
@@ -590,6 +599,67 @@ mod tests {
 
         assert!(error.contains("MIGRATION_BLOCKED"), "{error}");
         assert!(state.join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn a_current_stat_cache_survives_a_normal_start() {
+        let home = temp("current-cache");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, NEW_MARKER)).unwrap();
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
+        let cache =
+            "{\"schema\":1,\"generation\":1,\"manifestDigest\":\"sha256:00\",\"entries\":[]}";
+        fs::write(state.join(STAT_FILE), cache).unwrap();
+        let derived = state.join(REPLICAS).join("1");
+        fs::create_dir_all(&derived).unwrap();
+        write_json(
+            &derived.join(STATE_FILE),
+            &workspace_state(
+                &marker(&root, NEW_MARKER).join(REPLICAS).join("1"),
+                serde_json::json!({}),
+            ),
+        );
+        fs::write(derived.join(STAT_FILE), cache).unwrap();
+
+        migrate(&home.0, None).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(state.join(STAT_FILE)).unwrap(),
+            cache,
+            "a current workspace keeps its trusted stat baseline across a start"
+        );
+        assert_eq!(
+            fs::read_to_string(derived.join(STAT_FILE)).unwrap(),
+            cache,
+            "an unmoved derived replica keeps its cache too"
+        );
+    }
+
+    #[test]
+    fn a_legacy_migration_still_drops_the_workspace_stat_cache() {
+        let home = temp("legacy-cache");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, OLD_MARKER)).unwrap();
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
+        fs::write(state.join(STAT_FILE), "legacy cache").unwrap();
+
+        migrate(&home.0, None).unwrap();
+
+        assert!(marker(&root, NEW_MARKER).exists());
+        assert!(
+            !state.join(STAT_FILE).exists(),
+            "a renamed 0.15 workspace starts without its old cache"
+        );
     }
 
     #[test]
