@@ -245,24 +245,41 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
     }
   });
 
-  test('a plain exec restores a deleted managed file without a sync policy', { timeout: 60_000 }, async () => {
-    const workspaceId = 'plain-exec-restore';
+  test('a managed exec without a policy is refused; a never run restores a deleted managed file under the project policy', { timeout: 60_000 }, async () => {
+    const workspaceId = 'policy-bound-exec';
     const root = rootFor(workspaceId);
-    const source = sourceTree(workspaceId, { 'keep.txt': 'still managed\n' });
+    const source = sourceTree(workspaceId, {
+      'keep.txt': 'still managed\n',
+      'excluded.txt': 'pinned\n',
+    });
     const client = await connectProcess(binary);
     try {
       await syncWorkspace(client, {
         mode: 'apply', workspaceId, source, root, excludes: [],
       });
+      const committed = JSON.parse(fs.readFileSync(path.join(stateOf(workspaceId), 'manifest.json'), 'utf8'));
+      assert.equal(committed.entries.some((entry) => entry.path === 'excluded.txt'), true);
       fs.rmSync(path.join(root, 'keep.txt'));
-      // A plain exec takes no source or policy; it verifies and repairs the last committed
-      // managed manifest, so the deleted managed file is restored from the store.
-      const result = await execCommand(client, {
-        workspaceId, root, argv: ['cat', 'keep.txt'], owner: 'session:plain-exec',
+      fs.writeFileSync(path.join(root, 'excluded.txt'), 'LOCAL\n');
+      // A managed exec without the project policy is refused before any claim; it cannot
+      // verify or repair the committed managed manifest without knowing the excludes.
+      await assert.rejects(execCommand(client, {
+        workspaceId, root, argv: ['cat', 'keep.txt'], owner: 'session:policy-exec',
+      }), (error) => error.code === 'INVALID_REQUEST' && /sync policy/.test(error.message));
+      assert.equal(fs.existsSync(path.join(root, 'keep.txt')), false);
+
+      // A never run carries the current policy: the deleted managed file is restored, while a
+      // path the policy now excludes is filtered out of the materialized manifest and stays local.
+      const config = { ...workspaceConfig(workspaceId, source), excludes: ['excluded.txt'] };
+      const result = await runWorkspace(client, config, hostFor(root), {
+        argv: ['sh', '-c', 'cat keep.txt; printf "|"; cat excluded.txt'],
+        sync: 'never',
+        owner: 'session:policy-never',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.stdout.toString('utf8'), 'still managed\n');
+      assert.equal(result.exec.stdout.toString('utf8'), 'still managed\n|LOCAL\n');
       assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'still managed\n');
+      assert.equal(fs.readFileSync(path.join(root, 'excluded.txt'), 'utf8'), 'LOCAL\n');
     } finally {
       client.close();
     }

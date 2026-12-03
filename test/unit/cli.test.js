@@ -327,6 +327,60 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
   });
 });
 
+describe('CLI exec through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('tug exec is a never run, keeps an excluded replica file and keeps the --json keys', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'exec-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
+      name: 'exec-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: ['cache/'],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+
+    const sync = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'local', '--apply', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(sync.status, 0, sync.stderr);
+    fs.mkdirSync(path.join(remoteRoot, 'cache'), { recursive: true });
+    fs.writeFileSync(path.join(remoteRoot, 'cache/blob'), 'BLOB\n');
+
+    const text = spawnSync(process.execPath, [
+      cli, 'exec', '--host', 'local', '--config-dir', configDir, '--', 'sh', '-c', 'cat cache/blob',
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(text.status, 0, text.stderr);
+    assert.equal(text.stdout, 'BLOB\n');
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
+
+    const json = spawnSync(process.execPath, [
+      cli, 'exec', '--host', 'local', '--json', '--config-dir', configDir, '--', 'true',
+    ], { cwd: project, encoding: 'utf8', env });
+    assert.equal(json.status, 0, json.stderr);
+    const output = JSON.parse(json.stdout);
+    assert.deepEqual(
+      Object.keys(output).sort(),
+      ['exitCode', 'generation', 'jobId', 'manifestDigest', 'replicaId', 'state'],
+    );
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
+  });
+});
+
 describe('CLI workspaces own through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
   test('lists the foreign paths and grants only with --yes', () => {
     const root = fs.mkdtempSync(path.join(tmp, 'own-cli-'));

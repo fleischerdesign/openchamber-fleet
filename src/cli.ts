@@ -90,7 +90,11 @@ export async function main(argv: readonly string[]): Promise<void> {
           process.stderr.write(`  ${String(entry.action ?? 'delete').padEnd(9)} ${String(entry.path ?? '')}\n`);
         }
         if (error.details.truncated === true) process.stderr.write('  …\n');
-        process.stderr.write('run `tug workspaces own --yes` to review and grant the full list\n');
+        if (error.details.grantable === false) {
+          process.stderr.write('run `tug run` (or `tug sync --plan`) to review; a run without synchronization cannot grant\n');
+        } else {
+          process.stderr.write('run `tug workspaces own --yes` to review and grant the full list\n');
+        }
       }
       process.exitCode = exitCodeFor(error.code);
     } else if (error instanceof TugError) {
@@ -826,17 +830,27 @@ async function cmdExec(parsed: Parsed): Promise<void> {
   const cwd = typeof parsed.flags.get('cwd') === 'string' ? String(parsed.flags.get('cwd')) : undefined;
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
-    const result = await execCommand(client, {
-      workspaceId: config.name,
-      root: host.root,
-      argv,
-      cwd,
-      env,
-      timeoutMs,
-      owner: processOwner(),
-      ...hostPolicy(host),
-      unmanaged: flagSet(parsed.flags, 'scratch'),
-    });
+    const result = flagSet(parsed.flags, 'scratch')
+      ? await execCommand(client, {
+        workspaceId: config.name,
+        root: host.root,
+        argv,
+        cwd,
+        env,
+        timeoutMs,
+        owner: processOwner(),
+        ...hostPolicy(host),
+        unmanaged: true,
+      })
+      : (await runWorkspace(client, config, host, {
+        argv,
+        cwd,
+        env,
+        timeoutMs,
+        sync: 'never',
+        owner: processOwner(),
+        ...hostPolicy(host),
+      })).exec!;
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
     if (result.replicaId !== undefined) process.stderr.write(`replica ${result.replicaId}\n`);

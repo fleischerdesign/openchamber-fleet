@@ -1083,7 +1083,7 @@ export async function ensureReplica(
   client: AgentClient,
   claim: ReplicaClaim,
   desiredManifestDigest: string,
-  policy: SyncPolicy = { excludes: [] },
+  policy: SyncPolicy,
 ): Promise<MaterializedClaim> {
   let txnId: string | undefined;
   try {
@@ -1436,9 +1436,12 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
         await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
         unmanaged = true;
       } else {
+        if (options.syncPolicy === undefined) {
+          throw new AgentError('INVALID_REQUEST', 'a managed exec without a supplied claim needs the project sync policy; use runWorkspace with sync "never"');
+        }
         await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
         // Every claim carries one compiled matcher and excludes only.
-        const excludes = options.syncPolicy?.excludes ?? [];
+        const excludes = options.syncPolicy.excludes;
         const matcherDigest = await compileMatcherDigest(client, excludes);
         claim = await acquireClaim(client, {
           workspaceId: options.workspaceId,
@@ -1475,12 +1478,10 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
           )
       );
     if (mustMaterialize) {
-      materialized = await ensureReplica(
-        client,
-        activeClaim,
-        desiredDigest,
-        options.syncPolicy ?? { excludes: [] },
-      );
+      if (options.syncPolicy === undefined) {
+        throw new AgentError('INTERNAL', 'a supplied-claim exec cannot materialize without the project sync policy; pass the preparing sync policy');
+      }
+      materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy);
     }
     if (options.assertOwnership !== undefined && !options.assertOwnership()) {
       throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
@@ -1614,8 +1615,21 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
     };
   } catch (error) {
     if (ownClaim) await claim?.release();
+    if (error instanceof AgentError && error.code === 'OWNERSHIP_REQUIRED') throw execOwnershipError(error);
     throw error;
   }
+}
+
+/** A run without synchronization cannot grant ownership, so its refusal must not invite one. */
+function execOwnershipError(error: AgentError): AgentError {
+  const count = typeof error.details.count === 'number' ? error.details.count : 'Some';
+  const replica = error.details.replicaId ?? '?';
+  return new AgentError('OWNERSHIP_REQUIRED',
+    `${count} path(s) in replica ${replica} are not managed by Tug, and a run without synchronization `
+    + `(tug_exec, tug_run sync=never, or a background job start) never grants ownership. `
+    + `Run tug_run with sync=auto (CLI: tug run) to review them in a plan. Do not delete them by hand `
+    + `and do not switch to target="scratch" to work around this.`,
+    false, { ...error.details, grantable: false, operation: 'exec' });
 }
 
 export async function execCommand(client: AgentClient, options: ExecOptions): Promise<ExecResult> {

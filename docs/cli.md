@@ -86,8 +86,8 @@ non-excluded untracked paths are swept by the invariant; excluded, mount and
 retained-content paths remain. A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
 manifest at the same generation; a real change bumps it. The run and exec text output includes `replica N`, and `--json` includes
 `replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `tug_run` has the same
-semantics and returns a structured result, including the sync summary. `tug exec` remains the raw
-no-sync variant and also claims existing replicas only.
+semantics and returns a structured result, including the sync summary. `tug exec` is `tug run --sync
+never` and also claims existing replicas only.
 
 `tug run --host auto --tag linux -- cargo test` selects the first configured host carrying every
 requested tag. The selection is an agent decision; there is no UI sync switch.
@@ -269,12 +269,10 @@ exit 0
 - `--timeout` defaults to the job's own timeout at the agent (none if omitted; the controller waits).
 - stdout and stderr are streamed and printed; `--json` adds the job record.
 
-A plain `tug exec` (the `tug_exec` tool) takes no source and no sync policy. It verifies the
-claimed replica against its last committed managed manifest and may restore missing managed files
-from the store, so a path that the current configuration excludes can still be restored by a plain
-exec when the committed manifest still manages it. Policy materialization applies the excludes on background and foreground `never` runs; a
-changed exclude takes effect on the next sync (`tug sync` or `tug run` with sync) or a `never`
-run.
+`tug exec` (the `tug_exec` tool) is `tug run --sync never`: the claim carries the project's
+excludes, verifies and repairs the committed manifest filtered by them, and never touches an
+excluded path. A changed exclusion takes effect on the next exec. A managed exec without the
+project sync policy is refused with `INVALID_REQUEST` before any claim.
 
 ## Fetch
 

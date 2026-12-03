@@ -222,6 +222,7 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
       root: replica,
       argv: ['sh', '-c', 'cat src/app.txt; printf err >&2; exit 3'],
       timeoutMs: 30_000,
+      syncPolicy: { excludes: [] },
     });
     assert.equal(result.state, 'failed');
     assert.equal(result.exitCode, 3);
@@ -237,6 +238,7 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
       root: replica,
       argv: ['sh', '-c', 'printf started; sleep 5'],
       timeoutMs: 30_000,
+      syncPolicy: { excludes: [] },
       onProgress: (update) => progress.push(update),
     });
     try {
@@ -260,6 +262,7 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
       root: replica,
       argv: ['sh', '-c', `sleep 2; printf leaked > ${JSON.stringify(marker)}`],
       timeoutMs: 30_000,
+      syncPolicy: { excludes: [] },
     });
     const settled = handle.result.catch(() => {});
     await connection.request('session.shutdown', {});
@@ -275,6 +278,7 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
       root: replica,
       argv: ['sh', '-c', 'printf artifact > out.txt'],
       timeoutMs: 30_000,
+      syncPolicy: { excludes: [] },
     });
     const dest = path.join(base, 'download');
     fs.mkdirSync(dest, { recursive: true });
@@ -516,6 +520,7 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
       root: replica,
       argv: ['true'],
       cwd: '..',
+      syncPolicy: { excludes: [] },
     }), /PATH_UNSAFE|unsafe path|escape/i);
     const local = path.join(base, 'traversal.txt');
     fs.writeFileSync(local, 'x');

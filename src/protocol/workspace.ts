@@ -75,10 +75,10 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
     const directory = relative === '' ? root : path.join(root, relative);
     // Buffer names keep a non-UTF-8 name addressable: decoding first would turn it into U+FFFD and
     // the following lstat would fail with ENOENT instead of reporting the entry.
-    const children = await fsp.readdir(directory, { encoding: 'buffer', withFileTypes: true });
-    children.sort((left, right) => compareNames(Buffer.from(left.name), Buffer.from(right.name)));
+    const children = await fsp.readdir(directory, { encoding: 'buffer' });
+    children.sort(compareNames);
     for (const child of children) {
-      const rawName = Buffer.from(child.name);
+      const rawName = child;
       const name = rawName.toString('utf8');
       const rawRelative = relative === ''
         ? rawName

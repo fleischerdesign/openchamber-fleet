@@ -524,6 +524,136 @@ export default {
     await registry.recoverInterrupted();
     registry.watchSessionDeletion();
 
+    /** One foreground execution body shared by tug_run and tug_exec; callers assert permissions. */
+    const runForeground = async (
+      context: ToolContext | undefined,
+      config: WorkspaceConfig,
+      host: HostConfig,
+      exec: ValidatedExec,
+      selected: 'workspace' | 'scratch',
+      options: { sync: RunSyncMode; extra: readonly string[] },
+    ): Promise<Awaited<ReturnType<typeof runWorkspace>>> => {
+      const progress = progressReporter(context);
+      if (selected === 'scratch') {
+        const result = await withClient(host, context, (client) => execCommand(client, {
+          workspaceId: config.name,
+          root: host.root,
+          argv: exec.argv,
+          cwd: exec.cwd,
+          env: exec.env,
+          timeoutMs: exec.timeoutMs,
+          owner: ownerOf(context),
+          ...hostPolicy(host),
+          unmanaged: true,
+          signal: context?.signal,
+          onProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+        }), { closeOnAbort: false });
+        return { state: result.state, sync: null, exec: result };
+      }
+      return withClient(host, context, (client) => runWorkspace(client, config, host, {
+        cwd: exec.cwd,
+        env: exec.env,
+        timeoutMs: exec.timeoutMs,
+        sync: options.sync,
+        excludes: options.extra,
+        owner: ownerOf(context),
+        ...hostPolicy(host),
+        signal: context?.signal,
+        onSyncProgress: (update: SyncProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+        argv: exec.argv,
+        unmanaged: false,
+        onExecProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+      }), { closeOnAbort: false });
+    };
+
+    /** One background start body shared by tug_run and tug_exec; callers assert permissions. */
+    const startBackground = async (
+      context: ToolContext | undefined,
+      config: WorkspaceConfig,
+      host: HostConfig,
+      exec: ValidatedExec,
+      selected: 'workspace' | 'scratch',
+      options: { sync: RunSyncMode; extra: readonly string[] },
+    ): Promise<{ record: StoredJob | null; result: ToolResult }> => {
+      const progress = progressReporter(context);
+      const prepared = selected === 'scratch'
+        ? { sync: null, required: false, pin: null, syncPolicy: null }
+        : await withClient(host, context, (client) => prepareBackgroundRun(client, config, host, {
+          cwd: exec.cwd,
+          env: exec.env,
+          timeoutMs: exec.timeoutMs,
+          sync: options.sync,
+          excludes: options.extra,
+          owner: ownerOf(context),
+          ...hostPolicy(host),
+          signal: context?.signal,
+          onSyncProgress: (update: SyncProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+          argv: exec.argv,
+        }), { closeOnAbort: false });
+      const syncOnly = syncOnlyState(options.sync, prepared.required);
+      if (syncOnly !== null) {
+        return {
+          record: null,
+          result: jsonResult(runOutput(
+            config,
+            host,
+            exec.argv,
+            true,
+            syncOnly,
+            prepared.sync,
+            null,
+            '',
+            false,
+            selected,
+          )),
+        };
+      }
+      const record = await registry.start({
+        config,
+        host,
+        sessionID: sessionIDOf(context),
+        argv: exec.argv,
+        cwd: exec.cwd,
+        env: exec.env,
+        timeoutMs: exec.timeoutMs,
+        ...(typeof prepared.sync?.generation === 'number' ? { expectedGeneration: prepared.sync.generation } : {}),
+        ...(typeof prepared.sync?.manifestDigest === 'string'
+          ? { expectedManifestDigest: prepared.sync.manifestDigest }
+          : {}),
+        ...(typeof prepared.sync?.replicaId === 'number' ? { preferReplica: prepared.sync.replicaId } : {}),
+        ...(prepared.pin === null ? {} : { pinId: prepared.pin.pinId, pinExpiresAt: prepared.pin.expiresAt }),
+        ...(prepared.syncPolicy === null ? {} : { syncPolicy: prepared.syncPolicy }),
+        owner: ownerOf(context),
+        ...hostPolicy(host),
+        target: selected,
+        startupSignal: context?.signal,
+        ...connectionOptionsFor(host.transport, agentPath()),
+      });
+      return {
+        record,
+        result: jsonResult(runOutput(
+          config,
+          host,
+          exec.argv,
+          true,
+          record.state,
+          prepared.sync,
+          null,
+          record.jobId,
+          record.supervised === true,
+          selected,
+          record.replicaId,
+        ), {
+          host: host.alias,
+          target: selected,
+          jobId: record.jobId,
+          background: true,
+          supervised: record.supervised === true,
+          state: record.state,
+        }),
+      };
+    };
+
     await ctx.tool.transform((tools) => {
       tools.add({
         name: 'tug_status',
@@ -909,48 +1039,27 @@ export default {
           await assertShellPermission(ctx, context, exec, { target: selected, background: input.background === true });
 
           if (input.background === true) {
-            const record = await registry.start({
-              config,
-              host,
-              sessionID: sessionIDOf(context),
-              argv: exec.argv,
-              cwd: exec.cwd,
-              env: exec.env,
-              timeoutMs: exec.timeoutMs,
-              target: selected,
-              owner: ownerOf(context),
-              ...hostPolicy(host),
-              startupSignal: context?.signal,
-              ...connectionOptionsFor(host.transport, agentPath()),
-            });
-            return jsonResult(backgroundExecOutput(config, host, exec.argv, record), {
+            const started = await startBackground(context, config, host, exec, selected, { sync: 'never', extra: [] });
+            if (started.record === null) {
+              throw new AgentError('INTERNAL', 'a sync=never background exec did not start');
+            }
+            return jsonResult(backgroundExecOutput(config, host, exec.argv, started.record), {
               host: host.alias,
-              jobId: record.jobId,
+              jobId: started.record.jobId,
               background: true,
-              supervised: record.supervised === true,
+              supervised: started.record.supervised === true,
             });
           }
 
-          const progress = progressReporter(context);
-          const result = await withClient(host, context, (client) => execCommand(client, {
-            workspaceId: config.name,
-            root: host.root,
-            argv: exec.argv,
-            cwd: exec.cwd,
-            env: exec.env,
-            timeoutMs: exec.timeoutMs,
-            owner: ownerOf(context),
-            ...hostPolicy(host),
-            createDerived: false,
-            unmanaged: selected === 'scratch',
-            signal: context?.signal,
-            onProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-          }), { closeOnAbort: false });
-          return jsonResult({ ...execOutput(config, host, exec.argv, false, result), target: selected }, {
+          const result = await runForeground(context, config, host, exec, selected, { sync: 'never', extra: [] });
+          if (result.exec === null) {
+            throw new AgentError('INTERNAL', 'a sync=never exec produced no execution result');
+          }
+          return jsonResult({ ...execOutput(config, host, exec.argv, false, result.exec), target: selected }, {
             host: host.alias,
-            jobId: result.jobId,
-            exitCode: result.exitCode,
-            state: result.state,
+            jobId: result.exec.jobId,
+            exitCode: result.exec.exitCode,
+            state: result.exec.state,
           });
         },
       });
@@ -1039,106 +1148,14 @@ export default {
           });
           await assertPermission(ctx, context, 'tug.run', [descriptor], metadata, [descriptor]);
 
-          const progress = progressReporter(context);
-          const common = {
-            ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
-            env: exec.env,
-            ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
-            sync: syncMode,
-            excludes: extra,
-            owner: ownerOf(context),
-            ...hostPolicy(host),
-            signal: context?.signal,
-            onSyncProgress: (update: SyncProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-          };
-
           if (background) {
             await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes });
-            const prepared: Awaited<ReturnType<typeof prepareBackgroundRun>> = selected === 'scratch'
-              ? { sync: null, required: false, pin: null, syncPolicy: null }
-              : await withClient(host, context, (client) => prepareBackgroundRun(client, config, host, {
-                ...common,
-                argv: exec.argv,
-              }), { closeOnAbort: false });
-            const syncOnly = syncOnlyState(syncMode, prepared.required);
-            if (syncOnly !== null) {
-              return jsonResult(runOutput(
-                config,
-                host,
-                exec.argv,
-                true,
-                syncOnly,
-                prepared.sync,
-                null,
-                '',
-                false,
-                selected,
-              ));
-            }
-            const record = await registry.start({
-              config,
-              host,
-              sessionID: sessionIDOf(context),
-              argv: exec.argv,
-              cwd: exec.cwd,
-              env: exec.env,
-              timeoutMs: exec.timeoutMs,
-              ...(typeof prepared.sync?.generation === 'number' ? { expectedGeneration: prepared.sync.generation } : {}),
-              ...(typeof prepared.sync?.manifestDigest === 'string'
-                ? { expectedManifestDigest: prepared.sync.manifestDigest }
-                : {}),
-              ...(typeof prepared.sync?.replicaId === 'number' ? { preferReplica: prepared.sync.replicaId } : {}),
-              ...(prepared.pin === null ? {} : { pinId: prepared.pin.pinId, pinExpiresAt: prepared.pin.expiresAt }),
-              ...(prepared.syncPolicy === null ? {} : { syncPolicy: prepared.syncPolicy }),
-              owner: ownerOf(context),
-              ...hostPolicy(host),
-              target: selected,
-              startupSignal: context?.signal,
-              ...connectionOptionsFor(host.transport, agentPath()),
-            });
-            return jsonResult(runOutput(
-              config,
-              host,
-              exec.argv,
-              true,
-              record.state,
-              prepared.sync,
-              null,
-              record.jobId,
-              record.supervised === true,
-              selected,
-              record.replicaId,
-            ), {
-              host: host.alias,
-              target: selected,
-              jobId: record.jobId,
-              background: true,
-              supervised: record.supervised === true,
-              state: record.state,
-            });
+            const started = await startBackground(context, config, host, exec, selected, { sync: syncMode, extra });
+            return started.result;
           }
 
           await assertShellPermission(ctx, context, exec, { target: selected, background: false, sync: syncMode, excludes });
-          const result = selected === 'scratch'
-            ? await withClient(host, context, (client) => execCommand(client, {
-              workspaceId: config.name,
-              root: host.root,
-              argv: exec.argv,
-              cwd: exec.cwd,
-              env: exec.env,
-              timeoutMs: exec.timeoutMs,
-              owner: ownerOf(context),
-              ...hostPolicy(host),
-              unmanaged: true,
-              signal: context?.signal,
-              onProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-            }), { closeOnAbort: false }).then((exec) => ({ state: exec.state, sync: null, exec }))
-            : await withClient(host, context, (client) => runWorkspace(client, config, host, {
-              ...common,
-              argv: exec.argv,
-              unmanaged: false,
-              onExecProgress: (update: ExecProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-            }), { closeOnAbort: false });
+          const result = await runForeground(context, config, host, exec, selected, { sync: syncMode, extra });
           return jsonResult(runOutput(config, host, exec.argv, false, result.state, result.sync, result.exec, result.exec?.jobId ?? '', false, selected), {
             host: host.alias,
             target: selected,

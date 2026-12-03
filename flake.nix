@@ -75,7 +75,7 @@
           pname = "tug";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-o6eYiAK5kifgBvKmXO82pJJnZNzxpNXo2j2GwbshF9g=";
+          npmDepsHash = "sha256-z0+YN59+a+Y/r94Z5wgtAGQFQKMiwvy4+850TjZo4Cs=";
           buildPhase = ''
             npm run build
           '';
@@ -143,18 +143,19 @@
             version = packageVersion;
             src = self;
             doCheck = true;
-            npmDepsHash = "sha256-o6eYiAK5kifgBvKmXO82pJJnZNzxpNXo2j2GwbshF9g=";
+            npmDepsHash = "sha256-z0+YN59+a+Y/r94Z5wgtAGQFQKMiwvy4+850TjZo4Cs=";
             nativeBuildInputs = with pkgs; [
               openssh
               git
               bash
               coreutils
+              bun
             ];
             checkPhase = ''
               # Test fixtures are executed as programs; a sandbox has no /usr/bin/env, so rewrite
               # their shebangs to the store paths the build already provides.
               patchShebangs test/fixtures
-              TUG_AGENT_BIN=${mkAgent pkgs}/bin/tug-agent node --test 'test/**/*.test.js'
+              TUG_BUN_BIN=${pkgs.bun}/bin/bun TUG_REQUIRE_BUN=1 TUG_AGENT_BIN=${mkAgent pkgs}/bin/tug-agent node --test 'test/**/*.test.js'
             '';
             installPhase = ''
               mkdir -p $out
