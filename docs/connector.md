@@ -33,6 +33,12 @@ every live session. Restart it explicitly when you want the new configuration to
 systemctl restart tug-connector
 ```
 
+One setting does not need that restart: `agentPackage`. The module writes the package to the stable
+path `/etc/tug/agent` and the connector config points there, so a switch replaces the target in
+place and every session started afterwards uses the new generation's agent. Sessions that were
+already running keep the binary they started with. Everything else in the config — including
+`agentEnv`, `bind`, `relay` and the limits — is read when the connector starts.
+
 ## Node key and identity
 
 The connector creates its key at `keyFile` (default

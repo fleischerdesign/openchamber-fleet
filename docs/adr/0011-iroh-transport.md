@@ -224,6 +224,18 @@ plugin implements the reader and the drain.
   module owns the unit.
 - Payload and workspace data are protected on the wire. The node and the relay's metadata are not.
 
+## Amendment (0.16.6): agent across switches
+
+`restartIfChanged = false` keeps the connector process across a switch, and the connector reads its
+config once at startup. With `agent` pointing at a store path, an iroh host therefore kept spawning
+the agent from the release the connector was started under: after a fleet upgrade it reported the
+previous agent while the rest of the fleet had switched.
+
+The module now installs the agent at the stable path `/etc/tug/agent` and the connector config
+points there. A switch replaces that symlink's target in place, so sessions started afterwards use
+the new generation's agent; running sessions keep the binary they started with. The connector still
+needs an explicit restart when `agentEnv`, `bind`, `relay` or a limit changes.
+
 ## Test evidence
 
 - S1: Rust loopback tests with relay and discovery disabled: a full 1.3 session, byte equality,

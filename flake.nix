@@ -221,6 +221,11 @@
             assert inlineConfig.allowlist == "/etc/tug/allowlist";
             assert fileConfig.allowlist == "/etc/tug/allowlist";
             assert fileEvaluated.config.environment.etc ? "tug/allowlist";
+            # The connector reads `agent` once at startup, so the module points it at a stable
+            # path that every switch replaces; a store path would pin the started generation.
+            assert inlineConfig.agent == "/etc/tug/agent";
+            assert fileConfig.agent == "/etc/tug/agent";
+            assert evaluated.config.environment.etc ? "tug/agent";
             pkgs.runCommand "connector-module-check" { } ''
               mkdir -p $out old new
               printf 'key-material\n' > old/iroh.key
