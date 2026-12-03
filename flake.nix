@@ -75,7 +75,7 @@
           pname = "tug";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-z0+YN59+a+Y/r94Z5wgtAGQFQKMiwvy4+850TjZo4Cs=";
+          npmDepsHash = "sha256-Y34m/PQzSR+Oj1OoR6K8PbNXsjCn6xBCVjuIThbkmhA=";
           buildPhase = ''
             npm run build
           '';
@@ -143,7 +143,7 @@
             version = packageVersion;
             src = self;
             doCheck = true;
-            npmDepsHash = "sha256-z0+YN59+a+Y/r94Z5wgtAGQFQKMiwvy4+850TjZo4Cs=";
+            npmDepsHash = "sha256-Y34m/PQzSR+Oj1OoR6K8PbNXsjCn6xBCVjuIThbkmhA=";
             nativeBuildInputs = with pkgs; [
               openssh
               git
