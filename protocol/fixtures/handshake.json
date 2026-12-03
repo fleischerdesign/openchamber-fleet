@@ -17,7 +17,7 @@
               },
               "client": {
                 "name": "tug",
-                "version": "0.16.3",
+                "version": "0.16.4",
                 "instance": "test"
               },
               "capabilities": [
