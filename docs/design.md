@@ -150,7 +150,9 @@ in-memory preview for `mode=plan`.
   path uses ino/size/mtime/ctime. A missing path is recorded as missing; a missing or stale baseline
   is re-verified by content hash against the manifest, repaired, and only then recaptured. A
   corrupt stat cache is derived-data corruption and rebuilds the same way; corrupt state, manifest
-  or journal files are `STORE_CORRUPT`.
+  or journal files are `STORE_CORRUPT`. A valid cache survives agent restarts: only a legacy
+  `fleet` migration (or a cache whose `schema` is missing or not the current one) discards it, so a
+  warm no-op verifies by lstat alone instead of hashing the managed tree again on every start.
 - `sync.plan` adds every desired file blob missing from the store to `needed`, even for unchanged
   paths. The controller uploads `needed` even when `changes` is empty. That is how an adopted or
   old-agent workspace completes the store, and why a no-op `sync.begin` requires every blob to be

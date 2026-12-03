@@ -47,8 +47,9 @@ SSH stdio or tug-iroh  ───────────────────
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
    there. For an iroh host, install `tug-connector` and enable the NixOS module instead; see
    [docs/connector.md](docs/connector.md).
-4. Open the Tug panel, add the host and project, and use the fourteen tools from any OpenCode session.
-   Normal work uses `tug_run`: it synchronizes the workspace first when it changed, then executes.
+4. Open the Tug panel, add the host and project, and use the thirteen tools from any OpenCode session.
+   Normal work uses `tug_run`: it scans the local checkout once, synchronizes the workspace when it
+   changed, then executes one command there.
 
 The extension bundles the controller and the OpenCode plugin. The `tug` CLI is optional. A ZIP or
 folder install runs from OpenChamber's writable extension catalog and needs no Nix.
@@ -90,8 +91,10 @@ there is no export/import step and no loss of replicas or identity.
   If both names exist, Tug refuses to start with `MIGRATION_CONFLICT` and names both paths.
 - **Node state.** `~/.local/state/fleet-agent` becomes `~/.local/state/tug-agent`, and each
   workspace's `<root>.fleet` becomes `<root>.tug`. Derived replica `state.json` roots are rewritten
-  atomically and `stat.json` caches are dropped. An open journal refuses the migration
-  (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first.
+  atomically and `stat.json` caches are dropped. An open journal in the legacy `fleet-agent` root,
+  or in a workspace that still carries the `fleet` marker, refuses the migration
+  (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first. A journal written by Tug
+  itself is recovery state and never blocks startup.
 - **Connector key.** The NixOS module copies `/var/lib/openchamber-fleet-connector/iroh.key` to
   `/var/lib/tug-connector/iroh.key` before the first start (root, mode 0600) and leaves
   the old file in place, so node identity and controller pins survive.
@@ -120,7 +123,7 @@ at the same generation, so a snapshot is identified by `(generation, manifestDig
 replicas are evicted opportunistically at claim time, not by a background timer; a claim racing an
 eviction rechecks identity and never takes a recreated empty tree. Foreground `never` on an adopted
 workspace verifies without a store; an unpublished filtered manifest is `SYNC_REQUIRED`. The
-agent-facing tools are `tug_init`, `tug_run`, `tug_sync`, `tug_exec`, `tug_fetch`,
+agent-facing tools are `tug_init`, `tug_run`, `tug_sync`, `tug_fetch`,
 `tug_upload`, `tug_download`, `tug_hosts`, `tug_status`, `tug_jobs`, `tug_job_status`,
 `tug_job_cancel`, `tug_recover` and `tug_gc`.
 
@@ -160,11 +163,11 @@ until `tug init` or `tug_init`; it never silently borrows another project. A leg
 is never required.
 
 Without OpenChamber, install the npm package and add `@fleischerdesign/tug/plugin` to OpenCode's plugin
-list. That path provides the fourteen tools and the CLI, but not the OpenChamber panel or status section.
+list. That path provides the thirteen tools and the CLI, but not the OpenChamber panel or status section.
 
-`tug_run` and `tug_exec` accept `background: true`. The tool returns a `jobId`, the agent can end
-its turn, and the plugin resumes the same session through OpenCode's official `session.synthetic` API
-when the job finishes. `tug_jobs` lists the session's jobs; `tug_job_status` and
+`tug_run` accepts `background: true`. The tool returns a `jobId`, the agent can end its turn, and
+the plugin resumes the same session through OpenCode's official `session.synthetic` API when the job
+finishes. `tug_jobs` lists the session's jobs; `tug_job_status` and
 `tug_job_cancel` inspect and cancel them. A terminal job whose notification was not delivered is
 re-notified once after a plugin restart.
 
@@ -179,8 +182,8 @@ orphan is left behind.
 
 Without the extension service (the npm-only plugin path), background jobs fall back to the 0.5.0
 runtime-bound implementation and report `supervised: false`. `tug_jobs` and `tug_job_status` show
-which mode a job used. The approval model is unchanged: `tug.run`/`tug.exec` and `shell` are
-evaluated before the request is written; the supervisor executes only the approved argv.
+which mode a job used. The approval model is unchanged: `tug.run` and `shell` are evaluated before
+the request is written; the supervisor executes only the approved argv.
 
 ### Detached job state
 
@@ -203,14 +206,20 @@ for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.
 it itself.
 
 Permissions follow OpenCode rules. The policy-driven tool actions are `tug.init`, `tug.sync`,
-`tug.own`, `tug.run`, `tug.exec`, `tug.recover`, `tug.job.cancel` and `tug.gc`; `shell`, `read`,
-`edit` and `external_directory` remain the standard host permissions. `tug_init` asks `tug.init`
-before writing the project file; an existing file asks for nothing. `tug_run` evaluates the
-combined sync-and-run descriptor under `tug.run` and the exact command under `shell`; raw
-`tug_exec` uses `tug.exec` and `shell`. Fetch evaluates `edit` and `external_directory`; sync
-apply asks `tug.sync`, and an ownership grant additionally asks `tug.own` with the plan's matcher
-digest, foreign digest, count and sample paths. A strict user can allow `tug.sync` but deny
-`tug.own`. Status, planning and recovery inspection are read-only.
+`tug.own`, `tug.run`, `tug.recover`, `tug.job.cancel`, `tug.gc`, `tug.processes`, `tug.upload` and
+`tug.download`; `shell`, `read`, `edit` and `external_directory` remain the standard host
+permissions. `tug_init` asks `tug.init` before writing the project file; an existing file asks for
+nothing. `tug_run` evaluates the combined sync-and-run descriptor under `tug.run` and the exact
+command under `shell`. Fetch evaluates `edit` and `external_directory`; sync apply asks
+`tug.sync`, and an ownership grant additionally asks `tug.own` with the plan's matcher digest,
+foreign digest, count and sample paths. A strict user can allow `tug.sync` but deny `tug.own`.
+`tug_status` with `processes: true` asks `tug.processes`. Status, planning and recovery inspection
+are read-only.
+
+0.16.3 removes the model-facing `tug_exec` tool. A session that still calls it receives OpenCode's
+unknown-tool error; use `tug_run` with `sync: "never"` for the same no-sync execution. The CLI keeps
+`tug exec` as an alias, and `tug.exec` remains a reserved permission descriptor, so existing saved
+approvals stay inert rather than becoming a different grant.
 
 Human-only operations have no model-facing key: host registry add/retarget/allow/pool limits,
 `--adopt`, `--accept-root`, `tug default`, `scope: "name"` and `--force`. A trusted user can set

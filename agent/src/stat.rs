@@ -127,8 +127,16 @@ pub struct StatEntry {
     pub missing: bool,
 }
 
+/// Cache layout version. A cache without this value is from 0.16.2 or earlier and is untrusted
+/// once, then rebuilt. Any other value is untrusted too; never read a cache whose shape this binary
+/// does not know.
+pub const STAT_SCHEMA: u64 = 1;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatCache {
+    /// Cache layout version; 0 for a cache written before the field existed.
+    #[serde(default)]
+    pub schema: u64,
     #[serde(default)]
     pub generation: u64,
     #[serde(rename = "manifestDigest", default)]
@@ -138,9 +146,13 @@ pub struct StatCache {
 }
 
 impl StatCache {
-    /// Whether this cache describes the given committed generation.
+    /// Whether this cache describes the given committed generation. A missing or unknown schema
+    /// means the cache is not a trusted baseline; the caller re-verifies by content hash and
+    /// rebuilds it.
     pub fn describes(&self, generation: u64, manifest_digest: &str) -> bool {
-        self.generation == generation && self.manifest_digest == manifest_digest
+        self.schema == STAT_SCHEMA
+            && self.generation == generation
+            && self.manifest_digest == manifest_digest
     }
 }
 
@@ -213,6 +225,7 @@ pub fn capture(
         }
     }
     Ok(StatCache {
+        schema: STAT_SCHEMA,
         generation,
         manifest_digest: manifest_digest.to_string(),
         entries,
@@ -611,6 +624,35 @@ mod missing_tests {
             digest: Some(format!("sha256:{}", sha256_hex(content.as_bytes()))),
             link: None,
         }
+    }
+
+    #[test]
+    fn a_cache_without_the_current_schema_is_untrusted() {
+        let root = temp("schema");
+        fs::write(root.join("a.txt"), b"one").unwrap();
+        let manifest = Manifest::from_entries(vec![file_entry("a.txt", "one")]).unwrap();
+        let cache = capture(&root, 1, &manifest.digest, &manifest).unwrap();
+        assert_eq!(cache.schema, STAT_SCHEMA);
+        assert!(cache.describes(1, &manifest.digest));
+
+        let mut legacy = cache.clone();
+        legacy.schema = 0;
+        assert!(
+            !legacy.describes(1, &manifest.digest),
+            "a pre-schema cache is untrusted"
+        );
+        let mut future = cache.clone();
+        future.schema = STAT_SCHEMA + 1;
+        assert!(!future.describes(1, &manifest.digest));
+
+        // A 0.16.2 cache has no `schema` key at all; serde defaults it to 0 and it is rebuilt.
+        let text = format!(
+            "{{\"generation\":1,\"manifestDigest\":\"{}\",\"entries\":[]}}",
+            manifest.digest
+        );
+        let parsed: StatCache = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.schema, 0);
+        assert!(!parsed.describes(1, &manifest.digest));
     }
 
     #[test]

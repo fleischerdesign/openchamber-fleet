@@ -3179,6 +3179,7 @@ impl Session {
             env,
             timeout_ms,
             state_dir: Some(replica.state.clone()),
+            managed: !claim_id.is_empty(),
         };
         match exec::spawn(spawn_request) {
             Ok(job) => {

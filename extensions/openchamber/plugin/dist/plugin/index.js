@@ -7,11 +7,14 @@ import { agentPathOverride, migrateControllerState } from '../migrate.js';
 import { TugError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
+import { inspectProcesses, unavailableProcessReport } from '../processes.js';
+import { emptyScanStats } from '../protocol/workspace.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
 import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../protocol/errors.js';
+import { PhaseTimings } from '../timing.js';
 import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
 import { BackgroundJobs } from './background.js';
@@ -339,54 +342,6 @@ export function runOutput(config, host, argv, background, state, sync, exec, job
         nextStep,
     };
 }
-export function execOutput(config, host, argv, background, result, supervised = false, target = 'workspace') {
-    return {
-        workspace: workspaceLabel(config),
-        workspaceId: config.name,
-        workspaceSource: config.source ?? 'file',
-        target,
-        host: host.alias,
-        argv,
-        commandLabel: commandLabelOf(argv),
-        background,
-        modeLabel: background ? (supervised ? 'Background job · detached' : 'Background job') : 'Foreground',
-        supervised,
-        jobId: result.jobId,
-        replicaId: result.replicaId ?? null,
-        generation: result.generation ?? null,
-        manifestDigest: result.manifestDigest ?? null,
-        state: result.state,
-        stateLabel: stateLabelOf(result.state),
-        exitCode: result.exitCode,
-        exitLabel: exitLabelOf(result.exitCode, result.signal, result.state),
-        signal: result.signal,
-        stdout: truncated(result.stdout.toString('utf8')),
-        stderr: truncated(result.stderr.toString('utf8')),
-    };
-}
-export function backgroundExecOutput(config, host, argv, record) {
-    return {
-        workspace: workspaceLabel(config),
-        target: record.target ?? 'workspace',
-        host: host.alias,
-        argv,
-        commandLabel: commandLabelOf(argv),
-        background: true,
-        supervised: record.supervised === true,
-        modeLabel: record.supervised === true ? 'Background job · detached' : 'Background job',
-        jobId: record.jobId,
-        replicaId: record.replicaId ?? null,
-        generation: record.generation ?? null,
-        manifestDigest: record.manifestDigest ?? null,
-        state: record.state,
-        stateLabel: stateLabelOf(record.state),
-        exitCode: null,
-        exitLabel: exitLabelOf(null, null, record.state),
-        signal: null,
-        stdout: '',
-        stderr: '',
-    };
-}
 export function storedJobOutput(record) {
     return {
         workspace: record.workspace,
@@ -421,9 +376,10 @@ export default {
         const registry = new BackgroundJobs(ctx, agentPath());
         await registry.recoverInterrupted();
         registry.watchSessionDeletion();
-        /** One foreground execution body shared by tug_run and tug_exec; callers assert permissions. */
+        /** One foreground execution body; callers assert permissions. */
         const runForeground = async (context, config, host, exec, selected, options) => {
             const progress = progressReporter(context);
+            const timings = new PhaseTimings();
             if (selected === 'scratch') {
                 const result = await withClient(host, context, (client) => execCommand(client, {
                     workspaceId: config.name,
@@ -434,13 +390,18 @@ export default {
                     timeoutMs: exec.timeoutMs,
                     owner: ownerOf(context),
                     ...hostPolicy(host),
+                    timings,
                     unmanaged: true,
                     signal: context?.signal,
                     onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                 }), { closeOnAbort: false });
-                return { state: result.state, sync: null, exec: result };
+                timings.finish();
+                return {
+                    result: { state: result.state, sync: null, exec: result, scan: emptyScanStats(), timings: timings.snapshot() },
+                    timings: timings.snapshot(),
+                };
             }
-            return withClient(host, context, (client) => runWorkspace(client, config, host, {
+            const result = await withClient(host, context, (client) => runWorkspace(client, config, host, {
                 cwd: exec.cwd,
                 env: exec.env,
                 timeoutMs: exec.timeoutMs,
@@ -448,18 +409,21 @@ export default {
                 excludes: options.extra,
                 owner: ownerOf(context),
                 ...hostPolicy(host),
+                timings,
                 signal: context?.signal,
                 onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                 argv: exec.argv,
                 unmanaged: false,
                 onExecProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
             }), { closeOnAbort: false });
+            return { result, timings: result.timings };
         };
-        /** One background start body shared by tug_run and tug_exec; callers assert permissions. */
+        /** One background start body; callers assert permissions. */
         const startBackground = async (context, config, host, exec, selected, options) => {
             const progress = progressReporter(context);
+            const timings = new PhaseTimings();
             const prepared = selected === 'scratch'
-                ? { sync: null, required: false, pin: null, syncPolicy: null }
+                ? { sync: null, required: false, pin: null, syncPolicy: null, scan: emptyScanStats() }
                 : await withClient(host, context, (client) => prepareBackgroundRun(client, config, host, {
                     cwd: exec.cwd,
                     env: exec.env,
@@ -468,15 +432,17 @@ export default {
                     excludes: options.extra,
                     owner: ownerOf(context),
                     ...hostPolicy(host),
+                    timings,
                     signal: context?.signal,
                     onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     argv: exec.argv,
                 }), { closeOnAbort: false });
+            timings.finish();
             const syncOnly = syncOnlyState(options.sync, prepared.required);
             if (syncOnly !== null) {
                 return {
                     record: null,
-                    result: jsonResult(runOutput(config, host, exec.argv, true, syncOnly, prepared.sync, null, '', false, selected)),
+                    result: jsonResult(runOutput(config, host, exec.argv, true, syncOnly, prepared.sync, null, '', false, selected), { host: host.alias, target: selected, timings: timings.snapshot(), scan: prepared.scan }),
                 };
             }
             const record = await registry.start({
@@ -509,15 +475,17 @@ export default {
                     background: true,
                     supervised: record.supervised === true,
                     state: record.state,
+                    timings: timings.snapshot(),
+                    scan: prepared.scan,
                 }),
             };
         };
         await ctx.tool.transform((tools) => {
             tools.add({
                 name: 'tug_status',
-                description: 'Show the effective workspace and whether a host replica is ready, synchronized, or needs recovery. Read-only: it never creates a workspace.',
+                description: 'Show the effective workspace and whether a host replica is ready, synchronized, or needs recovery. Read-only: it never creates a workspace. Set processes=true to read the host /proc and report processes in replicas without a held claim.',
                 options: { codemode: false },
-                input: schema({ host: string, target }, ['host']),
+                input: schema({ host: string, target, processes: boolean }, ['host']),
                 output: output({
                     workspace: string,
                     workspaceId: string,
@@ -545,17 +513,44 @@ export default {
                             entries: { type: 'number' },
                         }, ['replicaId', 'root', 'state', 'generation', 'manifestDigest', 'lastUsedAt', 'entries']) },
                     store: { type: ['object', 'null'], additionalProperties: { type: 'number' } },
-                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']),
+                    processes: {
+                        type: ['object', 'null'],
+                        properties: {
+                            available: boolean,
+                            reason: { type: ['string', 'null'] },
+                            scanned: { type: 'number' },
+                            truncated: boolean,
+                            unclaimed: { type: 'array', items: schema({ pid: { type: 'number' }, replicaId: { type: 'number' }, state: string, path: string }, ['pid', 'replicaId', 'state', 'path']) },
+                            claimed: { type: 'array', items: schema({ pid: { type: 'number' }, replicaId: { type: 'number' }, state: string, path: string }, ['pid', 'replicaId', 'state', 'path']) },
+                            stale: { type: 'array', items: schema({ pid: { type: 'number' }, replicaId: { type: 'number' }, state: string, path: string }, ['pid', 'replicaId', 'state', 'path']) },
+                            unknown: { type: 'array', items: schema({ pid: { type: 'number' }, replicaId: { type: ['number', 'null'] }, state: { type: ['string', 'null'] }, path: string }, ['pid', 'replicaId', 'state', 'path']) },
+                        },
+                        required: ['available', 'reason', 'scanned', 'truncated', 'unclaimed', 'claimed', 'stale', 'unknown'],
+                    },
+                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
                     const config = await workspaceOfTarget(ctx, context, targetOf(input));
                     const host = hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
-                    const { info, summary } = await withClient(host, context, async (client) => {
+                    const wantProcesses = input.processes === true;
+                    if (input.processes !== undefined && typeof input.processes !== 'boolean') {
+                        throw new AgentError('INVALID_REQUEST', 'processes must be a boolean');
+                    }
+                    if (wantProcesses) {
+                        await assertPermission(ctx, context, 'tug.processes', [`${host.alias}@${endpointIdentity(host.transport)}:${host.root}:processes`], {
+                            workspace: workspaceLabel(config),
+                            target: selected,
+                            host: host.alias,
+                        });
+                    }
+                    const { info, summary, processes } = await withClient(host, context, async (client) => {
                         const info = await status(client, config.name, host.root, context?.signal);
                         let pool = null;
+                        let openedRoot;
                         {
                             try {
-                                await openWorkspaceReadOnly(client, config.name, host.root, context?.signal);
+                                const opened = await openWorkspaceReadOnly(client, config.name, host.root, context?.signal);
+                                openedRoot = opened.root;
                             }
                             catch {
                                 // An absent or unopened workspace still has a status; only the
@@ -568,13 +563,31 @@ export default {
                                 // A replica.list failure must never turn status into an error.
                             }
                         }
-                        return { info, summary: poolSummary({ supported: true, pool }) };
+                        let processes = null;
+                        if (wantProcesses) {
+                            if (selected === 'scratch') {
+                                processes = unavailableProcessReport('scratch has no replica pool');
+                            }
+                            else if (openedRoot === undefined) {
+                                processes = unavailableProcessReport('the workspace root is not readable');
+                            }
+                            else {
+                                processes = await inspectProcesses(client, {
+                                    workspaceId: config.name,
+                                    host,
+                                    root: openedRoot,
+                                    seed: context?.sessionID ?? config.dir,
+                                    ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                                });
+                            }
+                        }
+                        return { info, summary: poolSummary({ supported: true, pool }), processes };
                     });
                     const state = selected === 'scratch'
                         && info.generation === 0
                         && info.recovery !== true
                         && info.state !== 'UNMANAGED'
-                        ? { label: 'Remote-only', nextStep: 'Upload files into scratch or run a command with tug_exec.' }
+                        ? { label: 'Remote-only', nextStep: 'Upload files into scratch or run a command with tug_run target=scratch.' }
                         : replicaState(info);
                     return jsonResult({
                         workspace: workspaceLabel(config),
@@ -592,6 +605,7 @@ export default {
                         idleMs: summary.idleMs,
                         replicas: summary.replicas,
                         store: summary.store,
+                        processes,
                     });
                 },
             });
@@ -844,83 +858,8 @@ export default {
                 },
             });
             tools.add({
-                name: 'tug_exec',
-                description: 'Low-level remote execution without syncing. Use target="scratch" in a projectless chat. Prefer tug_run for normal work; use this only when the replica is intentionally current. background=true returns a jobId, ends the turn, and resumes this session automatically.',
-                options: { codemode: false, permission: 'shell' },
-                input: schema({
-                    host: string,
-                    target,
-                    argv: { type: 'array', items: string, minItems: 1 },
-                    cwd: string,
-                    env: { type: 'object', additionalProperties: string },
-                    timeoutSeconds: { type: 'number', minimum: 1 },
-                    background: boolean,
-                }, ['host', 'argv']),
-                output: output({
-                    workspace: string,
-                    workspaceId: string,
-                    workspaceSource: string,
-                    target: string,
-                    host: string,
-                    argv: stringArray,
-                    commandLabel: string,
-                    background: boolean,
-                    supervised: boolean,
-                    modeLabel: string,
-                    jobId: string,
-                    replicaId: { type: ['number', 'null'] },
-                    generation: { type: ['number', 'null'] },
-                    manifestDigest: { type: ['string', 'null'] },
-                    state: string,
-                    stateLabel: string,
-                    exitCode: { type: ['number', 'null'] },
-                    exitLabel: string,
-                    signal: { type: ['number', 'null'] },
-                    stdout: string,
-                    stderr: string,
-                }, ['workspace', 'target', 'host', 'argv', 'commandLabel', 'background', 'supervised', 'modeLabel', 'jobId', 'replicaId', 'state', 'stateLabel', 'exitLabel']),
-                async execute(input, context) {
-                    const selected = targetOf(input) ?? 'workspace';
-                    const config = await workspaceOfTarget(ctx, context, targetOf(input));
-                    const host = hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
-                    const exec = validateExec(config, host, input);
-                    const metadata = { ...exec.metadata, target: selected, background: input.background === true };
-                    const descriptor = JSON.stringify({
-                        ...JSON.parse(exec.descriptor),
-                        workspaceId: config.name,
-                        ...endpointFields(host.transport),
-                        root: host.root,
-                        target: selected,
-                    });
-                    await assertPermission(ctx, context, 'tug.exec', [descriptor], metadata, [descriptor]);
-                    await assertShellPermission(ctx, context, exec, { target: selected, background: input.background === true });
-                    if (input.background === true) {
-                        const started = await startBackground(context, config, host, exec, selected, { sync: 'never', extra: [] });
-                        if (started.record === null) {
-                            throw new AgentError('INTERNAL', 'a sync=never background exec did not start');
-                        }
-                        return jsonResult(backgroundExecOutput(config, host, exec.argv, started.record), {
-                            host: host.alias,
-                            jobId: started.record.jobId,
-                            background: true,
-                            supervised: started.record.supervised === true,
-                        });
-                    }
-                    const result = await runForeground(context, config, host, exec, selected, { sync: 'never', extra: [] });
-                    if (result.exec === null) {
-                        throw new AgentError('INTERNAL', 'a sync=never exec produced no execution result');
-                    }
-                    return jsonResult({ ...execOutput(config, host, exec.argv, false, result.exec), target: selected }, {
-                        host: host.alias,
-                        jobId: result.exec.jobId,
-                        exitCode: result.exec.exitCode,
-                        state: result.exec.state,
-                    });
-                },
-            });
-            tools.add({
                 name: 'tug_run',
-                description: 'Run argv on a host. With target="workspace" (the default in a project chat) it synchronizes the workspace first when needed. With target="scratch" it runs in a private per-session remote scratch directory without any sync; in a projectless chat without a default, target is required. background=true returns a jobId and resumes this session when the job finishes.',
+                description: 'Run one command against a snapshot of your local checkout on a configured host. It scans the checkout, synchronizes it when it changed, then runs the command there. Edit and explore files locally; every non-excluded change is replicated and an excluded path never leaves your machine. Files persist between calls but shell state does not: put dependent steps in one command. A server or watcher uses background=true, returns a jobId, and resumes this session when it finishes; target="scratch" runs in a private per-session remote space with no sync.',
                 options: { codemode: false, permission: 'shell' },
                 input: schema({
                     host: string,
@@ -1007,12 +946,14 @@ export default {
                         return started.result;
                     }
                     await assertShellPermission(ctx, context, exec, { target: selected, background: false, sync: syncMode, excludes });
-                    const result = await runForeground(context, config, host, exec, selected, { sync: syncMode, extra });
+                    const { result, timings } = await runForeground(context, config, host, exec, selected, { sync: syncMode, extra });
                     return jsonResult(runOutput(config, host, exec.argv, false, result.state, result.sync, result.exec, result.exec?.jobId ?? '', false, selected), {
                         host: host.alias,
                         target: selected,
                         state: result.state,
                         changes: result.sync?.changes ?? 0,
+                        timings,
+                        scan: result.scan,
                     });
                 },
             });

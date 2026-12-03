@@ -171,6 +171,36 @@ fn signal_group(pid: i32, signal: i32) {
     }
 }
 
+/// Whether any process still belongs to the session/process group led by `pid`.
+fn group_alive(pid: i32) -> bool {
+    let result = unsafe { libc::kill(-pid, 0) };
+    if result == 0 {
+        return true;
+    }
+    // EPERM means the group exists but belongs to another user; that cannot happen for a job this
+    // agent started, but treating it as alive is the safe answer.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Terminate every process the exited leader left behind: `SIGTERM`, up to `grace_ms`, then
+/// `SIGKILL`. Used only for a claimed job, whose replica must be still before its claim is free.
+fn terminate_group(pid: i32, grace_ms: u64) {
+    if pid <= 0 {
+        return;
+    }
+    signal_group(pid, libc::SIGTERM);
+    let deadline = std::time::Instant::now() + Duration::from_millis(grace_ms);
+    while std::time::Instant::now() < deadline {
+        if !group_alive(pid) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if group_alive(pid) {
+        signal_group(pid, libc::SIGKILL);
+    }
+}
+
 pub struct SpawnRequest {
     pub job_id: String,
     pub workspace: String,
@@ -180,6 +210,8 @@ pub struct SpawnRequest {
     pub env: Vec<(String, String)>,
     pub timeout_ms: Option<u64>,
     pub state_dir: Option<std::path::PathBuf>,
+    /// Replica claim covers this job: no process may outlive the leader while the claim is held.
+    pub managed: bool,
 }
 
 pub fn spawn(request: SpawnRequest) -> Result<Job, String> {
@@ -251,6 +283,7 @@ pub fn spawn(request: SpawnRequest) -> Result<Job, String> {
     let wait_child = child.clone();
     let wait_record = record.clone();
     let wait_state = request.state_dir.clone();
+    let managed = request.managed;
     thread::spawn(move || {
         let mut final_status: Option<std::process::ExitStatus> = None;
         loop {
@@ -266,6 +299,14 @@ pub fn spawn(request: SpawnRequest) -> Result<Job, String> {
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
                 Err(_) => break,
             }
+        }
+        if managed && final_status.is_some() {
+            // The leader is gone. No process of a claimed job may outlive it: a leftover would keep
+            // mutating the replica after the controller releases the claim, and it can hold the
+            // stdout pipe open so collection never ends. This runs before the terminal state is
+            // readable, so a terminal `exec.status` already means the group is gone. A process that
+            // calls setsid again leaves this group and is not reached until cgroups land.
+            terminate_group(pid, 2000);
         }
         let ended_at = now_ms();
         let mut record = wait_record.lock().unwrap();
@@ -388,6 +429,7 @@ mod tests {
             env: Vec::new(),
             timeout_ms: None,
             state_dir: None,
+            managed: false,
         }
     }
 
@@ -493,6 +535,96 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         let alive = unsafe { libc::kill(-pid, 0) } == 0;
         assert!(!alive, "process group {pid} survived terminate_now");
+    }
+
+    #[test]
+    fn a_claimed_job_kills_the_group_before_its_terminal_state() {
+        let mut req = request(vec!["sh", "-c", "sleep 600 >/dev/null 2>&1 &"]);
+        req.managed = true;
+        let job = spawn(req).unwrap();
+        let pid = job.status().pid.unwrap();
+        let record = wait_for(&job, 10_000);
+        assert_eq!(record.exit_code, Some(0));
+        // The wait thread terminates the group before it makes the terminal state visible.
+        assert!(
+            !group_alive(pid),
+            "a claimed job left group {pid} behind its terminal state"
+        );
+    }
+
+    #[test]
+    fn a_claimed_job_closes_the_stdout_pipe_an_orphan_holds() {
+        // The orphan inherits stdout. Without the group cleanup, collection would wait for a pipe
+        // that stays open until the orphan exits, long after the job is terminal.
+        let mut req = request(vec!["sh", "-c", "sleep 600 &"]);
+        req.managed = true;
+        let job = spawn(req).unwrap();
+        let start = now_ms();
+        loop {
+            match job.stdout.take(CHUNK) {
+                None => break,
+                Some(_) => {
+                    assert!(
+                        now_ms() - start <= 5000,
+                        "stdout stayed open after a claimed job ended"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scratch_job_keeps_a_surviving_child() {
+        // Scratch keeps the old behaviour: only the leader's exit is observed, nothing is killed.
+        let job = spawn(request(vec!["sh", "-c", "sleep 600 >/dev/null 2>&1 &"])).unwrap();
+        let pid = job.status().pid.unwrap();
+        let record = wait_for(&job, 10_000);
+        assert_eq!(record.exit_code, Some(0));
+        thread::sleep(Duration::from_millis(100));
+        assert!(group_alive(pid), "scratch must not kill a surviving child");
+        signal_group(pid, libc::SIGKILL);
+    }
+
+    #[test]
+    fn a_detached_grandchild_escapes_the_group_cleanup() {
+        // A process that calls setsid again leaves the job's session and group. Process-group
+        // cleanup cannot reach it; this is the documented limitation until cgroups land.
+        let has_setsid = std::process::Command::new("sh")
+            .args(["-c", "command -v setsid"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !has_setsid {
+            eprintln!("setsid is not available; skipping the escape test");
+            return;
+        }
+        let pidfile = std::env::temp_dir().join(format!(
+            "tug-agent-setsid-{}-{}.pid",
+            std::process::id(),
+            now_ms()
+        ));
+        let script = format!(
+            "setsid sleep 30 & child=$!; echo $child > {}; sleep 0.3",
+            pidfile.display()
+        );
+        let mut req = request(vec!["sh", "-c", script.as_str()]);
+        req.managed = true;
+        let job = spawn(req).unwrap();
+        let record = wait_for(&job, 10_000);
+        assert_eq!(record.exit_code, Some(0));
+        let text = std::fs::read_to_string(&pidfile).unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        let child: i32 = text.trim().parse().unwrap();
+        let alive = unsafe { libc::kill(child, 0) } == 0;
+        if alive {
+            signal_group(child, libc::SIGKILL);
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        assert!(
+            alive,
+            "a re-setsid child escaped; the test would otherwise prove nothing"
+        );
     }
 
     #[test]

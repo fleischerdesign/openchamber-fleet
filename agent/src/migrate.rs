@@ -4,8 +4,11 @@
 //! knows the old state root or the old `<root>.fleet` marker; the rest of the agent reads
 //! `tug-agent`, `TUG_AGENT_STATE_DIR` and `<root>.tug`.
 //!
-//! The migration runs before `Session::new()` for `stdio` and `doctor`. It refuses to proceed
-//! while a transaction is open: an interrupted apply must be finished with the 0.15 agent first.
+//! The migration runs before `Session::new()` for `stdio` and `doctor`. A journal is refused only
+//! where it is legacy state: in the `fleet-agent` root before the rename, or in a workspace that
+//! still carries the `fleet` marker. A journal written by 0.16 in the current root is ordinary
+//! recovery state; refusing it would keep the agent from starting at all and make `tug recover`
+//! impossible.
 
 use std::env;
 use std::fs;
@@ -49,7 +52,7 @@ fn migrate(home: &Path, override_dir: Option<PathBuf>) -> Result<(), String> {
             }
             // Validate everything that can refuse the migration before moving the state root:
             // a refusal must leave the 0.15 agent able to start.
-            validate_workspaces(&old)?;
+            validate_workspaces(&old, true)?;
             fs::rename(&old, &new).map_err(|error| {
                 format!(
                     "MIGRATION_BLOCKED cannot move {} to {}: {error}",
@@ -62,9 +65,18 @@ fn migrate(home: &Path, override_dir: Option<PathBuf>) -> Result<(), String> {
     }
 }
 
-fn validate_workspaces(state_root: &Path) -> Result<(), String> {
+/// Refuse journals that cannot be resumed by this agent.
+///
+/// `legacy_root` marks the pre-rename `fleet-agent` root: every journal there was written by 0.15
+/// and must be finished with that agent. In the current root a journal is only refused while its
+/// workspace still carries the legacy `fleet` marker (a workspace the rename has not reached).
+/// A state directory without a root string has no marker to classify, so only the legacy pass
+/// refuses it on a journal alone.
+fn validate_workspaces(state_root: &Path, legacy_root: bool) -> Result<(), String> {
     for state_dir in workspace_dirs(state_root)? {
-        reject_journals(&state_dir)?;
+        if legacy_root {
+            reject_journals(&state_dir)?;
+        }
         let Some(root) = stored_root(&state_dir)? else {
             continue;
         };
@@ -72,6 +84,9 @@ fn validate_workspaces(state_root: &Path) -> Result<(), String> {
         let new = marker(&root, NEW_MARKER);
         if old.exists() && new.exists() {
             return Err(conflict(&old, &new));
+        }
+        if !legacy_root && old.exists() {
+            reject_journals(&state_dir)?;
         }
     }
     Ok(())
@@ -119,7 +134,7 @@ fn blocked_journal(journal: &Path) -> String {
 }
 
 fn migrate_workspaces(state_root: &Path) -> Result<(), String> {
-    validate_workspaces(state_root)?;
+    validate_workspaces(state_root, false)?;
     for state_dir in workspace_dirs(state_root)? {
         migrate_workspace(&state_dir)?;
     }
@@ -132,7 +147,8 @@ fn migrate_workspace(state_dir: &Path) -> Result<(), String> {
     };
     let old = marker(&root, OLD_MARKER);
     let new = marker(&root, NEW_MARKER);
-    if old.exists() {
+    let legacy = old.exists();
+    if legacy {
         if new.exists() {
             return Err(conflict(&old, &new));
         }
@@ -145,8 +161,14 @@ fn migrate_workspace(state_dir: &Path) -> Result<(), String> {
         })?;
     }
 
-    migrate_derived(&state_dir, &old, &new)?;
-    remove_cache(&state_dir.join(STAT_FILE))?;
+    migrate_derived(state_dir, &old, &new)?;
+    if legacy {
+        // Only a real 0.15 -> 0.16 marker rename drops the cache. A current workspace keeps its
+        // trusted baseline across agent starts; deleting it would make every no-op rehash the
+        // whole managed tree. A crash between the rename and this removal is covered by the cache
+        // schema: the old file no longer describes a trusted baseline and is rebuilt.
+        remove_cache(&state_dir.join(STAT_FILE))?;
+    }
     Ok(())
 }
 
@@ -218,8 +240,10 @@ fn migrate_derived(state_dir: &Path, old: &Path, new: &Path) -> Result<(), Strin
                     state_file.display()
                 )
             })?;
+            // Only a derived replica whose stored root actually moved loses its cache. Every other
+            // cache stays a valid baseline across agent starts.
+            remove_cache(&entry.path().join(STAT_FILE))?;
         }
-        remove_cache(&entry.path().join(STAT_FILE))?;
     }
     Ok(())
 }
@@ -519,6 +543,142 @@ mod tests {
 
         assert!(error.contains("MIGRATION_BLOCKED"), "{error}");
         assert!(old_state.exists());
+    }
+
+    #[test]
+    fn a_current_journal_is_recovery_state_and_does_not_block_startup() {
+        let home = temp("current-journal");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, NEW_MARKER)).unwrap();
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({"origin": "created"})),
+        );
+        fs::write(state.join(JOURNAL_FILE), "{}").unwrap();
+        let derived = state.join(REPLICAS).join("1");
+        fs::create_dir_all(&derived).unwrap();
+        fs::write(derived.join(JOURNAL_FILE), "{}").unwrap();
+
+        migrate(&home.0, None).unwrap();
+
+        assert!(
+            state.join(JOURNAL_FILE).exists(),
+            "a 0.16 journal is recovery state and must survive startup"
+        );
+        assert!(derived.join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn a_state_directory_without_a_root_does_not_block_on_its_journal() {
+        let home = temp("current-journal-no-root");
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join(JOURNAL_FILE), "{}").unwrap();
+
+        migrate(&home.0, None).unwrap();
+
+        assert!(state.join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn a_fleet_marked_workspace_still_blocks_on_its_journal_in_the_current_root() {
+        let home = temp("current-fleet-journal");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, OLD_MARKER)).unwrap();
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
+        fs::write(state.join(JOURNAL_FILE), "{}").unwrap();
+
+        let error = migrate(&home.0, None).unwrap_err();
+
+        assert!(error.contains("MIGRATION_BLOCKED"), "{error}");
+        assert!(state.join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn a_current_stat_cache_survives_a_normal_start() {
+        let home = temp("current-cache");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, NEW_MARKER)).unwrap();
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
+        let cache =
+            "{\"schema\":1,\"generation\":1,\"manifestDigest\":\"sha256:00\",\"entries\":[]}";
+        fs::write(state.join(STAT_FILE), cache).unwrap();
+        let derived = state.join(REPLICAS).join("1");
+        fs::create_dir_all(&derived).unwrap();
+        write_json(
+            &derived.join(STATE_FILE),
+            &workspace_state(
+                &marker(&root, NEW_MARKER).join(REPLICAS).join("1"),
+                serde_json::json!({}),
+            ),
+        );
+        fs::write(derived.join(STAT_FILE), cache).unwrap();
+
+        migrate(&home.0, None).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(state.join(STAT_FILE)).unwrap(),
+            cache,
+            "a current workspace keeps its trusted stat baseline across a start"
+        );
+        assert_eq!(
+            fs::read_to_string(derived.join(STAT_FILE)).unwrap(),
+            cache,
+            "an unmoved derived replica keeps its cache too"
+        );
+    }
+
+    #[test]
+    fn a_legacy_migration_still_drops_the_workspace_stat_cache() {
+        let home = temp("legacy-cache");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, OLD_MARKER)).unwrap();
+        let state = home.0.join(HOME_STATE_DIR).join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
+        fs::write(state.join(STAT_FILE), "legacy cache").unwrap();
+
+        migrate(&home.0, None).unwrap();
+
+        assert!(marker(&root, NEW_MARKER).exists());
+        assert!(
+            !state.join(STAT_FILE).exists(),
+            "a renamed 0.15 workspace starts without its old cache"
+        );
+    }
+
+    #[test]
+    fn an_override_keeps_a_current_journal() {
+        let home = temp("override-journal");
+        let custom = home.0.join("custom-state");
+        let root = home.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(marker(&root, NEW_MARKER)).unwrap();
+        let state = custom.join(WORKSPACES).join("ws");
+        write_json(
+            &state.join(STATE_FILE),
+            &workspace_state(&root, serde_json::json!({})),
+        );
+        fs::write(state.join(JOURNAL_FILE), "{}").unwrap();
+
+        migrate(&home.0, Some(custom.clone())).unwrap();
+
+        assert!(state.join(JOURNAL_FILE).exists());
     }
 
     #[test]

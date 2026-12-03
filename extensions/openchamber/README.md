@@ -53,11 +53,12 @@ legacy `tug.json` is not required.
 - `tug_jobs` lists the session's background jobs; `tug_job_status` and `tug_job_cancel` inspect
   and cancel them.
 - `tug_sync` remains for explicit plan/apply review and destructive changes.
-- `tug_exec` is the low-level no-sync variant.
+- `tug_run` with `sync: "never"` is the low-level no-sync variant. The model-facing `tug_exec`
+  tool was removed in 0.16.3; the CLI keeps `tug exec` as an alias.
 
 ## Background jobs
 
-`tug_run` and `tug_exec` accept `background: true`. They return a `jobId` and the agent can end
+`tug_run` accepts `background: true`. It returns a `jobId` and the agent can end
 its turn. When the job reaches a terminal state, the plugin uses OpenCode's official
 `session.synthetic` API with `resume: true` to wake the same session. `tug_jobs`,
 `tug_job_status` and `tug_job_cancel` list, inspect and cancel those jobs. A terminal job whose
@@ -83,7 +84,7 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
 ## Security
 
 - `tug_init` asks `tug.init` before writing the project file; a denial leaves no file.
-- `tug_exec` evaluates OpenCode `shell` permissions for the exact remote argv.
+- `tug_run` evaluates `tug.run` and OpenCode `shell` permissions for the exact remote argv.
 - `tug_sync` apply, the `tug.own` ownership grant and `tug_recover` use dedicated actions. A
   strict user can allow `tug.sync` but deny `tug.own`.
 - `tug_fetch` evaluates `edit` and, outside the project, `external_directory`.

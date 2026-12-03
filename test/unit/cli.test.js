@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -378,6 +378,98 @@ describe('CLI exec through a local transport', { skip: !fs.existsSync(agentBinar
       ['exitCode', 'generation', 'jobId', 'manifestDigest', 'replicaId', 'state'],
     );
     assert.equal(fs.readFileSync(path.join(remoteRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
+
+    const run = spawnSync(process.execPath, [
+      cli, 'run', '--host', 'local', '--json', '--config-dir', configDir, '--', 'true',
+    ], { cwd: project, encoding: 'utf8', env, timeout: 60_000 });
+    assert.equal(run.status, 0, run.stderr);
+    const runJson = JSON.parse(run.stdout);
+    for (const phase of [
+      'matcherCompile', 'scanWalk', 'scanHash', 'claimAcquire', 'syncBegin',
+      'entriesUpload', 'plan', 'commit', 'execStartRtt', 'command', 'release', 'total',
+    ]) {
+      assert.equal(typeof runJson.timings[phase], 'number', `timings.${phase}`);
+    }
+    assert.equal(runJson.scan.scans, 1, 'a run walks the tree exactly once');
+    assert.ok(runJson.scan.hashed >= 1);
+    assert.ok(runJson.scan.bytesHashed > 0);
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
+
+    const timed = spawnSync(process.execPath, [
+      cli, 'run', '--host', 'local', '--config-dir', configDir, '--', 'true',
+    ], { cwd: project, encoding: 'utf8', env: { ...env, TUG_TIMINGS: '1' }, timeout: 60_000 });
+    assert.equal(timed.status, 0, timed.stderr);
+    assert.doesNotMatch(timed.stdout, /timings/);
+    assert.match(timed.stderr, /tug: timings: matcherCompile=\d+ms .* total=\d+ms/);
+    assert.match(timed.stderr, /tug: scan: scans=1 files=\d+ hashed=\d+ bytesHashed=\d+/);
+  });
+});
+
+describe('CLI status processes through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('reports a process in a free replica as unclaimed', { timeout: 90_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'processes-cli-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const remoteRoot = path.join(root, 'remote');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(project, 'app.txt'), 'processes through the CLI\n');
+    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
+      name: 'processes-cli',
+      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+      excludes: [],
+      env: {},
+    }, null, 2));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+    const sync = spawnSync(process.execPath, [
+      cli, 'sync', '--host', 'local', '--apply', '--config-dir', configDir,
+    ], { cwd: project, encoding: 'utf8', env, timeout: 60_000 });
+    assert.equal(sync.status, 0, sync.stderr);
+
+    const child = spawn(process.execPath, [
+      '-e', `process.chdir(${JSON.stringify(remoteRoot)}); setTimeout(() => {}, 60000);`,
+    ], { stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          if (fs.readlinkSync(`/proc/${child.pid}/cwd`) === remoteRoot) break;
+        } catch {
+          // The child is still starting.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+
+      const status = spawnSync(process.execPath, [
+        cli, 'status', '--host', 'local', '--processes', '--json', '--config-dir', configDir,
+      ], { cwd: project, encoding: 'utf8', env, timeout: 60_000 });
+      assert.equal(status.status, 0, status.stderr);
+      const value = JSON.parse(status.stdout);
+      assert.equal(value.processes.available, true, value.processes.reason);
+      assert.ok(
+        value.processes.unclaimed.some((row) => row.pid === child.pid && row.replicaId === 0),
+        JSON.stringify(value.processes),
+      );
+
+      const text = spawnSync(process.execPath, [
+        cli, 'status', '--host', 'local', '--processes', '--config-dir', configDir,
+      ], { cwd: project, encoding: 'utf8', env, timeout: 60_000 });
+      assert.equal(text.status, 0, text.stderr);
+      assert.match(text.stdout, /processes: \d+ unclaimed, \d+ claimed, \d+ stale, \d+ unknown/);
+      assert.match(text.stdout, new RegExp(`unclaimed pid ${child.pid} replica 0 `));
+    } finally {
+      child.kill('SIGKILL');
+    }
   });
 });
 

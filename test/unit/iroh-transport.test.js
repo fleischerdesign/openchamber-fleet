@@ -551,7 +551,6 @@ describe('iroh endpoint-bound permission descriptors', () => {
   };
   const ENDPOINT_ACTIONS = new Set([
     'tug.sync',
-    'tug.exec',
     'tug.run',
     'tug.download',
     'tug.upload',
@@ -613,7 +612,7 @@ describe('iroh endpoint-bound permission descriptors', () => {
     return { tools, permissions, cleanup };
   }
 
-  test('all eight iroh descriptors carry the iroh transport and no ssh/port', async () => {
+  test('all seven iroh descriptors carry the iroh transport and no ssh/port', async () => {
     const env = descriptorWorkspace();
     const previousConfig = process.env.TUG_CONFIG_DIR;
     const previousState = process.env.TUG_STATE_DIR;
@@ -634,11 +633,6 @@ describe('iroh endpoint-bound permission descriptors', () => {
       const syncGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}`;
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
-
-      const exec = await capture('tug_exec', { host: 'peer', argv: ['true'] }, 'tug.exec');
-      const execGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace"}`;
-      assert.equal(exec.resources[0], execGolden);
-      assert.deepEqual(exec.save, [execGolden]);
 
       const run = await capture('tug_run', { host: 'peer', argv: ['true'] }, 'tug.run');
       const runGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace","sync":"auto","excludes":[]}`;
@@ -786,7 +780,7 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
 
   const context = { sessionID: 'ses_iroh_e2e', agent: 'build', messageID: 'msg_iroh_e2e', id: 'call_iroh_e2e' };
 
-  test('tug_exec reaches a real agent and passes the frozen helper argv', async () => {
+  test('tug_run reaches a real agent in scratch and passes the frozen helper argv', async () => {
     const env = e2eWorkspace();
     const argvFile = path.join(env.root, 'argv.json');
     const marker = path.join(env.root, 'ssh-marker');
@@ -805,8 +799,8 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
     });
     const { tools, cleanup } = await register(env.workspace);
     try {
-      const exec = tools.find((entry) => entry.name === 'tug_exec');
-      const result = await exec.execute({ host: 'peer', target: 'scratch', argv: ['sh', '-c', 'printf hello'] }, context);
+      const run = tools.find((entry) => entry.name === 'tug_run');
+      const result = await run.execute({ host: 'peer', target: 'scratch', argv: ['sh', '-c', 'printf hello'] }, context);
       assert.equal(result.output.exitCode, 0, result.output.stderr);
       assert.equal(result.output.stdout, 'hello');
       assert.equal(fs.existsSync(marker), false, 'the iroh path must not spawn SSH');

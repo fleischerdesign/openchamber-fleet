@@ -24,7 +24,11 @@ import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
 import { processOwner } from './protocol/claim.js';
 import type { RunSyncMode } from './run.js';
+import { inspectProcesses, unavailableProcessReport } from './processes.js';
+import type { ProcessReport } from './processes.js';
 import { scratchConfig } from './scratch.js';
+import { emptyScanStats } from './protocol/workspace.js';
+import { PhaseTimings, emitTimings } from './timing.js';
 import { AgentError, exitCodeFor } from './protocol/errors.js';
 import { connectionOptionsFor, endpointIdentity } from './protocol/transport.js';
 import {
@@ -50,7 +54,7 @@ interface Parsed {
   rest: string[];
 }
 
-const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes']);
+const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes', 'processes']);
 const REPEATABLE_FLAGS = new Set(['addr']);
 
 export async function main(argv: readonly string[]): Promise<void> {
@@ -415,14 +419,18 @@ async function cmdDoctor(parsed: Parsed): Promise<void> {
 
 async function cmdStatus(parsed: Parsed): Promise<void> {
   const config = executionConfigOf(parsed.flags);
-  const host = hostOf(config, parsed.flags, flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace');
+  const scratchTarget = flagSet(parsed.flags, 'scratch');
+  const host = hostOf(config, parsed.flags, scratchTarget ? 'scratch' : 'workspace');
+  const wantProcesses = flagSet(parsed.flags, 'processes');
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const info = await status(client, config.name, host.root);
     let pool = null;
+    let openedRoot: string | undefined;
     {
       try {
-        await openWorkspaceReadOnly(client, config.name, host.root);
+        const opened = await openWorkspaceReadOnly(client, config.name, host.root);
+        openedRoot = opened.root;
       } catch {
         // Pool detail is optional; the status itself is still valid.
       }
@@ -433,6 +441,21 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
       }
     }
     const summary = poolSummary({ supported: true, pool });
+    let processes: ProcessReport | null = null;
+    if (wantProcesses) {
+      if (scratchTarget) {
+        processes = unavailableProcessReport('scratch has no replica pool');
+      } else if (openedRoot === undefined) {
+        processes = unavailableProcessReport('the workspace root is not readable');
+      } else {
+        processes = await inspectProcesses(client, {
+          workspaceId: config.name,
+          host,
+          root: openedRoot,
+          seed: process.cwd(),
+        });
+      }
+    }
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(JSON.stringify({
         ...info,
@@ -441,13 +464,30 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
         idleMs: summary.idleMs,
         replicas: summary.replicas,
         store: summary.store,
+        ...(processes === null ? {} : { processes }),
       }, null, 2) + '\n');
     } else {
       process.stdout.write(`${workspaceLabel(config)}: generation ${info.generation} ${info.manifestDigest}${info.recovery ? ' RECOVERY' : ''}\n`);
       if (summary.supported && summary.label !== '') process.stdout.write(`pool: ${summary.label}\n`);
+      if (processes !== null) printProcessReport(processes);
     }
   } finally {
     client.close();
+  }
+}
+
+function printProcessReport(report: ProcessReport): void {
+  if (!report.available) {
+    process.stdout.write(`processes: unavailable (${report.reason ?? 'unknown'})\n`);
+    return;
+  }
+  process.stdout.write(
+    `processes: ${report.unclaimed.length} unclaimed, ${report.claimed.length} claimed, `
+    + `${report.stale.length} stale, ${report.unknown.length} unknown`
+    + `${report.truncated ? ' (truncated)' : ''}\n`,
+  );
+  for (const row of report.unclaimed) {
+    process.stdout.write(`  unclaimed pid ${row.pid} replica ${row.replicaId} ${row.path}\n`);
   }
 }
 
@@ -740,6 +780,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
     ? []
     : excludesOf(config, parsed.flags).filter((pattern) => !config.excludes.includes(pattern));
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
+  const timings = new PhaseTimings();
   try {
     const result = flagSet(parsed.flags, 'scratch')
       ? await execCommand(client, {
@@ -751,6 +792,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         timeoutMs: timeoutMsOf(parsed.flags),
         owner: processOwner(),
         ...hostPolicy(host),
+        timings,
         unmanaged: true,
       }).then((exec) => ({ state: exec.state, sync: null, exec, replicaId: exec.replicaId }))
       : await runWorkspace(client, config, host, {
@@ -762,7 +804,11 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         excludes: additions,
         owner: processOwner(),
         ...hostPolicy(host),
+        timings,
       });
+    timings.finish();
+    const phaseTimings = timings.snapshot();
+    const scanStats = 'scan' in result ? result.scan : emptyScanStats();
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(`${JSON.stringify({
         host: host.alias,
@@ -772,6 +818,8 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         replicaId: result.replicaId ?? result.exec?.replicaId ?? null,
         exitCode: result.exec?.exitCode ?? null,
         signal: result.exec?.signal ?? null,
+        timings: phaseTimings,
+        scan: scanStats,
       }, null, 2)}\n`);
     } else if (result.state === 'sync-required' || result.state === 'sync-planned') {
       process.stdout.write(`${result.state === 'sync-required' ? 'sync required' : 'plan'}: ${result.sync?.changes ?? 0} change(s)\n`);
@@ -784,6 +832,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
       process.stderr.write(result.exec.stderr);
       if (result.replicaId !== undefined) process.stderr.write(`replica ${result.replicaId}\n`);
     }
+    emitTimings(phaseTimings, scanStats);
     if (result.state === 'sync-required') {
       process.exitCode = 6;
     } else if (result.exec) {
@@ -1232,7 +1281,8 @@ function printHelp(): void {
     '               set/show the workspace used by projectless chats',
     '  tug doctor [--host <alias>] [--agent-path PATH]',
     '  tug hosts [--tag a,b] [--json]',
-    '  tug status --host <alias> [--json]',
+    '  tug status --host <alias> [--processes] [--json]',
+    '               --processes scans /proc and reports processes in replicas without a held claim',
     '  tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',
     '               accept an unverifiable replica-0 root explicitly; the digest comes from status/recover output',
     '  tug gc --host <alias> [--apply] [--min-age <duration>] [--json]',

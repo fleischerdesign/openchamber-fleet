@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type { ExcludeMatcher } from '../config.js';
+import type { PhaseTimingSink } from '../timing.js';
 
 export interface Entry {
   path: string;
@@ -28,6 +30,50 @@ export interface ScannedWorkspace {
   specialModeCount: number;
   /** Report-only facts about paths the manifest cannot represent. */
   source: SourceReport;
+  /** Work this scan actually did; `scans` is 1 per real walk of the tree. */
+  stats: ScanStats;
+}
+
+/**
+ * Minimal scan counters for measurement. Every scan reports one; a run that reuses a prepared scan
+ * keeps its counters, so a regression to two walks is visible as `scans: 2`.
+ */
+export interface ScanStats {
+  readonly scans: number;
+  /** Regular files in the resulting manifest. */
+  readonly files: number;
+  /** Regular files whose content was hashed in this scan. */
+  readonly hashed: number;
+  readonly bytesHashed: number;
+  readonly walkMs: number;
+  readonly hashMs: number;
+}
+
+/** Sum scan counters; a run aggregates the prepared scan and any scan the sync had to do itself. */
+export function mergeScanStats(...values: readonly (ScanStats | undefined)[]): ScanStats {
+  const total: { -readonly [K in keyof ScanStats]: number } = {
+    scans: 0,
+    files: 0,
+    hashed: 0,
+    bytesHashed: 0,
+    walkMs: 0,
+    hashMs: 0,
+  };
+  for (const value of values) {
+    if (value === undefined) continue;
+    total.scans += value.scans;
+    total.files += value.files;
+    total.hashed += value.hashed;
+    total.bytesHashed += value.bytesHashed;
+    total.walkMs += value.walkMs;
+    total.hashMs += value.hashMs;
+  }
+  return total;
+}
+
+/** The counters of a run that scanned nothing (scratch, or `sync=never`). */
+export function emptyScanStats(): ScanStats {
+  return { scans: 0, files: 0, hashed: 0, bytesHashed: 0, walkMs: 0, hashMs: 0 };
 }
 
 export type UnrepresentableKind =
@@ -64,18 +110,43 @@ function specialKind(stats: fs.Stats): UnrepresentableKind | undefined {
   return undefined;
 }
 
-export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Promise<ScannedWorkspace> {
+/**
+ * Scan a local tree into manifest entries.
+ *
+ * `timings` is observational only: when present, the walk (readdir/lstat/readlink) and the file
+ * hashing are reported separately so a slow scan can be attributed without changing the result.
+ */
+export async function scanWorkspace(
+  root: string,
+  excludes: ExcludeMatcher,
+  timings?: PhaseTimingSink,
+): Promise<ScannedWorkspace> {
   const entries: Entry[] = [];
   const blobs = new Map<string, string>();
   let specialModeCount = 0;
   const specialModePaths: string[] = [];
   const unrepresentable: { path: string; kind: UnrepresentableKind; sortKey: Buffer }[] = [];
 
+  let walkMs = 0;
+  let hashMs = 0;
+  let bytesHashed = 0;
+  const measured = async <T>(phase: 'scanWalk' | 'scanHash', work: () => Promise<T>): Promise<T> => {
+    const started = performance.now();
+    try {
+      return await work();
+    } finally {
+      const elapsed = performance.now() - started;
+      if (phase === 'scanWalk') walkMs += elapsed;
+      else hashMs += elapsed;
+      timings?.add(phase, elapsed);
+    }
+  };
+
   const visit = async (relative: string): Promise<void> => {
     const directory = relative === '' ? root : path.join(root, relative);
     // Buffer names keep a non-UTF-8 name addressable: decoding first would turn it into U+FFFD and
     // the following lstat would fail with ENOENT instead of reporting the entry.
-    const children = await fsp.readdir(directory, { encoding: 'buffer' });
+    const children = await measured('scanWalk', () => fsp.readdir(directory, { encoding: 'buffer' }));
     children.sort(compareNames);
     for (const child of children) {
       const rawName = child;
@@ -94,7 +165,7 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
       }
       const childRelative = relative === '' ? name : `${relative}/${name}`;
       const absolute = path.join(root, childRelative);
-      const stats = await fsp.lstat(absolute);
+      const stats = await measured('scanWalk', () => fsp.lstat(absolute));
       const isDir = stats.isDirectory();
       if (excludes.matches(childRelative, isDir)) continue;
       // 0o7000 bits are outside the identity mode; a 4755 file is replicated as 0755.
@@ -119,7 +190,7 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
           mode: '0777',
           size: 0,
           mtimeMs: Math.trunc(stats.mtimeMs),
-          link: await fsp.readlink(absolute),
+          link: await measured('scanWalk', () => fsp.readlink(absolute)),
         });
       } else if (isDir) {
         entries.push({
@@ -131,7 +202,8 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
         });
         await visit(childRelative);
       } else if (stats.isFile()) {
-        const digest = await sha256File(absolute);
+        const digest = await measured('scanHash', () => sha256File(absolute));
+        bytesHashed += stats.size;
         entries.push({
           path: childRelative,
           type: 'file',
@@ -149,6 +221,7 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
   specialModePaths.sort((left, right) =>
     Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8')));
   unrepresentable.sort((left, right) => Buffer.compare(left.sortKey, right.sortKey));
+  const files = entries.reduce((count, entry) => entry.type === 'file' ? count + 1 : count, 0);
   return {
     entries,
     blobs,
@@ -164,6 +237,14 @@ export async function scanWorkspace(root: string, excludes: ExcludeMatcher): Pro
         count: unrepresentable.length,
         sample: unrepresentable.slice(0, 20).map(({ path: entryPath, kind }) => ({ path: entryPath, kind })),
       },
+    },
+    stats: {
+      scans: 1,
+      files,
+      hashed: files,
+      bytesHashed,
+      walkMs,
+      hashMs,
     },
   };
 }

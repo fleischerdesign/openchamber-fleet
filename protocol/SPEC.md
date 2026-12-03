@@ -133,7 +133,7 @@ The first control message MUST be `session.initialize`:
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
   "protocol":{"major":1,"minor":3},
-  "client":{"name":"tug","version":"0.16.2","instance":"8d1f…"},
+  "client":{"name":"tug","version":"0.16.3","instance":"8d1f…"},
   "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@1",
                   "exec@1","artifact@1"]
 }}
@@ -143,7 +143,7 @@ The result:
 
 ```json
 {"protocol":{"major":1,"minor":3},
- "agent":{"version":"0.16.2","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
+ "agent":{"version":"0.16.3","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
                  "workspace.replicas":1,"workspace.policy":1,"workspace.invariant@1":1,
                  "exec":1,"artifact":1,"transfer":1},
@@ -1228,6 +1228,13 @@ repaired, sweepSkipped?}`.
   agent process PATH (node-local); declared entries may override any of them.
 - The agent starts the process in a new session (`setsid`) and, on Linux, inside a cgroup when the
   cgroup v2 delegation is available; otherwise process-group cleanup is the documented fallback.
+- A job started under a claim (a managed replica) is owned until it ends: after its leader exits,
+  the agent sends `SIGTERM` to the job's process group, waits up to 2 s for the group to disappear
+  and sends `SIGKILL` if it is still there. This happens before the terminal state becomes readable through
+  `exec.status` and therefore before the controller can release the claim, so a terminal claimed
+  job has no process left in its group and any stdout pipe an orphan held is closed. A claim-less
+  scratch job keeps the previous behaviour and does not kill on leader exit. A process that calls
+  `setsid` again leaves the job's group and is not reached; cgroups close that gap when available.
 - stdout and stderr become streams. Each stream obeys credits:
 
   `stream.credit {streamId, bytes}` increases the allowance. The agent sends data only within the

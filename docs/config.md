@@ -388,10 +388,11 @@ during background or foreground `sync:"never"`). A command must therefore not de
 excluded file being present in the replica; the omission is policy, not a sync gap. Include the
 value through the host's `env` or a declared secret when the command genuinely needs it.
 
-A workspace `tug exec`/`tug_exec` is a `run sync=never`: the claim carries the project's excludes,
-verifies and repairs the committed manifest filtered by them, and never touches an excluded path. A
-changed exclusion takes effect on the next exec. A managed exec without the project sync policy is
-refused with `INVALID_REQUEST` before any claim.
+A workspace `tug exec` (the CLI alias of `tug run --sync never`, and `tug_run` with
+`sync: "never"`) is a `run sync=never`: the claim carries the project's excludes, verifies and
+repairs the committed manifest filtered by them, and never touches an excluded path. A changed
+exclusion takes effect on the next exec. A managed exec without the project sync policy is refused
+with `INVALID_REQUEST` before any claim.
 
 ### Ownership grants
 

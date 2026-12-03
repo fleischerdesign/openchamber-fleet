@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { AgentClient } from './client.js';
 import { acquireClaim } from './claim.js';
 import type { ReplicaClaim } from './claim.js';
@@ -10,9 +11,10 @@ import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import type { CompiledMatcher, MatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
-import type { Entry, SourceReport } from './workspace.js';
+import type { Entry, ScanStats, ScannedWorkspace, SourceReport } from './workspace.js';
 import { openTransport, spawnTransport } from './transport.js';
 import type { AgentTransport, HostTransport } from './transport.js';
+import type { PhaseTimingSink, RunPhase } from '../timing.js';
 
 export interface Host {
   readonly transport: HostTransport;
@@ -117,6 +119,21 @@ async function report<T>(
     await onProgress(progress);
   } catch {
     // Progress reporting is observational and must never change the operation's outcome.
+  }
+}
+
+/** One request under a phase; a missing sink means no observable change at all. */
+async function timed<T>(
+  timings: PhaseTimingSink | undefined,
+  phase: RunPhase,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (timings === undefined) return work();
+  const started = performance.now();
+  try {
+    return await work();
+  } finally {
+    timings.add(phase, performance.now() - started);
   }
 }
 
@@ -442,6 +459,39 @@ export interface SyncOptions {
   readonly idleMs?: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: SyncProgress) => void | Promise<void>;
+  /** Additive phase timings; never changes behaviour. */
+  readonly timings?: PhaseTimingSink;
+  /**
+   * A scan the caller already made for this exact source and exclude set. When it matches, the
+   * sync reuses it instead of compiling and walking the tree a second time.
+   */
+  readonly scan?: PreparedScan;
+}
+
+/**
+ * One real local scan, prepared before a claim so replica matching can use its manifest digest and
+ * then reused by the sync that follows. All fields come from the same walk.
+ */
+export interface PreparedScan {
+  /** Canonical local directory the scan describes; a mismatch falls back to a fresh scan. */
+  readonly source: string;
+  /** Raw excludes the agent compiled for this scan. */
+  readonly excludes: readonly string[];
+  readonly matcherDigest: string;
+  /** The agent's compiled exclude AST. */
+  readonly ast: MatcherAst;
+  readonly scanned: ScannedWorkspace;
+}
+
+/** Order-insensitive exclude comparison; duplicates never make two sets different. */
+function sameExcludes(left: readonly string[], right: readonly string[]): boolean {
+  const a = new Set(left);
+  const b = new Set(right);
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
 }
 
 /**
@@ -510,6 +560,8 @@ export interface SyncSummary {
   readonly metrics?: PlanMetrics;
   /** Report-only scan facts: special file/mode bits and paths the manifest cannot represent. */
   readonly source: SourceReport;
+  /** Work the sync's own scan did; absent when it reused a caller's prepared scan. */
+  readonly scanStats?: ScanStats;
 }
 
 export interface ReplicaInfo {
@@ -714,11 +766,26 @@ export async function syncWorkspace(
     throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
   }
   throwIfAborted(options.signal);
-  const agentMatcher = await compileAgentMatcher(client, options.excludes);
-  const activeMatcher = compileMatcherAst(agentMatcher.ast);
-  const matcherDigest = agentMatcher.matcherDigest;
+  // One walk per run: a caller that prepared a scan for this exact source and policy hands it in,
+  // so the sync does not compile and hash the whole tree a second time.
+  const prepared = options.scan !== undefined
+    && options.scan.source === options.source
+    && sameExcludes(options.scan.excludes, options.excludes)
+    ? options.scan
+    : undefined;
   await report(options.onProgress, { phase: 'scanning' });
-  const scanned = await scanWorkspace(options.source, activeMatcher);
+  let matcherDigest: string;
+  let scanned: ScannedWorkspace;
+  let scanStats: ScanStats | undefined;
+  if (prepared !== undefined) {
+    matcherDigest = prepared.matcherDigest;
+    scanned = prepared.scanned;
+  } else {
+    const agentMatcher = await compileAgentMatcher(client, options.excludes);
+    matcherDigest = agentMatcher.matcherDigest;
+    scanned = await scanWorkspace(options.source, compileMatcherAst(agentMatcher.ast), options.timings);
+    scanStats = scanned.stats;
+  }
   throwIfAborted(options.signal);
   await report(options.onProgress, { phase: 'scanning', entries: scanned.entries.length });
   const blobs = new Map<string, { file: string; size: number }>();
@@ -758,14 +825,14 @@ export async function syncWorkspace(
     const replicaId = await previewReplicaId(client, options, desiredManifestDigest);
     let txnId: string | undefined;
     try {
-      const begin = (await client.request('sync.previewBegin', {
+      const begin = (await timed(options.timings, 'syncBegin', () => client.request('sync.previewBegin', {
         workspaceId: options.workspaceId,
         root: options.root,
         policy,
         matcherDigest,
         ...(replicaId === undefined ? {} : { replicaId }),
         ...(options.adopt === true ? { adopt: true } : {}),
-      })) as {
+      }))) as {
         txnId: string;
         generation: number;
         state: 'READY' | 'ABSENT' | 'UNMANAGED';
@@ -774,16 +841,17 @@ export async function syncWorkspace(
         replicaId?: number;
       };
       txnId = begin.txnId;
+      const txn = begin.txnId;
       const batches = entryBatches(scanned.entries);
       for (const [index, batch] of batches.entries()) {
         throwIfAborted(options.signal);
-        await client.request('sync.previewEntries', {
-          txnId,
+        await timed(options.timings, 'entriesUpload', () => client.request('sync.previewEntries', {
+          txnId: txn,
           entries: batch.entries,
           more: index + 1 < batches.length,
-        });
+        }));
       }
-      const plan = (await client.request('sync.previewPlan', { txnId })) as {
+      const plan = (await timed(options.timings, 'plan', () => client.request('sync.previewPlan', { txnId: txn }))) as {
         planDigest: string;
         changes: number;
         needed: number;
@@ -792,9 +860,9 @@ export async function syncWorkspace(
         ownershipRequired?: boolean;
         metrics?: PlanMetrics;
       };
-      const changes = (await fetchPreviewPages(client, txnId, 'changes', options.signal)) as { action: string; path: string }[];
-      const needed = (await fetchPreviewPages(client, txnId, 'needed', options.signal)) as string[];
-      const foreign = (await fetchPreviewPages(client, txnId, 'foreign', options.signal)) as OwnershipEntry[];
+      const changes = (await timed(options.timings, 'plan', () => fetchPreviewPages(client, txn, 'changes', options.signal))) as { action: string; path: string }[];
+      const needed = (await timed(options.timings, 'plan', () => fetchPreviewPages(client, txn, 'needed', options.signal))) as string[];
+      const foreign = (await timed(options.timings, 'plan', () => fetchPreviewPages(client, txn, 'foreign', options.signal))) as OwnershipEntry[];
       return {
         planDigest: plan.planDigest,
         changes,
@@ -831,6 +899,7 @@ export async function syncWorkspace(
       ...(result.metrics === undefined ? {} : { metrics: result.metrics }),
       ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
       source: scanned.source,
+      ...(scanStats === undefined ? {} : { scanStats }),
     };
   }
 
@@ -907,16 +976,20 @@ export async function syncWorkspace(
   options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     throwIfAborted(options.signal);
-    beginPromise = client.request('sync.begin', {
-      workspaceId: options.workspaceId,
-      claimId: activeClaim.id,
-      baseGeneration: activeClaim.generation,
-      policy: { excludes: options.excludes },
-      matcherDigest,
-      desiredManifestDigest,
-    }) as Promise<{ txnId?: string; mode?: string; generation?: number; manifestDigest?: string }>;
-    const begin = await beginPromise;
-    beginPromise = undefined;
+    const begin = await timed(options.timings, 'syncBegin', async () => {
+      const promise = client.request('sync.begin', {
+        workspaceId: options.workspaceId,
+        claimId: activeClaim.id,
+        baseGeneration: activeClaim.generation,
+        policy: { excludes: options.excludes },
+        matcherDigest,
+        desiredManifestDigest,
+      }) as Promise<{ txnId?: string; mode?: string; generation?: number; manifestDigest?: string }>;
+      beginPromise = promise;
+      const value = await promise;
+      beginPromise = undefined;
+      return value;
+    });
     const mode = begin.mode ?? 'entries';
     if (mode === 'noop') {
       const generation = begin.generation ?? activeClaim.generation;
@@ -934,12 +1007,14 @@ export async function syncWorkspace(
         replicaId: activeClaim.replicaId,
         mode: 'noop',
         source: scanned.source,
+        ...(scanStats === undefined ? {} : { scanStats }),
       };
     }
     if (begin.txnId === undefined) {
       throw new AgentError('INTERNAL', 'sync.begin returned no transaction id');
     }
     txnId = begin.txnId;
+    const txn = begin.txnId;
     throwIfAborted(options.signal);
 
     if (mode !== 'known') {
@@ -947,20 +1022,20 @@ export async function syncWorkspace(
       const batches = entryBatches(scanned.entries);
       for (const [index, batch] of batches.entries()) {
         throwIfAborted(options.signal);
-        await client.request('sync.entries', {
-          txnId,
+        await timed(options.timings, 'entriesUpload', () => client.request('sync.entries', {
+          txnId: txn,
           entries: batch.entries,
           more: index + 1 < batches.length,
           ...claimTransactionParams(activeClaim),
-        });
+        }));
         sent += batch.entries.length;
         await report(options.onProgress, { phase: 'planning', entries: sent });
       }
     }
-    const plan = (await client.request('sync.plan', {
-      txnId,
+    const plan = (await timed(options.timings, 'plan', () => client.request('sync.plan', {
+      txnId: txn,
       ...claimTransactionParams(activeClaim),
-    })) as {
+    }))) as {
       planDigest: string;
       changes: number;
       needed: number;
@@ -970,9 +1045,9 @@ export async function syncWorkspace(
       metrics?: PlanMetrics;
     };
     const transactionClaim = claimTransactionParams(activeClaim);
-    const changes = (await fetchPlanPages(client, txnId, 'changes', options.signal, transactionClaim)) as { action: string; path: string }[];
-    const needed = (await fetchPlanPages(client, txnId, 'needed', options.signal, transactionClaim)) as string[];
-    const foreign = (await fetchPlanPages(client, txnId, 'foreign', options.signal, transactionClaim)) as OwnershipEntry[];
+    const changes = (await timed(options.timings, 'plan', () => fetchPlanPages(client, txn, 'changes', options.signal, transactionClaim))) as { action: string; path: string }[];
+    const needed = (await timed(options.timings, 'plan', () => fetchPlanPages(client, txn, 'needed', options.signal, transactionClaim))) as string[];
+    const foreign = (await timed(options.timings, 'plan', () => fetchPlanPages(client, txn, 'foreign', options.signal, transactionClaim))) as OwnershipEntry[];
     const planToken = syncPlanToken(tokenInput(plan.foreignDigest));
     if (options.planToken !== undefined) {
       // The preview and the claimed replica may differ. A changed foreign set invalidates the
@@ -993,17 +1068,17 @@ export async function syncWorkspace(
       throwIfAborted(options.signal);
       const blob = blobs.get(digest);
       if (!blob) throw new AgentError('BLOB_MISSING', `no local file for ${digest}`);
-      const put = (await client.request('blob.put', {
-        txnId,
+      const put = (await timed(options.timings, 'entriesUpload', () => client.request('blob.put', {
+        txnId: txn,
         digest,
         size: blob.size,
         ...claimTransactionParams(activeClaim),
-      })) as { streamId: number };
+      }))) as { streamId: number };
       const bytes = await fs.promises.readFile(blob.file);
       if (`sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}` !== digest) {
         throw new AgentError('BLOB_CORRUPT', `local file ${blob.file} changed during upload`);
       }
-      await client.upload(put.streamId, bytes);
+      await timed(options.timings, 'entriesUpload', () => client.upload(put.streamId, bytes));
       uploaded += bytes.length;
       await report(options.onProgress, {
         phase: 'uploading',
@@ -1017,12 +1092,12 @@ export async function syncWorkspace(
     const grant = options.grantOwnership === true && plan.foreignDigest !== undefined
       ? { matcherDigest, foreignDigest: plan.foreignDigest }
       : undefined;
-    const committed = (await client.request('sync.commit', {
-      txnId,
+    const committed = (await timed(options.timings, 'commit', () => client.request('sync.commit', {
+      txnId: txn,
       ...claimTokenParams(activeClaim),
       planDigest: plan.planDigest,
       ...(grant === undefined ? {} : { ownership: grant }),
-    }, 1_800_000)) as {
+    }, 1_800_000))) as {
       generation: number;
       manifestDigest: string;
       sweepSkipped?: SweepSkip[];
@@ -1050,6 +1125,7 @@ export async function syncWorkspace(
       replicaId: activeClaim.replicaId,
       mode: mode === 'known' ? 'known' : 'entries',
       source: scanned.source,
+      ...(scanStats === undefined ? {} : { scanStats }),
     };
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
@@ -1357,6 +1433,8 @@ export interface ExecOptions {
   readonly assertOwnership?: () => boolean;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: ExecProgress) => void | Promise<void>;
+  /** Additive phase timings; never changes behaviour. */
+  readonly timings?: PhaseTimingSink;
 }
 
 export interface ExecProgress {
@@ -1508,7 +1586,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       startParams.expectedGeneration = options.expectedGeneration;
     }
 
-    const start = (await client.request('exec.start', startParams)) as StartExecResult;
+    const start = (await timed(options.timings, 'execStartRtt', () => client.request('exec.start', startParams))) as StartExecResult;
 
     if (options.signal?.aborted) {
       try { await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 }); } catch { /* connection gone */ }
@@ -1516,6 +1594,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       throw new AgentError('CANCELLED', 'operation cancelled');
     }
 
+    const commandStartedAt = performance.now();
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let stdoutTail = '';
@@ -1594,6 +1673,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
         try { await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 }, 5000); } catch { /* connection gone or job already terminal */ }
         throw error;
       } finally {
+        options.timings?.add('command', performance.now() - commandStartedAt);
         options.signal?.removeEventListener('abort', onAbort);
         if (ownClaim && activeClaim !== undefined) await activeClaim.release();
       }
@@ -1626,7 +1706,7 @@ function execOwnershipError(error: AgentError): AgentError {
   const replica = error.details.replicaId ?? '?';
   return new AgentError('OWNERSHIP_REQUIRED',
     `${count} path(s) in replica ${replica} are not managed by Tug, and a run without synchronization `
-    + `(tug_exec, tug_run sync=never, or a background job start) never grants ownership. `
+    + `(tug_run sync=never or a background job start) never grants ownership. `
     + `Run tug_run with sync=auto (CLI: tug run) to review them in a plan. Do not delete them by hand `
     + `and do not switch to target="scratch" to work around this.`,
     false, { ...error.details, grantable: false, operation: 'exec' });

@@ -100,20 +100,10 @@ function tool(tools, name) {
   return found;
 }
 
-const FOREGROUND_KEYS = [
-  'argv', 'background', 'commandLabel', 'exitCode', 'exitLabel', 'generation', 'host', 'jobId',
-  'manifestDigest', 'modeLabel', 'replicaId', 'signal', 'state', 'stateLabel', 'stderr', 'stdout',
-  'supervised', 'target', 'workspace', 'workspaceId', 'workspaceSource',
-];
-const BACKGROUND_KEYS = [
-  'argv', 'background', 'commandLabel', 'exitCode', 'exitLabel', 'generation', 'host', 'jobId',
-  'manifestDigest', 'modeLabel', 'replicaId', 'signal', 'state', 'stateLabel', 'stderr', 'stdout',
-  'supervised', 'target', 'workspace',
-];
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown', 'interrupted']);
 
-describe('plugin exec keeps excluded replica content', { skip: !available && `agent binary not built at ${agent}` }, () => {
-  test('a workspace tug_exec is a never run in foreground and background', { timeout: 120_000 }, async () => {
+describe('plugin run keeps excluded replica content', { skip: !available && `agent binary not built at ${agent}` }, () => {
+  test('a workspace run with sync=never works in foreground and background', { timeout: 120_000 }, async () => {
     const env = environment();
     const restore = withEnvironment({
       HOME: env.home,
@@ -135,27 +125,28 @@ describe('plugin exec keeps excluded replica content', { skip: !available && `ag
       fs.mkdirSync(path.join(env.remoteRoot, 'cache'), { recursive: true });
       fs.writeFileSync(path.join(env.remoteRoot, 'cache/blob'), 'BLOB\n');
 
-      const foreground = await tool(tools, 'tug_exec').execute({
+      const foreground = await tool(tools, 'tug_run').execute({
         host: 'local',
         argv: ['sh', '-c', 'cat cache/blob'],
+        sync: 'never',
       }, context);
       assert.equal(foreground.output.state, 'succeeded');
       assert.equal(foreground.output.stdout, 'BLOB\n');
-      assert.deepEqual(Object.keys(foreground.output).sort(), FOREGROUND_KEYS);
+      assert.equal(foreground.output.background, false);
+      assert.equal(foreground.output.syncChanges, 0);
       assert.equal(fs.readFileSync(path.join(env.remoteRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
-      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.run', 'shell', 'tug.exec', 'shell']);
 
-      const background = await tool(tools, 'tug_exec').execute({
+      const background = await tool(tools, 'tug_run').execute({
         host: 'local',
         argv: ['sh', '-c', 'cat cache/blob'],
+        sync: 'never',
         background: true,
       }, context);
       assert.equal(background.output.background, true);
-      assert.deepEqual(Object.keys(background.output).sort(), BACKGROUND_KEYS);
       assert.equal(fs.readFileSync(path.join(env.remoteRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
       assert.deepEqual(
         permissions.map((entry) => entry.action),
-        ['tug.run', 'shell', 'tug.exec', 'shell', 'tug.exec', 'shell'],
+        ['tug.run', 'shell', 'tug.run', 'shell', 'tug.run', 'shell'],
       );
 
       let status = background.output;
