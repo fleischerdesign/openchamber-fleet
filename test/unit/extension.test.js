@@ -16,7 +16,7 @@ describe('OpenChamber extension package', () => {
     assert.equal(manifest.openchamber.id, 'tug');
     assert.equal(manifest.openchamber.id.startsWith('openchamber-builtin-'), false);
     const parsed = parseManifestJson(JSON.stringify(manifest));
-    assert.equal(parsed.ok, true, parsed.ok ? undefined : parsed.error);
+    assert.equal(parsed.ok, true, parsed.ok ? undefined : `${parsed.code}: ${parsed.message}`);
     if (!parsed.ok) return;
     assert.equal(parsed.manifest.contributes.panel.id, 'tug');
     assert.equal(parsed.manifest.contributes.panel.name, 'Tug');

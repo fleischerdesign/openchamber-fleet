@@ -137,30 +137,6 @@
         {
           agent = mkAgent pkgs;
           transport = mkTransport pkgs;
-          extension = mkExtension pkgs;
-          build-and-test = pkgs.buildNpmPackage {
-            pname = "tug-checks";
-            version = packageVersion;
-            src = self;
-            doCheck = true;
-            npmDepsHash = "sha256-OnvqNMOxRh5ALRIR/q7f1x7VDJe4jkXJxUKNF88z/Lw=";
-            nativeBuildInputs = with pkgs; [
-              openssh
-              git
-              bash
-              coreutils
-              bun
-            ];
-            checkPhase = ''
-              # Test fixtures are executed as programs; a sandbox has no /usr/bin/env, so rewrite
-              # their shebangs to the store paths the build already provides.
-              patchShebangs test/fixtures
-              TUG_BUN_BIN=${pkgs.bun}/bin/bun TUG_REQUIRE_BUN=1 TUG_AGENT_BIN=${mkAgent pkgs}/bin/tug-agent node --test 'test/**/*.test.js'
-            '';
-            installPhase = ''
-              mkdir -p $out
-            '';
-          };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Evaluate the module with a minimal configuration and pin the rendered unit and JSON.

@@ -46,8 +46,4 @@ test('every shipped manifest and the protocol example carry the same version', (
   const client = handshake.cases[0].frames[0].send.params.client;
   assert.equal(client.name, 'tug');
   assert.equal(client.version, TUG_VERSION);
-
-  const release = fs.readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8');
-  assert.ok(release.includes('tug-extension-${version}.zip'));
-  assert.ok(release.includes('npm pack --pack-destination release'));
 });

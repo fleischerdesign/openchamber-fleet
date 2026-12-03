@@ -2,7 +2,11 @@ name: ci
 
 on:
   push:
+    # A tag is tested by the release workflow, which calls this one. Testing it here as well would
+    # run the same suite twice per release and never gate publishing on it.
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -39,6 +43,8 @@ jobs:
           TUG_REQUIRE_BUN: '1'
           TUG_BUN_VERSION: '1.4.4'
           TUG_REQUIRE_SETUID: '1'
+      - name: Check the extension package against the OpenChamber SDK
+        run: npm run check:extension
       - name: Bundles match the TypeScript sources
         run: git diff --exit-code extensions/openchamber/plugin/dist extensions/openchamber/service extensions/openchamber/supervisor
 
