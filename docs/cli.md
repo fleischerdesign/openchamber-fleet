@@ -9,7 +9,7 @@ tug init ... --workspace-file       # opt-in legacy tug.json in the repository
 tug default [<project-dir>] [--clear] [--json]
 tug doctor [--host <alias>] [--agent-path PATH]
 tug hosts [--tag a,b] [--json]
-tug status --host <alias> [--json]
+tug status --host <alias> [--processes] [--json]
 tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
 tug sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
 tug workspaces list --host <alias> [--sizes] [--json]
@@ -72,9 +72,10 @@ the global registry when no default is set.
 
 ## Run
 
-`tug run` is the normal agent path. It synchronizes the workspace first (default `--sync auto`),
-then executes. `--sync plan` only plans and exits 6 without running a command when the replica would
-change; `--sync never` is the low-level escape hatch when the caller knows the replica is current.
+`tug run` is the normal agent path. It scans the local checkout once, synchronizes the workspace
+when it changed (default `--sync auto`), then executes that snapshot. `--sync plan` only plans and
+exits 6 without running a command when the replica would change; `--sync never` is the low-level
+escape hatch when the caller knows the replica is current.
 A never run claims an existing replica only (`createDerived:false`), using owner affinity then most
 recent use, so it cannot land in a fresh empty derived tree; replica 0 still serves an adopted or
 never-synced workspace. A background `sync:"never"` job does no source scan/upload: it pins the
@@ -86,8 +87,30 @@ non-excluded untracked paths are swept by the invariant; excluded, mount and
 retained-content paths remain. A metadata-only difference (same content/mode/link, different source mtime) adopts the pinned
 manifest at the same generation; a real change bumps it. The run and exec text output includes `replica N`, and `--json` includes
 `replicaId` (plus `generation`/`manifestDigest` for exec). The OpenCode tool `tug_run` has the same
-semantics and returns a structured result, including the sync summary. `tug exec` is `tug run --sync
-never` and also claims existing replicas only.
+semantics and returns a structured result, including the sync summary. `tug exec` is the CLI alias
+of `tug run --sync never` and also claims existing replicas only; the model-facing `tug_exec` tool
+was removed in 0.16.3, so a session that still calls it gets OpenCode's unknown-tool error.
+
+`tug run --json` carries two additive measurement objects; no existing key changes:
+
+```json
+{
+  "timings": {
+    "matcherCompile": 2, "scanWalk": 4, "scanHash": 9, "claimAcquire": 12,
+    "syncBegin": 5, "entriesUpload": 3, "plan": 2, "commit": 8,
+    "execStartRtt": 14, "command": 830, "release": 1, "total": 891
+  },
+  "scan": { "scans": 1, "files": 42, "hashed": 42, "bytesHashed": 80123,
+            "walkMs": 4.1, "hashMs": 8.7 }
+}
+```
+
+All values are milliseconds except `scan.scans`, `scan.files`, `scan.hashed` and
+`scan.bytesHashed`. `scan.scans` is `1` for a normal run; a value above `1` means the tree was walked
+again and is a regression. `timings.command` is the span from the accepted start to the terminal state and
+includes stream collection. `timings.release` is the claim release. `TUG_TIMINGS=1` writes the same
+numbers to stderr as `tug: timings: …` and `tug: scan: …`; they never appear on stdout unless
+`--json` asks for them.
 
 `tug run --host auto --tag linux -- cargo test` selects the first configured host carrying every
 requested tag. The selection is an agent decision; there is no UI sync switch.
@@ -207,6 +230,34 @@ my-project@workstation: deleted 12 blob(s), 34816000 byte(s), 3 manifest(s)
 a pool agent; the human line prints a `pool:` detail row. An old agent reports no pool rather than
 failing status.
 
+`tug status --processes` reads the host's `/proc` through one fixed unmanaged `exec.start` and joins
+the result with the replica pool. A process whose cwd or open file lies in a replica whose claim is
+`FREE` is reported as unclaimed, which is the drift this release fixes for claimed jobs. The scan is
+best effort and needs the host to allow `scratch`; a host that forbids scratch, an unreadable
+`/proc` or a killed scan reports `processes: unavailable` instead of failing the status. The text
+line prints the counts and every unclaimed row. `--json` adds:
+
+```json
+{
+  "processes": {
+    "available": true,
+    "reason": null,
+    "scanned": 12,
+    "truncated": false,
+    "unclaimed": [{ "pid": 4242, "replicaId": 0, "state": "FREE", "path": "/srv/app/src" }],
+    "claimed": [],
+    "stale": [],
+    "unknown": []
+  }
+}
+```
+
+`claimed` holds `HELD`/`SYNCING` replicas, `stale` a `STALE` replica, and `unknown` a path without a
+listed replica. One row per pid and replica is kept (the cwd when the process had one). An orphan
+inside a held replica cannot be told apart from that replica's own job without job pids; claimed
+jobs no longer leave one behind. The scan does not run when `--processes` is absent and the JSON key
+is then omitted.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -269,7 +320,7 @@ exit 0
 - `--timeout` defaults to the job's own timeout at the agent (none if omitted; the controller waits).
 - stdout and stderr are streamed and printed; `--json` adds the job record.
 
-`tug exec` (the `tug_exec` tool) is `tug run --sync never`: the claim carries the project's
+`tug exec` is the CLI alias of `tug run --sync never`: the claim carries the project's
 excludes, verifies and repairs the committed manifest filtered by them, and never touches an
 excluded path. A changed exclusion takes effect on the next exec. A managed exec without the
 project sync policy is refused with `INVALID_REQUEST` before any claim.

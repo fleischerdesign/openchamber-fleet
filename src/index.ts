@@ -34,6 +34,20 @@ export { hostViews, selectHost } from './hosts.js';
 export type { HostQuery, HostView } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
 export type { PreparedBackgroundRun, RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
+export { PhaseTimings, RUN_PHASES, emitTimings, formatScanStats, formatTimings } from './timing.js';
+export type { PhaseTimingSink, RunPhase, RunTimings } from './timing.js';
+export {
+  PROCESS_SCAN_SCRIPT,
+  inspectProcesses,
+  joinProcessScan,
+  parseProcessScan,
+  processScanArgv,
+  replicaIdForPath,
+  unavailableProcessReport,
+} from './processes.js';
+export type { ProcessMatch, ProcessReport, ProcessScan } from './processes.js';
+export { emptyScanStats, mergeScanStats } from './protocol/workspace.js';
+export type { ScanStats } from './protocol/workspace.js';
 export { replicaState } from './status.js';
 export type { ReplicaState, ReplicaStateInput, ReplicaTone } from './status.js';
 export { AgentClient } from './protocol/client.js';

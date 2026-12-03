@@ -79,41 +79,6 @@
           ]
         },
         {
-          "match": "tug_exec",
-          "name": "Tug exec",
-          "icon": "terminal",
-          "title": "Tug exec \u00b7 {input.host}",
-          "subtitle": "{output.stateLabel} \u00b7 job {output.jobId}",
-          "output": "card",
-          "card": {
-            "label": "{output.host}",
-            "title": "{output.commandLabel}",
-            "status": {
-              "value": "{output.stateLabel}",
-              "tones": {
-                "Queued": "info",
-                "Starting": "info",
-                "Running": "info",
-                "Succeeded": "success",
-                "Failed": "error",
-                "Cancelled": "warning",
-                "Unknown": "error",
-                "Interrupted": "error"
-              }
-            },
-            "fields": [
-              {
-                "label": "Exit",
-                "value": "{output.exitLabel}"
-              },
-              {
-                "label": "Mode",
-                "value": "{output.modeLabel}"
-              }
-            ]
-          }
-        },
-        {
           "match": "tug_run",
           "name": "Tug run",
           "icon": "play",

@@ -90,8 +90,8 @@ would need a separate identity and a broker; v1 does not pretend to have one.
 - A start request contains the environment the agent approved for that one job. It is deleted as
   soon as the supervisor claims it; the durable job record keeps the argv and output tails, never the
   environment.
-- The `tug.run` / `tug.exec` / `shell` approvals are evaluated before the request is written.
-  The supervisor executes only that approved argv; it is not a second policy engine.
+- The `tug.run` / `shell` approvals are evaluated before the request is written. The supervisor
+  executes only that approved argv; it is not a second policy engine.
 - Plan tokens and supervisor admission bind the endpoint identity (`ssh:port` or
   `iroh:<nodeId>`). Endpoint-bound approvals always carry the endpoint and never identify a
   machine by the alias alone; where the pattern includes the alias, it is an additional
@@ -113,20 +113,24 @@ would need a separate identity and a broker; v1 does not pretend to have one.
 - Commands run with the remote user's full privileges. Use a dedicated user if that matters.
 - Secrets inside the workspace are replicated. Exclude them or keep them out of the tree.
 - OpenCode permissions are policy checks, not a sandbox. The policy-driven tool actions are
-  `tug.init`, `tug.sync`, `tug.own`, `tug.run`, `tug.exec`, `tug.recover`, `tug.job.cancel` and
-  `tug.gc`; `shell`, `read`, `edit` and `external_directory` remain the standard host permissions.
-  `tug_init` asks `tug.init` with the project id, canonical root, project file, source, selected
-  hosts and endpoint identities, requires, excludes and environment variable names only; a denial
-  leaves no file. `tug_exec` evaluates a host/cwd/env-key descriptor under `tug.exec` and the exact
-  argv under `shell`; execution-sensitive environment overrides must be declared in the project
-  configuration. `tug_upload` evaluates the canonical source under `read`, `external_directory`
+  `tug.init`, `tug.sync`, `tug.own`, `tug.run`, `tug.recover`, `tug.job.cancel`, `tug.gc`,
+  `tug.processes`, `tug.upload` and `tug.download`; `shell`, `read`, `edit` and
+  `external_directory` remain the standard host permissions. `tug_init` asks `tug.init` with the
+  project id, canonical root, project file, source, selected hosts and endpoint identities,
+  requires, excludes and environment variable names only; a denial leaves no file. `tug_run`
+  evaluates a host/cwd/env-key descriptor under `tug.run` and the exact argv under `shell`;
+  execution-sensitive environment overrides must be declared in the project configuration.
+  `tug_upload` evaluates the canonical source under `read`, `external_directory`
   and `tug.upload`; `tug_download` evaluates the same canonical local target under `edit`,
   `external_directory` and `tug.download`. `tug_fetch` canonicalizes the final local path and
-  evaluates it under `edit` and `external_directory`. `tug_sync` apply asks `tug.sync`; an
+  evaluates it under `edit` and `external_directory`. `tug_status` with `processes: true` asks
+  `tug.processes` before it connects. `tug_sync` apply asks `tug.sync`; an
   ownership grant additionally asks `tug.own` with the read-only plan's matcher digest, foreign
   digest, count and sample paths, so allowing `tug.sync` does not imply consent to delete or
   overwrite foreign paths. `tug_recover` and `tug.job.cancel` use dedicated actions. Planning never
-  adopts a directory; `adopt` is CLI-only. Human-only operations have no model-facing permission
+  adopts a directory; `adopt` is CLI-only. 0.16.3 removed the model-facing `tug_exec` tool; the
+  `tug.exec` descriptor is kept so saved approvals stay inert, and the CLI `tug exec` alias has no
+  OpenCode permission layer. Human-only operations have no model-facing permission
   key: host registry add/retarget/allow/pool limits, `--adopt`, `--accept-root`, `tug default`,
   `scope: "name"` and `--force`. A trusted user can set `permissionDefaultMode: auto` or explicit
   allow rules; strict users keep the asks.

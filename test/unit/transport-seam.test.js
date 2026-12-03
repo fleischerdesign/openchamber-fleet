@@ -95,7 +95,6 @@ function tool(tools, name) {
 
 const ENDPOINT_ACTIONS = new Set([
   'tug.sync',
-  'tug.exec',
   'tug.run',
   'tug.download',
   'tug.upload',
@@ -107,7 +106,7 @@ describe('endpoint-bound permission descriptors', () => {
   // sha256(JSON.stringify([])); the descriptor hashes the merged environment.
   const ENV_DIGEST = '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945';
 
-  test('all eight endpoint descriptors are byte-stable, key order included', async () => {
+  test('all seven endpoint descriptors are byte-stable, key order included', async () => {
     const workspace = legacyWorkspace();
     const out = path.join(workspace, 'out');
     fs.mkdirSync(out);
@@ -127,11 +126,6 @@ describe('endpoint-bound permission descriptors', () => {
       const syncGolden = '{"workspaceId":"golden","host":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}';
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
-
-      const exec = await capture('tug_exec', { host: 'box', argv: ['true'] }, 'tug.exec');
-      const execGolden = `{"workspace":"golden","host":"box","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"golden","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","target":"workspace"}`;
-      assert.equal(exec.resources[0], execGolden);
-      assert.deepEqual(exec.save, [execGolden]);
 
       const run = await capture('tug_run', { host: 'box', argv: ['true'] }, 'tug.run');
       const runGolden = `{"workspace":"golden","host":"box","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"golden","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","target":"workspace","sync":"auto","excludes":[]}`;

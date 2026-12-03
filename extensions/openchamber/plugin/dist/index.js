@@ -3,6 +3,9 @@ export { compileExcludes, configDirOf, configPaths, createProjectFromRegistry, d
 export { TugError, friendlyErrorMessage } from './errors.js';
 export { hostViews, selectHost } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
+export { PhaseTimings, RUN_PHASES, emitTimings, formatScanStats, formatTimings } from './timing.js';
+export { PROCESS_SCAN_SCRIPT, inspectProcesses, joinProcessScan, parseProcessScan, processScanArgv, replicaIdForPath, unavailableProcessReport, } from './processes.js';
+export { emptyScanStats, mergeScanStats } from './protocol/workspace.js';
 export { replicaState } from './status.js';
 export { AgentClient } from './protocol/client.js';
 export { acquireClaim, processOwner } from './protocol/claim.js';

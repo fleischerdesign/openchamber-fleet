@@ -24,10 +24,15 @@ import type {
 } from './protocol/operations.js';
 import { acquireClaim } from './protocol/claim.js';
 import { endpointIdentity } from './protocol/transport.js';
-import { scanWorkspace } from './protocol/workspace.js';
+import { emptyScanStats, mergeScanStats, scanWorkspace } from './protocol/workspace.js';
+import type { ScanStats } from './protocol/workspace.js';
 import { compileMatcherAst } from './protocol/matcher.js';
+import type { MatcherAst } from './protocol/matcher.js';
+import type { PreparedScan } from './protocol/operations.js';
 import type { ReplicaClaim } from './protocol/claim.js';
 import type { AgentClient } from './protocol/client.js';
+import { PhaseTimings } from './timing.js';
+import type { RunTimings } from './timing.js';
 
 export type RunSyncMode = 'auto' | 'never' | 'plan' | 'apply';
 
@@ -50,6 +55,8 @@ export interface RunOptions {
   /** Pool policy for a self-owned claim. */
   readonly maxReplicas?: number;
   readonly idleMs?: number;
+  /** Additive phase timings; when absent every measured operation is unchanged. */
+  readonly timings?: PhaseTimings;
 }
 
 export interface RunSyncSummary {
@@ -64,6 +71,8 @@ export interface RunSyncSummary {
   readonly manifestDigest: string | null;
   readonly replicaId?: number;
   readonly items: Array<{ action: string; path: string }>;
+  /** Work the sync's own scan did; absent when it reused the run's prepared scan. */
+  readonly scanStats?: ScanStats;
 }
 
 export interface SyncRunResult {
@@ -76,6 +85,10 @@ export interface RunResult {
   readonly sync: RunSyncSummary | null;
   readonly exec: ExecResult | null;
   readonly replicaId?: number;
+  /** Additive phase timings for this call; every phase key is present. */
+  readonly timings: RunTimings;
+  /** Local scan counters for this call; `scans` is 1 for a normal run. */
+  readonly scan: ScanStats;
 }
 
 export interface RunOperations {
@@ -128,6 +141,7 @@ function summaryOf(mode: 'plan' | 'apply', result: SyncSummary): RunSyncSummary 
     manifestDigest: result.manifestDigest ?? null,
     ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
     items,
+    ...(result.scanStats === undefined ? {} : { scanStats: result.scanStats }),
   };
 }
 
@@ -146,6 +160,7 @@ export async function syncForRun(
   options: RunOptions,
   operations: Pick<RunOperations, 'sync'> = defaultOperations,
   claim?: ReplicaClaim,
+  scan?: PreparedScan,
 ): Promise<SyncRunResult> {
   const requested = options.sync ?? 'auto';
   if (requested === 'never') return { sync: null, required: false };
@@ -168,6 +183,8 @@ export async function syncForRun(
         ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
         signal: options.signal,
         onProgress: options.onSyncProgress,
+        ...(options.timings === undefined ? {} : { timings: options.timings }),
+        ...(scan === undefined ? {} : { scan }),
       });
       const sync = summaryOf(mode, result);
       return { sync, required: mode === 'plan' && sync.changes > 0 };
@@ -212,22 +229,30 @@ export interface PreparedBackgroundRun {
   readonly pin: PinInfo | null;
   /** Policy for materialization under the supervisor's claim; null when there is no sync. */
   readonly syncPolicy: SyncPolicy | null;
+  /** Local scan counters the preparation paid for. */
+  readonly scan: ScanStats;
 }
 
 /**
- * Prepare a background run under one claim: sync, then pin the committed manifest, then release.
- * The pin closes the window between the preparing claim and the supervisor's own claim. A plan
- * never pins; it cannot start a job.
+ * Scan the local tree once and keep everything the claim and the sync need from that walk.
+ * The caller has already compiled the matcher, so one `policy.compile` precedes one `scanWorkspace`.
  */
-async function scanDesiredDigest(
+async function prepareScan(
   client: AgentClient,
   config: WorkspaceConfig,
   options: RunOptions,
-  matcher?: { ast: Parameters<typeof compileMatcherAst>[0]; matcherDigest: string },
-): Promise<string> {
+  matcher?: { ast: MatcherAst; matcherDigest: string },
+): Promise<PreparedScan> {
   const excludes = excludesOf(config, options.excludes);
   const available = matcher ?? await compileAgentMatcher(client, excludes);
-  return (await scanWorkspace(config.dir, compileMatcherAst(available.ast))).digest;
+  const scanned = await scanWorkspace(config.dir, compileMatcherAst(available.ast), options.timings);
+  return {
+    source: config.dir,
+    excludes,
+    matcherDigest: available.matcherDigest,
+    ast: available.ast,
+    scanned,
+  };
 }
 
 function summarizeSnapshot(summary: {
@@ -304,9 +329,15 @@ async function pinCurrentSnapshot(
     syncPolicy: {
       excludes: excludesOf(config, options.excludes),
     },
+    scan: emptyScanStats(),
   };
 }
 
+/**
+ * Prepare a background run under one claim: scan once, sync, then pin the committed manifest, then
+ * release. The pin closes the window between the preparing claim and the supervisor's own claim. A
+ * plan never pins; it cannot start a job.
+ */
 export async function prepareBackgroundRun(
   client: AgentClient,
   config: WorkspaceConfig,
@@ -320,17 +351,21 @@ export async function prepareBackgroundRun(
   }
   if (requested === 'plan') {
     const { sync, required } = await syncForRun(client, config, host, options, operations);
-    return { sync, required, pin: null, syncPolicy: null };
+    return { sync, required, pin: null, syncPolicy: null, scan: mergeScanStats(sync?.scanStats) };
   }
 
   const excludes = excludesOf(config, options.excludes);
-  const agentMatcher = await compileAgentMatcher(client, excludes);
-  const desiredManifestDigest = await scanDesiredDigest(client, config, options, agentMatcher);
-  const matcherDigest = agentMatcher.matcherDigest;
+  const timings = options.timings;
+  const measured = <T>(phase: 'matcherCompile' | 'claimAcquire' | 'release', work: () => Promise<T>): Promise<T> =>
+    timings === undefined ? work() : timings.measure(phase, work);
+  const agentMatcher = await measured('matcherCompile', () => compileAgentMatcher(client, excludes));
+  const prepared = await prepareScan(client, config, options, agentMatcher);
+  const matcherDigest = prepared.matcherDigest;
+  const desiredManifestDigest = prepared.scanned.digest;
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
-    claim = await acquireClaim(client, {
+    claim = await measured('claimAcquire', () => acquireClaim(client, {
       workspaceId: config.name,
       root: host.root,
       ...(options.owner === undefined ? {} : { owner: options.owner }),
@@ -340,8 +375,8 @@ export async function prepareBackgroundRun(
       matcherDigest,
       excludes,
       signal: options.signal,
-    });
-    const { sync, required } = await syncForRun(client, config, host, options, operations, claim);
+    }));
+    const { sync, required } = await syncForRun(client, config, host, options, operations, claim, prepared);
     if (sync?.manifestDigest === null || sync?.manifestDigest === undefined) {
       throw new AgentError('INTERNAL', 'background preparation produced no manifest digest to pin');
     }
@@ -356,9 +391,11 @@ export async function prepareBackgroundRun(
       required,
       pin,
       syncPolicy: { excludes },
+      scan: mergeScanStats(prepared.scanned.stats, sync?.scanStats),
     };
   } finally {
-    await claim?.release();
+    const held = claim;
+    if (held !== undefined) await measured('release', () => held.release());
   }
 }
 
@@ -374,6 +411,11 @@ export async function runWorkspace(
   operations: RunOperations = defaultOperations,
 ): Promise<RunResult> {
   const requested = options.sync ?? 'auto';
+  const timings = options.timings ?? new PhaseTimings();
+  const result = (value: Omit<RunResult, 'timings' | 'scan'>, scan: ScanStats): RunResult => {
+    timings.finish();
+    return { ...value, scan, timings: timings.snapshot() };
+  };
 
   if (options.unmanaged === true) {
     if (requested === 'plan' || requested === 'apply') {
@@ -391,34 +433,40 @@ export async function runWorkspace(
       ...(options.owner === undefined ? {} : { owner: options.owner }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),
+      timings,
       unmanaged: true,
     });
-    return {
+    return result({
       state: exec.state,
       sync: null,
       exec,
       ...(exec.replicaId === undefined ? {} : { replicaId: exec.replicaId }),
-    };
+    }, emptyScanStats());
   }
 
   if (requested === 'plan') {
     const { sync, required } = await syncForRun(client, config, host, options, operations);
     const syncOnly = syncOnlyState(requested, required);
-    return { state: syncOnly ?? 'sync-planned', sync, exec: null, ...(sync?.replicaId === undefined ? {} : { replicaId: sync.replicaId }) };
+    return result({ state: syncOnly ?? 'sync-planned', sync, exec: null, ...(sync?.replicaId === undefined ? {} : { replicaId: sync.replicaId }) }, mergeScanStats(sync?.scanStats));
   }
 
   // Pool agent: open once and hold one claim across sync and its execution. The desired digest is
-  // computed before the claim so manifest matching can select an already-materialized replica.
+  // computed from the same single scan the sync then reuses, so manifest matching and the commit
+  // describe one snapshot of the tree.
   const excludes = excludesOf(config, options.excludes);
-  const agentMatcher = requested === 'never' ? undefined : await compileAgentMatcher(client, excludes);
-  const desiredManifestDigest = agentMatcher === undefined
+  const agentMatcher = requested === 'never'
     ? undefined
-    : await scanDesiredDigest(client, config, options, agentMatcher);
-  const matcherDigest = agentMatcher?.matcherDigest ?? await compileMatcherDigest(client, excludes);
+    : await timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes));
+  const prepared = agentMatcher === undefined
+    ? undefined
+    : await prepareScan(client, config, options, agentMatcher);
+  const desiredManifestDigest = prepared?.scanned.digest;
+  const matcherDigest = prepared?.matcherDigest
+    ?? await timings.measure('matcherCompile', () => compileMatcherDigest(client, excludes));
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
-    claim = await acquireClaim(client, {
+    claim = await timings.measure('claimAcquire', () => acquireClaim(client, {
       workspaceId: config.name,
       root: host.root,
       ...(options.owner === undefined ? {} : { owner: options.owner }),
@@ -429,11 +477,11 @@ export async function runWorkspace(
       matcherDigest,
       excludes,
       signal: options.signal,
-    });
+    }));
     let sync: RunSyncSummary | null = null;
     if (requested !== 'never') {
-      const prepared = await syncForRun(client, config, host, options, operations, claim);
-      sync = prepared.sync;
+      const preparedSync = await syncForRun(client, config, host, options, operations, claim, prepared);
+      sync = preparedSync.sync;
     }
     await options.beforeExec?.();
     const exec = await operations.exec(client, {
@@ -452,14 +500,16 @@ export async function runWorkspace(
         : {}),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),
+      timings,
     });
-    return {
+    return result({
       state: exec.state,
       sync,
       exec,
       replicaId: claim.replicaId,
-    };
+    }, mergeScanStats(prepared?.scanned.stats, sync?.scanStats));
   } finally {
-    await claim?.release();
+    const held = claim;
+    if (held !== undefined) await timings.measure('release', () => held.release());
   }
 }

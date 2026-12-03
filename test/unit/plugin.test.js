@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
-import plugin, { backgroundExecOutput, execOutput, runOutput, storedJobOutput } from '../../dist/plugin/index.js';
+import plugin, { runOutput, storedJobOutput } from '../../dist/plugin/index.js';
 import { configPaths } from '../../dist/config.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -79,12 +79,11 @@ function tool(tools, name) {
 const context = { sessionID: 'ses_test', agent: 'build', messageID: 'msg_test', id: 'call_test' };
 
 describe('OpenCode plugin surface', () => {
-  test('registers the fourteen V2 tools with input and output schemas', async () => {
+  test('registers the thirteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
         'tug_download',
-        'tug_exec',
         'tug_fetch',
         'tug_gc',
         'tug_hosts',
@@ -115,7 +114,7 @@ describe('OpenCode plugin surface', () => {
         assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
         assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
       }
-      for (const name of ['tug_exec', 'tug_run', 'tug_job_status']) {
+      for (const name of ['tug_run', 'tug_job_status']) {
         assert.ok(tool(tools, name).output.properties.replicaId, `${name} output lacks replicaId`);
       }
       assert.ok(tool(tools, 'tug_jobs').output.properties.jobs.items.properties.replicaId);
@@ -256,11 +255,13 @@ describe('OpenCode plugin surface', () => {
     }
   });
 
-  test('scratch exec carries its target through the permissions', async () => {
+  test('a scratch run carries its target through the permissions', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      await assert.rejects(tool(tools, 'tug_exec').execute({ host: 'node', target: 'scratch', argv: ['true'] }, context));
+      await assert.rejects(tool(tools, 'tug_run').execute({ host: 'node', target: 'scratch', argv: ['true'] }, context));
+      assert.equal(permissions[0].action, 'tug.run');
       assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[1].action, 'shell');
       assert.equal(permissions[1].metadata.target, 'scratch');
     } finally {
       await cleanup();
@@ -272,7 +273,7 @@ describe('OpenCode plugin surface', () => {
     fs.mkdirSync(chat, { recursive: true });
     const { tools, cleanup } = await register(chat);
     try {
-      const result = tool(tools, 'tug_exec');
+      const result = tool(tools, 'tug_run');
       await assert.rejects(
         result.execute({ host: 'node', argv: ['true'] }, context),
         /TARGET_REQUIRED|no project workspace/,
@@ -282,12 +283,12 @@ describe('OpenCode plugin surface', () => {
     }
   });
 
-  test('exec evaluates shell permissions for host and exact argv before connecting', async () => {
+  test('run evaluates the run and shell permissions for host and exact argv before connecting', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      const result = tool(tools, 'tug_exec');
+      const result = tool(tools, 'tug_run');
       await assert.rejects(result.execute({ host: 'node', argv: ['echo', 'hello world'] }, context));
-      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.exec', 'shell']);
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.run', 'shell']);
       assert.deepEqual(permissions[1].resources, ["echo 'hello world'"]);
       assert.deepEqual(permissions[1].save, ["echo 'hello world'"]);
       assert.match(permissions[0].resources[0], /"host":"node"/);
@@ -296,13 +297,13 @@ describe('OpenCode plugin surface', () => {
     }
   });
 
-  test('exec approval changes when an environment value changes', async () => {
+  test('run approval changes when an environment value changes', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      const result = tool(tools, 'tug_exec');
+      const result = tool(tools, 'tug_run');
       await assert.rejects(result.execute({ host: 'node', argv: ['true'], env: { MODE: 'one' } }, context));
       await assert.rejects(result.execute({ host: 'node', argv: ['true'], env: { MODE: 'two' } }, context));
-      const descriptors = permissions.filter((entry) => entry.action === 'tug.exec').map((entry) => entry.resources[0]);
+      const descriptors = permissions.filter((entry) => entry.action === 'tug.run').map((entry) => entry.resources[0]);
       assert.equal(descriptors.length, 2);
       assert.notEqual(descriptors[0], descriptors[1]);
     } finally {
@@ -371,6 +372,20 @@ describe('OpenCode plugin surface', () => {
       await assert.rejects(tool(tools, 'tug_gc').execute({ host: 'node', dryRun: false, minAge: '1h' }, context));
       assert.equal(permissions[1].metadata.dryRun, false);
       assert.equal(permissions[1].metadata.minAgeMs, 3_600_000);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('a process scan asks for its own permission before connecting', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(
+        tool(tools, 'tug_status').execute({ host: 'node', processes: true }, context),
+      );
+      assert.equal(permissions.length, 1);
+      assert.equal(permissions[0].action, 'tug.processes');
+      assert.match(permissions[0].resources[0], /^node@test@127\.0\.0\.1:1:.*:processes$/);
     } finally {
       await cleanup();
     }
@@ -480,45 +495,6 @@ test('background exec and job outputs match their declared schemas', async () =>
       'workspace',
     );
     assert.equal(pendingRun.replicaId, null, 'a background result must not borrow the preparation replica');
-
-    const runningExec = execOutput(config, host, ['true'], true, {
-      jobId: 'job-bbbbbbbbbbbbbbbbbbbbbbbb',
-      state: 'running',
-      exitCode: null,
-      signal: null,
-      stdout: Buffer.alloc(0),
-      stderr: Buffer.alloc(0),
-      replicaId: 2,
-      generation: 3,
-      manifestDigest: `sha256:${'2'.repeat(64)}`,
-    }, true, 'workspace');
-    assert.equal(runningExec.replicaId, 2);
-    assertSchema(tool(tools, 'tug_exec').output, runningExec);
-
-    const backgroundExec = backgroundExecOutput(config, host, ['true'], {
-      key: 'plugin-tests\0node\0job-eeeeeeeeeeeeeeeeeeeeeeee',
-      jobId: 'job-eeeeeeeeeeeeeeeeeeeeeeee',
-      sessionID: 'ses_test',
-      workspace: 'plugin-tests',
-      directory: workspace,
-      target: 'workspace',
-      host: 'node',
-      argv: ['true'],
-      state: 'running',
-      supervised: false,
-      replicaId: 5,
-      generation: 2,
-      manifestDigest: `sha256:${'5'.repeat(64)}`,
-      notificationID: 'msg_tug_background',
-      startedAt: 1,
-      stdoutBytes: 0,
-      stderrBytes: 0,
-      stdoutTail: '',
-      stderrTail: '',
-      notified: false,
-    });
-    assert.equal(backgroundExec.replicaId, 5);
-    assertSchema(tool(tools, 'tug_exec').output, backgroundExec);
 
     const stored = storedJobOutput({
       key: 'plugin-tests\0node\0job-cccccccccccccccccccccccc',
