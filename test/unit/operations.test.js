@@ -67,6 +67,15 @@ describe('local artifact targets', () => {
 
 describe('sync cancellation cleanup', () => {
   test('abort during sync.begin waits for the transaction id and aborts it', async () => {
+    // The operation compiles the matcher and scans the source before sync.begin, so waiting a fixed
+    // number of event-loop turns is not enough under load. Poll on a real deadline instead.
+    const waitFor = async (predicate, timeoutMs = 5_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() >= deadline) return;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
     const source = path.join(base, 'sync-source');
     fs.mkdirSync(source);
     const controller = new AbortController();
@@ -95,16 +104,12 @@ describe('sync cancellation cleanup', () => {
       mode: 'apply',
       signal: controller.signal,
     });
-    for (let attempt = 0; attempt < 20 && !calls.some(([method]) => method === 'sync.begin'); attempt += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
+    await waitFor(() => calls.some(([method]) => method === 'sync.begin'));
     assert.ok(calls.some(([method]) => method === 'sync.begin'));
     controller.abort();
     beginResolve({ txnId: 'txn-1' });
     await assert.rejects(operation, /cancelled/);
-    for (let attempt = 0; attempt < 20 && !calls.some(([method]) => method === 'sync.abort'); attempt += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
+    await waitFor(() => calls.some(([method]) => method === 'sync.abort'));
     assert.ok(calls.some(([method, params]) => method === 'sync.abort' && params.txnId === 'txn-1' && params.claimId === 'claim'));
   });
 });
