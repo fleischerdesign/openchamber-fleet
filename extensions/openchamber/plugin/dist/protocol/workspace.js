@@ -121,47 +121,45 @@ function fstatAsync(fd) {
     });
 }
 /**
- * Hash a storable miss and prove the bytes came from the walked object. The descriptor's `fstat`
- * starts in the stream's `open` event and overlaps the reads; the comparison happens only at the
- * end. A differing descriptor means the path was replaced after the walk's `lstat`: the read digest
- * is still emitted (exactly what an uncached scan would read), but the entry is not stored.
+ * Hash a storable miss and prove the bytes came from the walked object.
+ *
+ * The scan owns the descriptor: it opens the path, `fstat`s that descriptor while the reads run,
+ * and closes it only after both finish. Reading through a stream's short-lived `open` fd instead
+ * loses the race under load — the stream can close it before the queued `fstat` is serviced, which
+ * silently costs a cache entry on every such file. A failed or differing descriptor still means
+ * the path was replaced after the walk's `lstat`: the read digest is emitted (exactly what an
+ * uncached scan would read), but the entry is not stored. That check is cache-side, so it never
+ * fails a scan.
  */
-function sha256FileStable(file, expected) {
-    return new Promise((resolve, reject) => {
+async function sha256FileStable(file, expected) {
+    const handle = await fsp.open(file, 'r');
+    try {
+        // Attach the catch immediately: an unverifiable descriptor is an unstable entry, not an error.
+        const descriptor = fstatAsync(handle.fd).catch(() => null);
         const hash = crypto.createHash('sha256');
-        const stream = fs.createReadStream(file);
+        const buffer = Buffer.allocUnsafe(64 * 1024);
         let bytes = 0;
-        let descriptor;
-        stream.on('open', (fd) => {
-            // The stream may close the descriptor before the queued fstat is serviced. A cache-side
-            // check must never fail a scan: an unverifiable descriptor is treated exactly like an
-            // identity mismatch, so the read digest is emitted and the entry is not stored. The catch
-            // attaches immediately so a rejection can never surface as an unhandled one.
-            descriptor = fstatAsync(fd).catch(() => null);
-        });
-        stream.on('data', (chunk) => {
-            bytes += chunk.length;
-            hash.update(chunk);
-        });
-        stream.on('error', reject);
-        stream.on('end', () => {
-            const digest = `sha256:${hash.digest('hex')}`;
-            if (descriptor === undefined) {
-                resolve({ digest, bytes, stable: false });
-                return;
-            }
-            descriptor.then((stats) => {
-                resolve({
-                    digest,
-                    bytes,
-                    stable: stats !== null
-                        && stats.dev === expected.dev
-                        && stats.ino === expected.ino
-                        && stats.ctimeMs === expected.ctimeMs,
-                });
-            });
-        });
-    });
+        for (;;) {
+            const read = await handle.read(buffer, 0, buffer.length, null);
+            if (read.bytesRead === 0)
+                break;
+            bytes += read.bytesRead;
+            hash.update(buffer.subarray(0, read.bytesRead));
+        }
+        const digest = `sha256:${hash.digest('hex')}`;
+        const stats = await descriptor;
+        return {
+            digest,
+            bytes,
+            stable: stats !== null
+                && stats.dev === expected.dev
+                && stats.ino === expected.ino
+                && stats.ctimeMs === expected.ctimeMs,
+        };
+    }
+    finally {
+        await handle.close().catch(() => { });
+    }
 }
 /**
  * Scan a local tree into manifest entries.

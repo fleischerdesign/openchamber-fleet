@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -174,8 +174,33 @@ describe('scan runtime conformance', { skip: !available && `agent binary not bui
     assert.deepEqual(results.bunExtension, results.nodeDist);
   });
 
-  test("Node and Bun read each other's scan cache", { skip: bunSkip }, () => {
-    const nodeThenBun = path.join(base, 'cache-node-to-bun');
+  test('parallel Bun scans store every stable file', { skip: bunSkip }, async () => {
+    // The descriptor must belong to the scan: a stream's short-lived `open` fd can be closed before
+    // the queued `fstat` runs under load, which silently drops a cache entry. Four parallel scans
+    // make that window reachable instead of leaving it to luck.
+    const runs = 4;
+    const results = await Promise.all(Array.from({ length: runs }, (_, index) => {
+      const cacheDir = path.join(base, `cache-parallel-${index}`);
+      return new Promise((resolve, reject) => {
+        execFile(
+          bun,
+          [cacheHelper, moduleRoots.dist, fixture, astFile, cacheDir],
+          { encoding: 'utf8', env: process.env, maxBuffer: 16 * 1024 * 1024 },
+          (error, stdout) => (error ? reject(error) : resolve(JSON.parse(stdout))),
+        );
+      });
+    }));
+    for (const result of results) {
+      assert.equal(result.stats.hits, 0);
+      assert.equal(result.stats.racy, 0);
+      assert.equal(result.stats.unstable, 0, 'every opened descriptor is still the walked object');
+      assert.equal(result.stats.hashed, result.stats.files);
+      assert.equal(result.stats.saved, 'written');
+      assert.equal(result.digest, baseline.digest);
+    }
+  });
+
+  test("Node and Bun read each other's scan cache", { skip: bunSkip }, () => {    const nodeThenBun = path.join(base, 'cache-node-to-bun');
     const nodeWrite = scanCache(process.execPath, moduleRoots.dist, nodeThenBun);
     const bunRead = scanCache(bun, moduleRoots.dist, nodeThenBun);
     assert.equal(nodeWrite.stats.cache, 'absent');

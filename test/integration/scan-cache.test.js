@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -361,21 +362,21 @@ describe('racy and unstable', () => {
   test('a path replaced between lstat and open is unstable and not stored', async () => {
     const root = source('unstable', { 'a.txt': 'OLD!' });
     const target = path.join(root, 'a.txt');
-    const original = fs.createReadStream;
+    const original = fsp.open;
     let armed = true;
-    fs.createReadStream = function patched(file, options) {
+    fsp.open = async function patched(file, flags, mode) {
       if (armed && String(file) === target) {
         armed = false;
         fs.writeFileSync(path.join(root, 'replacement.txt'), 'NEW!');
         fs.renameSync(path.join(root, 'replacement.txt'), target);
       }
-      return original.call(fs, file, options);
+      return original.call(fsp, file, flags, mode);
     };
     let scanned;
     try {
       scanned = await scan(root, { cache: newStore('unstable'), clock: () => FAR_MS });
     } finally {
-      fs.createReadStream = original;
+      fsp.open = original;
     }
     assert.equal(scanned.stats.unstable, 1);
     assert.equal(scanned.stats.saved, 'written');
