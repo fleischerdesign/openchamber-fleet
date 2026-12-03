@@ -79,35 +79,41 @@ function tool(tools, name) {
 const context = { sessionID: 'ses_test', agent: 'build', messageID: 'msg_test', id: 'call_test' };
 
 describe('plugin scan cache adapter policy', () => {
-  test('unset, off and unknown disable the cache; on and verify enable it', async () => {
+  test('unset, on and unknown use the cache; off disables it; verify audits it', async () => {
     const envFor = (value, state) => ({
       HOME: state,
       TUG_STATE_DIR: state,
       ...(value === undefined ? {} : { TUG_SCAN_CACHE: value }),
     });
-    for (const value of [undefined, 'off', 'bogus']) {
-      const state = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-scan-cache-off-'));
-      try {
-        const options = scanCacheOptionsFor(envFor(value, state));
-        assert.equal(options.scanCache, undefined, `${value} must not build a store`);
-        assert.equal(options.scanVerify, undefined);
-        assert.equal(fs.existsSync(path.join(state, 'scan-cache')), false);
-      } finally {
-        fs.rmSync(state, { recursive: true, force: true });
-      }
-    }
-    for (const [value, verify] of [['on', false], ['verify', true]]) {
+    for (const value of [undefined, 'on', 'bogus']) {
       const state = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-scan-cache-on-'));
       try {
         const options = scanCacheOptionsFor(envFor(value, state));
-        assert.ok(options.scanCache, `${value} enables the store`);
-        assert.equal(options.scanVerify === true, verify);
+        assert.ok(options.scanCache, `${value} uses the cache`);
+        assert.equal(options.scanVerify, undefined);
         const loaded = await options.scanCache.load({ realpath: Buffer.from('/none'), dev: 1, ino: 1 }, 0);
         assert.equal(loaded.status, 'absent');
         assert.equal(fs.existsSync(path.join(state, 'scan-cache', 'v1')), true);
       } finally {
         fs.rmSync(state, { recursive: true, force: true });
       }
+    }
+    const offState = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-scan-cache-off-'));
+    try {
+      const off = scanCacheOptionsFor(envFor('off', offState));
+      assert.equal(off.scanCache, undefined, 'off must not build a store');
+      assert.equal(off.scanVerify, undefined);
+      assert.equal(fs.existsSync(path.join(offState, 'scan-cache')), false);
+    } finally {
+      fs.rmSync(offState, { recursive: true, force: true });
+    }
+    const verifyState = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-scan-cache-verify-'));
+    try {
+      const verify = scanCacheOptionsFor(envFor('verify', verifyState));
+      assert.ok(verify.scanCache, 'verify uses the cache');
+      assert.equal(verify.scanVerify, true);
+    } finally {
+      fs.rmSync(verifyState, { recursive: true, force: true });
     }
   });
 });

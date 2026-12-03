@@ -129,10 +129,10 @@ under `TUG_SCAN_CACHE=verify`, where every file is hashed and a stale cached dig
 the fresh one without changing the manifest. See [config.md](config.md#scan-cache) for the
 environment variable and cache location.
 
-`TUG_SCAN_CACHE=on|verify` (off by default) enables the advisory cache for every command that scans
-the local tree: `tug run`, `tug sync` (`--plan` and `--apply`), `tug workspaces own` and the
-matching tools. `--sync never` and `tug exec` do not scan and therefore ignore it. Unknown values
-behave like `off`.
+`TUG_SCAN_CACHE` selects the cache mode (on by default since 0.16.5). `off` disables the advisory
+cache for every command that scans the local tree: `tug run`, `tug sync` (`--plan` and `--apply`),
+`tug workspaces own` and the matching tools; `verify` adds the per-file audit; any other value
+behaves like `on`. `--sync never` and `tug exec` do not scan and therefore ignore it.
 
 `tug run --host auto --tag linux -- cargo test` selects the first configured host carrying every
 requested tag. The selection is an agent decision; there is no UI sync switch.

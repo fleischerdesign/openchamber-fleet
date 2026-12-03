@@ -34,19 +34,12 @@ describe('scan cache adapter policy', () => {
     };
   }
 
-  test('unset, off and unknown disable the cache; on and verify enable it', async () => {
-    for (const value of [undefined, 'off', 'bogus']) {
-      const state = fs.mkdtempSync(path.join(tmp, 'scan-cache-off-'));
-      const options = scanCacheOptionsFor(envFor(value, state));
-      assert.equal(options.scanCache, undefined, `${value} must not build a store`);
-      assert.equal(options.scanVerify, undefined);
-      assert.equal(fs.existsSync(path.join(state, 'scan-cache')), false);
-    }
-    for (const [value, verify] of [['on', false], ['verify', true]]) {
+  test('unset, on and unknown use the cache; off disables it; verify audits it', async () => {
+    for (const value of [undefined, 'on', 'bogus']) {
       const state = fs.mkdtempSync(path.join(tmp, 'scan-cache-on-'));
       const options = scanCacheOptionsFor(envFor(value, state));
-      assert.ok(options.scanCache, `${value} enables the store`);
-      assert.equal(options.scanVerify === true, verify);
+      assert.ok(options.scanCache, `${value} uses the cache`);
+      assert.equal(options.scanVerify, undefined);
       const loaded = await options.scanCache.load({ realpath: Buffer.from('/none'), dev: 1, ino: 1 }, 0);
       assert.equal(loaded.status, 'absent');
       assert.equal(
@@ -55,6 +48,15 @@ describe('scan cache adapter policy', () => {
         'the store lives under the configured state root',
       );
     }
+    const offState = fs.mkdtempSync(path.join(tmp, 'scan-cache-off-'));
+    const off = scanCacheOptionsFor(envFor('off', offState));
+    assert.equal(off.scanCache, undefined, 'off must not build a store');
+    assert.equal(off.scanVerify, undefined);
+    assert.equal(fs.existsSync(path.join(offState, 'scan-cache')), false);
+    const verifyState = fs.mkdtempSync(path.join(tmp, 'scan-cache-verify-'));
+    const verify = scanCacheOptionsFor(envFor('verify', verifyState));
+    assert.ok(verify.scanCache, 'verify uses the cache');
+    assert.equal(verify.scanVerify, true);
   });
 });
 

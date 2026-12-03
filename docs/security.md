@@ -70,9 +70,9 @@ than scan start minus 3 s and the opened descriptor still matches the walk's `ls
 same assumption as the agent stat cache: a content or metadata change advances ctime on the
 filesystem clock, the controller clock does not go backwards, and the filesystem clock is within
 about one second. Residual risk remains on network filesystems with a skewed clock and for mmap
-writers that do not update times until writeback. `TUG_SCAN_CACHE=off` (the default) disables the
-cache; `verify` hashes every file on every scan and reports a non-zero `verifyMismatches`, so a
-rollout can be audited without trusting the cache.
+writers that do not update times until writeback. `TUG_SCAN_CACHE=off` disables the cache (it is on
+by default since 0.16.5); `verify` hashes every file on every scan and reports a non-zero
+`verifyMismatches`, so a rollout can be audited without trusting the cache.
 
 ## Execution
 

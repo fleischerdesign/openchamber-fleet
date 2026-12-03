@@ -50,10 +50,13 @@ function agentPath() {
 /**
  * The adapter policy for the advisory scan cache. This is one of the only two places that read
  * `TUG_SCAN_CACHE`; the scan itself never sees an environment variable.
+ *
+ * The cache is on by default since 0.16.5: only `off` disables it, `verify` additionally hashes
+ * every file, and any other value (unset included) uses the cache.
  */
 export function scanCacheOptionsFor(env = process.env) {
     const value = env.TUG_SCAN_CACHE;
-    if (value !== 'on' && value !== 'verify')
+    if (value === 'off')
         return {};
     return {
         scanCache: createFileScanCacheStore(path.join(configuredStateRoot(env), 'scan-cache', 'v1')),
