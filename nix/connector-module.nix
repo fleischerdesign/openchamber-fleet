@@ -173,7 +173,11 @@ in
 
     agentPackage = mkOption {
       type = types.package;
-      description = "The `tug-agent` package the connector spawns for every session.";
+      description = ''
+        The `tug-agent` package the connector spawns for every session. The module installs it at
+        the stable path `/etc/tug/agent`, so a switch replaces the target without a connector
+        restart; sessions already running keep the binary they started with.
+      '';
     };
 
     user = mkOption {
@@ -352,13 +356,19 @@ in
       "d /var/lib/${stateDirectory} 0700 ${cfg.user} ${cfg.group} -"
     ];
 
+    # The connector is long-lived and reads `agent` once at startup (ADR-0011: a switch must not
+    # kill live sessions). Point it at a stable path whose target the switch replaces, so new
+    # sessions use the new generation's agent without a connector restart; running sessions keep
+    # the agent they were started with.
+    environment.etc."tug/agent".source = "${cfg.agentPackage}/bin/tug-agent";
+
     environment.etc."tug/connector.json" = {
       mode = "0644";
       text = builtins.toJSON {
         version = 1;
         key = toString cfg.keyFile;
         allowlist = allowlistPath;
-        agent = "${cfg.agentPackage}/bin/tug-agent";
+        agent = "/etc/tug/agent";
         agentEnv = cfg.agentEnv;
         relay = cfg.relay;
         bind = cfg.bind;

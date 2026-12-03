@@ -75,7 +75,7 @@
           pname = "tug";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-RadDW5dmysz2L+RF3fHVavD0OuYZ5KNP4Kw7DzbfVHc=";
+          npmDepsHash = "sha256-OnvqNMOxRh5ALRIR/q7f1x7VDJe4jkXJxUKNF88z/Lw=";
           buildPhase = ''
             npm run build
           '';
@@ -143,7 +143,7 @@
             version = packageVersion;
             src = self;
             doCheck = true;
-            npmDepsHash = "sha256-RadDW5dmysz2L+RF3fHVavD0OuYZ5KNP4Kw7DzbfVHc=";
+            npmDepsHash = "sha256-OnvqNMOxRh5ALRIR/q7f1x7VDJe4jkXJxUKNF88z/Lw=";
             nativeBuildInputs = with pkgs; [
               openssh
               git
@@ -221,6 +221,11 @@
             assert inlineConfig.allowlist == "/etc/tug/allowlist";
             assert fileConfig.allowlist == "/etc/tug/allowlist";
             assert fileEvaluated.config.environment.etc ? "tug/allowlist";
+            # The connector reads `agent` once at startup, so the module points it at a stable
+            # path that every switch replaces; a store path would pin the started generation.
+            assert inlineConfig.agent == "/etc/tug/agent";
+            assert fileConfig.agent == "/etc/tug/agent";
+            assert evaluated.config.environment.etc ? "tug/agent";
             pkgs.runCommand "connector-module-check" { } ''
               mkdir -p $out old new
               printf 'key-material\n' > old/iroh.key
