@@ -91,8 +91,10 @@ there is no export/import step and no loss of replicas or identity.
   If both names exist, Tug refuses to start with `MIGRATION_CONFLICT` and names both paths.
 - **Node state.** `~/.local/state/fleet-agent` becomes `~/.local/state/tug-agent`, and each
   workspace's `<root>.fleet` becomes `<root>.tug`. Derived replica `state.json` roots are rewritten
-  atomically and `stat.json` caches are dropped. An open journal refuses the migration
-  (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first.
+  atomically and `stat.json` caches are dropped. An open journal in the legacy `fleet-agent` root,
+  or in a workspace that still carries the `fleet` marker, refuses the migration
+  (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first. A journal written by Tug
+  itself is recovery state and never blocks startup.
 - **Connector key.** The NixOS module copies `/var/lib/openchamber-fleet-connector/iroh.key` to
   `/var/lib/tug-connector/iroh.key` before the first start (root, mode 0600) and leaves
   the old file in place, so node identity and controller pins survive.

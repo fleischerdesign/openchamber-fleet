@@ -194,6 +194,7 @@ not compatibility.
 | Advisory commit growth and replica capacity | CTL-49 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
 | Supervisor admission per host/workspace key and first-attempt retry window | CTL-46 | `test/unit/supervisor.test.js` |
 | Policy save read-modify-write | CTL-47 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
+| Current-root journals never block startup; legacy and `fleet`-marked journals still refuse | MIG-05 | `agent/src/migrate.rs` tests, `test/integration/journal-startup.test.js` |
 | One local scan per run (prepared scan, scan counters, phase timings) | CTL-52 | `test/unit/prepared-scan.test.js`, `test/unit/timing.test.js`, `test/unit/cli.test.js` |
 | Claimed job process-group cleanup before the claim is free; scratch unchanged; setsid escape | EXEC-15 | `agent/src/exec.rs` tests, `test/integration/process-group.test.js` |
 | Process drift diagnostic in status with its own permission | CTL-53 | `test/unit/processes.test.js`, `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
@@ -211,8 +212,8 @@ not compatibility.
 
 ## Current counts
 
-- `cd agent && nix develop .. -c cargo test`: 288 passed.
-- `NODE_ENV=development npm test`: 503 tests, 500 passed, 3 skipped (the migration suite without a
+- `cd agent && nix develop .. -c cargo test`: 292 passed.
+- `NODE_ENV=development npm test`: 504 tests, 501 passed, 3 skipped (the migration suite without a
   v0.12 binary).
 - The clean-break migration suite runs when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; without it,
   those three tests skip.
