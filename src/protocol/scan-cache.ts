@@ -238,8 +238,10 @@ export function decodeScanCache(bytes: Buffer, root: ScanRoot, nowMs: number): C
   if (header.racyMarginMs !== RACY_MARGIN_MS) return discarded('header');
   if (header.rootHex !== root.realpath.toString('hex')) return discarded('root');
   if (header.rootDev !== root.dev || header.rootIno !== root.ino) return discarded('root');
-  if (!Number.isSafeInteger(header.writtenAtMs)) return discarded('header');
-  const writtenAtMs = header.writtenAtMs as number;
+  if (typeof header.writtenAtMs !== 'number' || !Number.isFinite(header.writtenAtMs)) {
+    return discarded('header');
+  }
+  const writtenAtMs = header.writtenAtMs;
   if (writtenAtMs > nowMs + 1000) return discarded('future');
   if (!isSafeCount(header.count)) return discarded('header');
   if (!isSafeCount(header.payloadBytes)) return discarded('header');
@@ -277,6 +279,13 @@ function errorCode(error: unknown): string {
   return typeof code === 'string' ? code : 'error';
 }
 
+/** A local failure with a stable code for the `discarded:<reason>` / `failed:<code>` status. */
+function stateError(reason: string): Error {
+  const error = new Error(reason);
+  (error as NodeJS.ErrnoException).code = reason;
+  return error;
+}
+
 /**
  * File-backed store. The directory is private (`0700`, current user, never a symlink); the cache
  * file is read with `O_NOFOLLOW`, must be a regular owner-only file and is replaced atomically by
@@ -289,9 +298,9 @@ export function createFileScanCacheStore(directory: string): ScanCacheStore {
   async function ensureDirectory(): Promise<void> {
     await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
     const stats = await fsp.lstat(directory);
-    if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('directory');
+    if (!stats.isDirectory() || stats.isSymbolicLink()) throw stateError('directory');
     if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
-      throw new Error('directory-owner');
+      throw stateError('directory-owner');
     }
     await fsp.chmod(directory, 0o700);
   }

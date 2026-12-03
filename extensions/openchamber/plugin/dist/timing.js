@@ -14,6 +14,10 @@ export const RUN_PHASES = [
     'scanWalk',
     /** Hashing regular files during the local source scan. */
     'scanHash',
+    /** Loading the advisory scan cache before the walk. */
+    'scanCacheLoad',
+    /** Saving the scan cache after a successful walk. */
+    'scanCacheSave',
     /** Acquiring the replica claim, including waiting for a free replica. */
     'claimAcquire',
     /** `sync.begin` (or the preview begin for a plan). */
@@ -81,7 +85,10 @@ export function formatTimings(timings) {
 /** The scan counters as one stable line; `scans` must read 1 for a run that walked once. */
 export function formatScanStats(scan) {
     return `scans=${scan.scans} files=${scan.files} hashed=${scan.hashed} `
-        + `bytesHashed=${scan.bytesHashed} walkMs=${Math.round(scan.walkMs)} hashMs=${Math.round(scan.hashMs)}`;
+        + `bytesHashed=${scan.bytesHashed} walkMs=${Math.round(scan.walkMs)} hashMs=${Math.round(scan.hashMs)} `
+        + `hits=${scan.hits} racy=${scan.racy} unstable=${scan.unstable} `
+        + `verifyMismatches=${scan.verifyMismatches} cache=${scan.cache} saved=${scan.saved} `
+        + `loadMs=${Math.round(scan.loadMs)} saveMs=${Math.round(scan.saveMs)}`;
 }
 /** Emit the one-line forms when `TUG_TIMINGS=1`; never writes to stdout. */
 export function emitTimings(timings, scan, env = process.env, write = (line) => process.stderr.write(line)) {

@@ -206,8 +206,9 @@ export function decodeScanCache(bytes, root, nowMs) {
         return discarded('root');
     if (header.rootDev !== root.dev || header.rootIno !== root.ino)
         return discarded('root');
-    if (!Number.isSafeInteger(header.writtenAtMs))
+    if (typeof header.writtenAtMs !== 'number' || !Number.isFinite(header.writtenAtMs)) {
         return discarded('header');
+    }
     const writtenAtMs = header.writtenAtMs;
     if (writtenAtMs > nowMs + 1000)
         return discarded('future');
@@ -252,6 +253,12 @@ function errorCode(error) {
     const code = error?.code;
     return typeof code === 'string' ? code : 'error';
 }
+/** A local failure with a stable code for the `discarded:<reason>` / `failed:<code>` status. */
+function stateError(reason) {
+    const error = new Error(reason);
+    error.code = reason;
+    return error;
+}
 /**
  * File-backed store. The directory is private (`0700`, current user, never a symlink); the cache
  * file is read with `O_NOFOLLOW`, must be a regular owner-only file and is replaced atomically by
@@ -264,9 +271,9 @@ export function createFileScanCacheStore(directory) {
         await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
         const stats = await fsp.lstat(directory);
         if (!stats.isDirectory() || stats.isSymbolicLink())
-            throw new Error('directory');
+            throw stateError('directory');
         if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
-            throw new Error('directory-owner');
+            throw stateError('directory-owner');
         }
         await fsp.chmod(directory, 0o700);
     }

@@ -60,15 +60,23 @@ describe('phase timings', () => {
     timings.finish();
     const snapshot = timings.snapshot();
     assert.match(formatTimings(snapshot), /^matcherCompile=0ms scanWalk=0ms .* total=0ms$/);
-    assert.equal(formatScanStats({ scans: 1, files: 3, hashed: 3, bytesHashed: 9, walkMs: 1.4, hashMs: 0.6 }), 'scans=1 files=3 hashed=3 bytesHashed=9 walkMs=1 hashMs=1');
+    const empty = {
+      scans: 1, files: 3, hashed: 3, bytesHashed: 9, walkMs: 1.4, hashMs: 0.6,
+      hits: 0, racy: 0, unstable: 0, clockSkew: 0, verifyMismatches: 0,
+      cache: 'absent', saved: 'written', loadMs: 2.4, saveMs: 0.2,
+    };
+    assert.equal(
+      formatScanStats(empty),
+      'scans=1 files=3 hashed=3 bytesHashed=9 walkMs=1 hashMs=1 hits=0 racy=0 unstable=0 verifyMismatches=0 cache=absent saved=written loadMs=2 saveMs=0',
+    );
     const lines = [];
-    emitTimings(snapshot, { scans: 1, files: 0, hashed: 0, bytesHashed: 0, walkMs: 0, hashMs: 0 }, {}, (line) => lines.push(line));
+    emitTimings(snapshot, { ...empty, scans: 0, files: 0, hashed: 0, bytesHashed: 0, walkMs: 0, hashMs: 0, cache: 'off', saved: 'off' }, {}, (line) => lines.push(line));
     assert.deepEqual(lines, []);
     emitTimings(snapshot, undefined, { TUG_TIMINGS: '1' }, (line) => lines.push(line));
     assert.equal(lines.length, 1);
-    emitTimings(snapshot, { scans: 1, files: 0, hashed: 0, bytesHashed: 0, walkMs: 0, hashMs: 0 }, { TUG_TIMINGS: '1' }, (line) => lines.push(line));
+    emitTimings(snapshot, { ...empty, scans: 0, files: 0, hashed: 0, bytesHashed: 0, walkMs: 0, hashMs: 0, cache: 'off', saved: 'off' }, { TUG_TIMINGS: '1' }, (line) => lines.push(line));
     assert.match(lines[1], /^tug: timings: /);
-    assert.match(lines[2], /^tug: scan: scans=1 /);
+    assert.match(lines[2], /^tug: scan: scans=0 files=0 .* cache=off saved=off /);
   });
 
   test('the local scan reports walk and hash work to the sink and to ScanStats', async () => {
@@ -85,6 +93,10 @@ describe('phase timings', () => {
     assert.equal(scanned.stats.bytesHashed, 3 * 'scan 0\n'.length);
     assert.ok(scanned.stats.walkMs > 0);
     assert.ok(scanned.stats.hashMs > 0);
+    assert.equal(scanned.stats.cache, 'off');
+    assert.equal(scanned.stats.saved, 'off');
+    assert.equal(scanned.stats.hits, 0);
+    assert.equal(scanned.stats.loadMs, 0);
   });
 });
 

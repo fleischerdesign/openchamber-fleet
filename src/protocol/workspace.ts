@@ -7,6 +7,12 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { ExcludeMatcher } from '../config.js';
 import type { PhaseTimingSink } from '../timing.js';
+import {
+  identityOf,
+  sameIdentity,
+  storable,
+} from './scan-cache.js';
+import type { CachedFile, FileIdentity, ScanCacheStore, ScanRoot } from './scan-cache.js';
 
 export interface Entry {
   path: string;
@@ -35,45 +41,121 @@ export interface ScannedWorkspace {
 }
 
 /**
- * Minimal scan counters for measurement. Every scan reports one; a run that reuses a prepared scan
- * keeps its counters, so a regression to two walks is visible as `scans: 2`.
+ * Scan counters. Every scan reports one; a run that reuses a prepared scan keeps its counters, so a
+ * regression to two walks is visible as `scans: 2`. The cache fields are advisory diagnostics and
+ * never affect a manifest.
  */
 export interface ScanStats {
   readonly scans: number;
   /** Regular files in the resulting manifest. */
   readonly files: number;
-  /** Regular files whose content was hashed in this scan. */
+  /** Regular files whose content was actually read in this scan (hits: 0; verify: all). */
   readonly hashed: number;
+  /** Bytes consumed by real reads in this scan; the sum of file sizes on a quiescent tree. */
   readonly bytesHashed: number;
   readonly walkMs: number;
   readonly hashMs: number;
+  /** Files whose digest matched a cache entry by identity (verify mode counts them too). */
+  readonly hits: number;
+  /** Misses not stored because `storable` was false with a non-null identity. */
+  readonly racy: number;
+  /** Storable misses not stored because the opened fd did not match the walk's lstat. */
+  readonly unstable: number;
+  /** 1 when the clock-skew rule suppressed storing new entries, else 0. */
+  readonly clockSkew: number;
+  /** Hits whose cached digest differed from a fresh hash (verify mode only). */
+  readonly verifyMismatches: number;
+  /** `off` | `absent` | `loaded` | `discarded:<reason>` | `unavailable:<reason>`. */
+  readonly cache: string;
+  /** `off` | `unchanged` | `written` | `skipped:<reason>` | `failed:<code>`. */
+  readonly saved: string;
+  readonly loadMs: number;
+  readonly saveMs: number;
 }
 
-/** Sum scan counters; a run aggregates the prepared scan and any scan the sync had to do itself. */
+/** Sum numeric scan counters; `cache`/`saved` take the last value that is not `off`. */
 export function mergeScanStats(...values: readonly (ScanStats | undefined)[]): ScanStats {
-  const total: { -readonly [K in keyof ScanStats]: number } = {
+  let scans = 0;
+  let files = 0;
+  let hashed = 0;
+  let bytesHashed = 0;
+  let walkMs = 0;
+  let hashMs = 0;
+  let hits = 0;
+  let racy = 0;
+  let unstable = 0;
+  let clockSkew = 0;
+  let verifyMismatches = 0;
+  let loadMs = 0;
+  let saveMs = 0;
+  let cache = 'off';
+  let saved = 'off';
+  for (const value of values) {
+    if (value === undefined) continue;
+    scans += value.scans;
+    files += value.files;
+    hashed += value.hashed;
+    bytesHashed += value.bytesHashed;
+    walkMs += value.walkMs;
+    hashMs += value.hashMs;
+    hits += value.hits;
+    racy += value.racy;
+    unstable += value.unstable;
+    clockSkew += value.clockSkew;
+    verifyMismatches += value.verifyMismatches;
+    loadMs += value.loadMs;
+    saveMs += value.saveMs;
+    if (value.cache !== 'off') cache = value.cache;
+    if (value.saved !== 'off') saved = value.saved;
+  }
+  return {
+    scans,
+    files,
+    hashed,
+    bytesHashed,
+    walkMs,
+    hashMs,
+    hits,
+    racy,
+    unstable,
+    clockSkew,
+    verifyMismatches,
+    cache,
+    saved,
+    loadMs,
+    saveMs,
+  };
+}
+
+/** The counters of a run that scanned nothing (scratch, or `sync=never`). */
+export function emptyScanStats(): ScanStats {
+  return {
     scans: 0,
     files: 0,
     hashed: 0,
     bytesHashed: 0,
     walkMs: 0,
     hashMs: 0,
+    hits: 0,
+    racy: 0,
+    unstable: 0,
+    clockSkew: 0,
+    verifyMismatches: 0,
+    cache: 'off',
+    saved: 'off',
+    loadMs: 0,
+    saveMs: 0,
   };
-  for (const value of values) {
-    if (value === undefined) continue;
-    total.scans += value.scans;
-    total.files += value.files;
-    total.hashed += value.hashed;
-    total.bytesHashed += value.bytesHashed;
-    total.walkMs += value.walkMs;
-    total.hashMs += value.hashMs;
-  }
-  return total;
 }
 
-/** The counters of a run that scanned nothing (scratch, or `sync=never`). */
-export function emptyScanStats(): ScanStats {
-  return { scans: 0, files: 0, hashed: 0, bytesHashed: 0, walkMs: 0, hashMs: 0 };
+/** Advisory scan options; absent means exactly the uncached 0.16.3 code path. */
+export interface ScanOptions {
+  /** Digest cache; absent = no cache and no extra syscalls. */
+  readonly cache?: ScanCacheStore;
+  /** Hash every file even on a hit; never emit a cached digest. Requires `cache`. */
+  readonly verify?: boolean;
+  /** Wall clock in ms; default Date.now. Tests inject it. */
+  readonly clock?: () => number;
 }
 
 export type UnrepresentableKind =
@@ -110,22 +192,169 @@ function specialKind(stats: fs.Stats): UnrepresentableKind | undefined {
   return undefined;
 }
 
+/** Error code for a cache status reason; cache failures are never thrown at the scan. */
+function reasonOf(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' ? code : 'error';
+}
+
+/** SHA-256 of the bytes read, plus the number of bytes actually consumed. */
+function sha256FileCounted(file: string): Promise<{ digest: string; bytes: number }> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    let bytes = 0;
+    stream.on('data', (chunk) => {
+      bytes += chunk.length;
+      hash.update(chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve({ digest: `sha256:${hash.digest('hex')}`, bytes }));
+  });
+}
+
+/** Callback `fstat` as a promise; `fs/promises` types do not expose it. */
+function fstatAsync(fd: number): Promise<fs.Stats> {
+  return new Promise((resolve, reject) => {
+    fs.fstat(fd, (error, stats) => (error ? reject(error) : resolve(stats)));
+  });
+}
+
+/**
+ * Hash a storable miss and prove the bytes came from the walked object. The descriptor's `fstat`
+ * starts in the stream's `open` event and overlaps the reads; the comparison happens only at the
+ * end. A differing descriptor means the path was replaced after the walk's `lstat`: the read digest
+ * is still emitted (exactly what an uncached scan would read), but the entry is not stored.
+ */
+function sha256FileStable(
+  file: string,
+  expected: FileIdentity,
+): Promise<{ digest: string; bytes: number; stable: boolean }> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    let bytes = 0;
+    let descriptor: Promise<fs.Stats> | undefined;
+    stream.on('open', (fd) => {
+      descriptor = fstatAsync(fd);
+    });
+    stream.on('data', (chunk) => {
+      bytes += chunk.length;
+      hash.update(chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => {
+      const digest = `sha256:${hash.digest('hex')}`;
+      if (descriptor === undefined) {
+        resolve({ digest, bytes, stable: false });
+        return;
+      }
+      descriptor.then((stats) => {
+        resolve({
+          digest,
+          bytes,
+          stable: stats.dev === expected.dev
+            && stats.ino === expected.ino
+            && stats.ctimeMs === expected.ctimeMs,
+        });
+      }, reject);
+    });
+  });
+}
+
 /**
  * Scan a local tree into manifest entries.
  *
  * `timings` is observational only: when present, the walk (readdir/lstat/readlink) and the file
  * hashing are reported separately so a slow scan can be attributed without changing the result.
+ *
+ * `options` adds the advisory digest cache. Without it the scan performs exactly the uncached
+ * syscalls and returns the same entries, digest and blobs. Every manifest field except `digest`
+ * always comes from this walk's `lstat`; a cached digest is used only when the identity matches.
  */
 export async function scanWorkspace(
   root: string,
   excludes: ExcludeMatcher,
   timings?: PhaseTimingSink,
+  options?: ScanOptions,
 ): Promise<ScannedWorkspace> {
   const entries: Entry[] = [];
   const blobs = new Map<string, string>();
   let specialModeCount = 0;
   const specialModePaths: string[] = [];
   const unrepresentable: { path: string; kind: UnrepresentableKind; sortKey: Buffer }[] = [];
+
+  const cache = options?.cache;
+  const clock = options?.clock ?? Date.now;
+  const verify = options?.verify === true && cache !== undefined;
+  let cacheStatus = 'off';
+  let savedStatus = 'off';
+  let loadMs = 0;
+  let saveMs = 0;
+  let scanRoot: ScanRoot | undefined;
+  let scanStartMs: number | undefined;
+  let loaded: ReadonlyMap<string, CachedFile> = new Map();
+  let loadedSize = 0;
+  let hits = 0;
+  let racy = 0;
+  let unstable = 0;
+  let verifyMismatches = 0;
+  let clockSkew = 0;
+  let hashed = 0;
+  let maxCtimeMs = 0;
+  const hitEntries = new Map<string, CachedFile>();
+  const missEntries = new Map<string, CachedFile>();
+
+  // One load per scan, before the walk. Every failure is a status, never an error.
+  if (cache !== undefined) {
+    const started = performance.now();
+    try {
+      const start = clock();
+      if (!Number.isFinite(start)) {
+        throw Object.assign(new Error('clock'), { code: 'clock' });
+      }
+      scanStartMs = start;
+      const realRoot = await fsp.realpath(root, { encoding: 'buffer' });
+      const rootStats = await fsp.stat(realRoot);
+      if (!rootStats.isDirectory()) {
+        cacheStatus = 'unavailable:root';
+      } else if (!Number.isSafeInteger(rootStats.dev) || !Number.isSafeInteger(rootStats.ino)) {
+        cacheStatus = 'unavailable:root-identity';
+      } else {
+        scanRoot = { realpath: realRoot, dev: rootStats.dev, ino: rootStats.ino };
+      }
+    } catch (error) {
+      cacheStatus = `unavailable:${reasonOf(error)}`;
+    }
+    if (cacheStatus === 'off' && scanRoot !== undefined && scanStartMs !== undefined) {
+      try {
+        const result = await cache.load(scanRoot, scanStartMs);
+        if (result === null || typeof result !== 'object' || typeof result.status !== 'string') {
+          cacheStatus = 'unavailable:invalid';
+        } else if (result.status === 'loaded') {
+          if (result.files instanceof Map) {
+            loaded = result.files;
+            loadedSize = result.files.size;
+            cacheStatus = 'loaded';
+          } else {
+            cacheStatus = 'unavailable:invalid';
+          }
+        } else if (result.status === 'absent') {
+          cacheStatus = 'absent';
+        } else if (result.status === 'discarded' && typeof result.reason === 'string') {
+          cacheStatus = `discarded:${result.reason}`;
+        } else if (result.status === 'unavailable' && typeof result.reason === 'string') {
+          cacheStatus = `unavailable:${result.reason}`;
+        } else {
+          cacheStatus = 'unavailable:invalid';
+        }
+      } catch (error) {
+        cacheStatus = `unavailable:${reasonOf(error)}`;
+      }
+    }
+    loadMs = performance.now() - started;
+    timings?.add('scanCacheLoad', loadMs);
+  }
 
   let walkMs = 0;
   let hashMs = 0;
@@ -202,8 +431,53 @@ export async function scanWorkspace(
         });
         await visit(childRelative);
       } else if (stats.isFile()) {
-        const digest = await measured('scanHash', () => sha256File(absolute));
-        bytesHashed += stats.size;
+        const active = scanRoot !== undefined && scanStartMs !== undefined;
+        const identity = active ? identityOf(stats) : null;
+        if (active) maxCtimeMs = Math.max(maxCtimeMs, stats.ctimeMs);
+        const cached = identity === null ? undefined : loaded.get(childRelative);
+        const isHit = identity !== null && cached !== undefined && sameIdentity(cached, identity);
+        let digest: string;
+        if (isHit && identity !== null && cached !== undefined) {
+          hits += 1;
+          if (verify) {
+            const read = await measured('scanHash', () => sha256FileCounted(absolute));
+            hashed += 1;
+            bytesHashed += read.bytes;
+            digest = read.digest;
+            if (read.digest === cached.digest) {
+              hitEntries.set(childRelative, { ...identity, digest: read.digest });
+            } else {
+              verifyMismatches += 1;
+              if (scanStartMs !== undefined && storable(identity, scanStartMs)) {
+                hitEntries.set(childRelative, { ...identity, digest: read.digest });
+              }
+            }
+          } else {
+            digest = cached.digest;
+            hitEntries.set(childRelative, { ...identity, digest });
+          }
+        } else if (
+          scanRoot !== undefined
+          && scanStartMs !== undefined
+          && identity !== null
+          && storable(identity, scanStartMs)
+        ) {
+          const read = await measured('scanHash', () => sha256FileStable(absolute, identity));
+          hashed += 1;
+          bytesHashed += read.bytes;
+          digest = read.digest;
+          if (read.stable) {
+            missEntries.set(childRelative, { ...identity, digest });
+          } else {
+            unstable += 1;
+          }
+        } else {
+          const read = await measured('scanHash', () => sha256FileCounted(absolute));
+          hashed += 1;
+          bytesHashed += read.bytes;
+          digest = read.digest;
+          if (cache !== undefined && identity !== null) racy += 1;
+        }
         entries.push({
           path: childRelative,
           type: 'file',
@@ -221,6 +495,42 @@ export async function scanWorkspace(
   specialModePaths.sort((left, right) =>
     Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8')));
   unrepresentable.sort((left, right) => Buffer.compare(left.sortKey, right.sortKey));
+
+  // Save after a successful walk. Clock skew suppresses new entries; hits are kept.
+  if (cache !== undefined) {
+    if (scanRoot === undefined || scanStartMs === undefined) {
+      savedStatus = 'skipped:no-root';
+    } else {
+      try {
+        if (maxCtimeMs > clock() + 1000) clockSkew = 1;
+      } catch {
+        // An unusable clock cannot prove skew; keep the scan's result unchanged.
+      }
+      const noStoredMiss = clockSkew === 1 || missEntries.size === 0;
+      const unchanged = cacheStatus === 'loaded'
+        && noStoredMiss
+        && hits === loadedSize
+        && verifyMismatches === 0;
+      if (unchanged) {
+        savedStatus = 'unchanged';
+      } else {
+        const savedSet = new Map(hitEntries);
+        if (clockSkew === 0) {
+          for (const [entryPath, value] of missEntries) savedSet.set(entryPath, value);
+        }
+        const started = performance.now();
+        try {
+          const result = await cache.save(scanRoot, scanStartMs, savedSet);
+          savedStatus = typeof result === 'string' ? result : 'failed:invalid';
+        } catch (error) {
+          savedStatus = `failed:${reasonOf(error)}`;
+        }
+        saveMs = performance.now() - started;
+        timings?.add('scanCacheSave', saveMs);
+      }
+    }
+  }
+
   const files = entries.reduce((count, entry) => entry.type === 'file' ? count + 1 : count, 0);
   return {
     entries,
@@ -241,10 +551,19 @@ export async function scanWorkspace(
     stats: {
       scans: 1,
       files,
-      hashed: files,
+      hashed,
       bytesHashed,
       walkMs,
       hashMs,
+      hits,
+      racy,
+      unstable,
+      clockSkew,
+      verifyMismatches,
+      cache: cacheStatus,
+      saved: savedStatus,
+      loadMs,
+      saveMs,
     },
   };
 }
