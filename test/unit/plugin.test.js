@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
-import plugin, { runOutput, storedJobOutput } from '../../dist/plugin/index.js';
+import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
 import { configPaths } from '../../dist/config.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -77,6 +77,40 @@ function tool(tools, name) {
 }
 
 const context = { sessionID: 'ses_test', agent: 'build', messageID: 'msg_test', id: 'call_test' };
+
+describe('plugin scan cache adapter policy', () => {
+  test('unset, off and unknown disable the cache; on and verify enable it', async () => {
+    const envFor = (value, state) => ({
+      HOME: state,
+      TUG_STATE_DIR: state,
+      ...(value === undefined ? {} : { TUG_SCAN_CACHE: value }),
+    });
+    for (const value of [undefined, 'off', 'bogus']) {
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-scan-cache-off-'));
+      try {
+        const options = scanCacheOptionsFor(envFor(value, state));
+        assert.equal(options.scanCache, undefined, `${value} must not build a store`);
+        assert.equal(options.scanVerify, undefined);
+        assert.equal(fs.existsSync(path.join(state, 'scan-cache')), false);
+      } finally {
+        fs.rmSync(state, { recursive: true, force: true });
+      }
+    }
+    for (const [value, verify] of [['on', false], ['verify', true]]) {
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-scan-cache-on-'));
+      try {
+        const options = scanCacheOptionsFor(envFor(value, state));
+        assert.ok(options.scanCache, `${value} enables the store`);
+        assert.equal(options.scanVerify === true, verify);
+        const loaded = await options.scanCache.load({ realpath: Buffer.from('/none'), dev: 1, ino: 1 }, 0);
+        assert.equal(loaded.status, 'absent');
+        assert.equal(fs.existsSync(path.join(state, 'scan-cache', 'v1')), true);
+      } finally {
+        fs.rmSync(state, { recursive: true, force: true });
+      }
+    }
+  });
+});
 
 describe('OpenCode plugin surface', () => {
   test('registers the thirteen V2 tools with input and output schemas', async () => {

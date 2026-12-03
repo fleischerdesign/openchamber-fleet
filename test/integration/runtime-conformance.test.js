@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { compileAgentMatcher, connectProcess } from '../../dist/protocol/operati
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
 const helper = path.resolve('test/fixtures/scan-runtime.mjs');
+const cacheHelper = path.resolve('test/fixtures/scan-cache-runtime.mjs');
 const moduleRoots = {
   dist: path.resolve('dist'),
   extension: path.resolve('extensions/openchamber/plugin/dist'),
@@ -72,6 +73,15 @@ const bunSkip = bunVersion === null && !bunRequired ? `Bun not available at ${bu
 
 function scan(runtime, moduleRoot) {
   const stdout = execFileSync(runtime, [helper, moduleRoot, fixture, astFile], {
+    encoding: 'utf8',
+    env: process.env,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return JSON.parse(stdout);
+}
+
+function scanCache(runtime, moduleRoot, cacheDir) {
+  const stdout = execFileSync(runtime, [cacheHelper, moduleRoot, fixture, astFile, cacheDir], {
     encoding: 'utf8',
     env: process.env,
     maxBuffer: 16 * 1024 * 1024,
@@ -162,6 +172,56 @@ describe('scan runtime conformance', { skip: !available && `agent binary not bui
     assert.deepEqual(results.nodeExtension, results.nodeDist);
     assert.deepEqual(results.bunDist, results.nodeDist);
     assert.deepEqual(results.bunExtension, results.nodeDist);
+  });
+
+  test('parallel Bun scans store every stable file', { skip: bunSkip }, async () => {
+    // The descriptor must belong to the scan: a stream's short-lived `open` fd can be closed before
+    // the queued `fstat` runs under load, which silently drops a cache entry. Four parallel scans
+    // make that window reachable instead of leaving it to luck.
+    const runs = 4;
+    const results = await Promise.all(Array.from({ length: runs }, (_, index) => {
+      const cacheDir = path.join(base, `cache-parallel-${index}`);
+      return new Promise((resolve, reject) => {
+        execFile(
+          bun,
+          [cacheHelper, moduleRoots.dist, fixture, astFile, cacheDir],
+          { encoding: 'utf8', env: process.env, maxBuffer: 16 * 1024 * 1024 },
+          (error, stdout) => (error ? reject(error) : resolve(JSON.parse(stdout))),
+        );
+      });
+    }));
+    for (const result of results) {
+      assert.equal(result.stats.hits, 0);
+      assert.equal(result.stats.racy, 0);
+      assert.equal(result.stats.unstable, 0, 'every opened descriptor is still the walked object');
+      assert.equal(result.stats.hashed, result.stats.files);
+      assert.equal(result.stats.saved, 'written');
+      assert.equal(result.digest, baseline.digest);
+    }
+  });
+
+  test("Node and Bun read each other's scan cache", { skip: bunSkip }, () => {    const nodeThenBun = path.join(base, 'cache-node-to-bun');
+    const nodeWrite = scanCache(process.execPath, moduleRoots.dist, nodeThenBun);
+    const bunRead = scanCache(bun, moduleRoots.dist, nodeThenBun);
+    assert.equal(nodeWrite.stats.cache, 'absent');
+    assert.equal(nodeWrite.stats.saved, 'written');
+    assert.equal(nodeWrite.stats.hashed, nodeWrite.stats.files);
+    assert.equal(bunRead.stats.cache, 'loaded');
+    assert.equal(bunRead.stats.hits, bunRead.stats.files, 'Bun matches every Node identity');
+    assert.equal(bunRead.stats.hashed, 0);
+    assert.equal(bunRead.stats.saved, 'unchanged');
+    assert.equal(bunRead.digest, baseline.digest);
+    assert.deepEqual(bunRead.entries, nodeWrite.entries);
+
+    const bunThenNode = path.join(base, 'cache-bun-to-node');
+    const bunWrite = scanCache(bun, moduleRoots.dist, bunThenNode);
+    const nodeRead = scanCache(process.execPath, moduleRoots.dist, bunThenNode);
+    assert.equal(bunWrite.stats.cache, 'absent');
+    assert.equal(nodeRead.stats.cache, 'loaded');
+    assert.equal(nodeRead.stats.hits, nodeRead.stats.files, 'Node matches every Bun identity');
+    assert.equal(nodeRead.stats.hashed, 0);
+    assert.equal(nodeRead.stats.saved, 'unchanged');
+    assert.equal(nodeRead.digest, baseline.digest);
   });
 
   test('the extension plugin bundle imports under Bun', { skip: bunSkip }, () => {

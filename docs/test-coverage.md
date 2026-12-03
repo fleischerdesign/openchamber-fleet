@@ -192,6 +192,11 @@ not compatibility.
 | Controller source report: special bits, special files, non-UTF-8 names, U+FFFD | SYNC-31 | `test/unit/workspace.test.js` |
 | Explicit replica eviction and CLI plan/apply | CTL-48, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
 | Advisory commit growth and replica capacity | CTL-49 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
+| Controller scan cache format, identity and file store | SCAN-02, SCAN-07, SCAN-08 | `test/unit/scan-cache.test.js` |
+| Scan cache wiring: hits, racy, unstable, skew, verify, roots, failures, concurrency | SCAN-01, SCAN-03…SCAN-06, SCAN-09…SCAN-12, SCAN-16 | `test/integration/scan-cache.test.js` |
+| `TUG_SCAN_CACHE` adapter policy | SCAN-14 | `test/unit/cli.test.js`, `test/unit/plugin.test.js` |
+| Node/Bun scan-cache cross-read | SCAN-13 | `test/integration/runtime-conformance.test.js` |
+| `runWorkspace` with the cache end to end | SCAN-15 | `test/integration/scan-cache.test.js` |
 | Supervisor admission per host/workspace key and first-attempt retry window | CTL-46 | `test/unit/supervisor.test.js` |
 | Policy save read-modify-write | CTL-47 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
 | Current-root journals never block startup; legacy and `fleet`-marked journals still refuse | MIG-05 | `agent/src/migrate.rs` tests, `test/integration/journal-startup.test.js` |
@@ -214,7 +219,7 @@ not compatibility.
 ## Current counts
 
 - `cd agent && nix develop .. -c cargo test`: 295 passed.
-- `NODE_ENV=development npm test`: 505 tests, 502 passed, 3 skipped (the migration suite without a
+- `NODE_ENV=development npm test`: 544 tests, 541 passed, 3 skipped (the migration suite without a
   v0.12 binary).
 - The clean-break migration suite runs when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; without it,
   those three tests skip.

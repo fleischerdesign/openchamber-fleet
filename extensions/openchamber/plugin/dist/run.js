@@ -82,6 +82,8 @@ export async function syncForRun(client, config, host, options, operations = def
                 signal: options.signal,
                 onProgress: options.onSyncProgress,
                 ...(options.timings === undefined ? {} : { timings: options.timings }),
+                ...(options.scanCache === undefined ? {} : { scanCache: options.scanCache }),
+                ...(options.scanVerify === true ? { scanVerify: true } : {}),
                 ...(scan === undefined ? {} : { scan }),
             });
             const sync = summaryOf(mode, result);
@@ -123,7 +125,11 @@ export function backgroundPinTtlMs(timeoutMs) {
 async function prepareScan(client, config, options, matcher) {
     const excludes = excludesOf(config, options.excludes);
     const available = matcher ?? await compileAgentMatcher(client, excludes);
-    const scanned = await scanWorkspace(config.dir, compileMatcherAst(available.ast), options.timings);
+    const scanOptions = {
+        ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
+        ...(options.scanVerify === true ? { verify: true } : {}),
+    };
+    const scanned = await scanWorkspace(config.dir, compileMatcherAst(available.ast), options.timings, options.scanCache === undefined && options.scanVerify !== true ? undefined : scanOptions);
     return {
         source: config.dir,
         excludes,

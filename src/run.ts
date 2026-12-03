@@ -25,7 +25,8 @@ import type {
 import { acquireClaim } from './protocol/claim.js';
 import { endpointIdentity } from './protocol/transport.js';
 import { emptyScanStats, mergeScanStats, scanWorkspace } from './protocol/workspace.js';
-import type { ScanStats } from './protocol/workspace.js';
+import type { ScanOptions, ScanStats } from './protocol/workspace.js';
+import type { ScanCacheStore } from './protocol/scan-cache.js';
 import { compileMatcherAst } from './protocol/matcher.js';
 import type { MatcherAst } from './protocol/matcher.js';
 import type { PreparedScan } from './protocol/operations.js';
@@ -57,6 +58,10 @@ export interface RunOptions {
   readonly idleMs?: number;
   /** Additive phase timings; when absent every measured operation is unchanged. */
   readonly timings?: PhaseTimings;
+  /** Advisory digest cache for this run's one local scan. */
+  readonly scanCache?: ScanCacheStore;
+  /** Hash every file on a cache hit and emit the fresh digest; requires `scanCache`. */
+  readonly scanVerify?: boolean;
 }
 
 export interface RunSyncSummary {
@@ -184,6 +189,8 @@ export async function syncForRun(
         signal: options.signal,
         onProgress: options.onSyncProgress,
         ...(options.timings === undefined ? {} : { timings: options.timings }),
+        ...(options.scanCache === undefined ? {} : { scanCache: options.scanCache }),
+        ...(options.scanVerify === true ? { scanVerify: true } : {}),
         ...(scan === undefined ? {} : { scan }),
       });
       const sync = summaryOf(mode, result);
@@ -245,7 +252,16 @@ async function prepareScan(
 ): Promise<PreparedScan> {
   const excludes = excludesOf(config, options.excludes);
   const available = matcher ?? await compileAgentMatcher(client, excludes);
-  const scanned = await scanWorkspace(config.dir, compileMatcherAst(available.ast), options.timings);
+  const scanOptions: ScanOptions = {
+    ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
+    ...(options.scanVerify === true ? { verify: true } : {}),
+  };
+  const scanned = await scanWorkspace(
+    config.dir,
+    compileMatcherAst(available.ast),
+    options.timings,
+    options.scanCache === undefined && options.scanVerify !== true ? undefined : scanOptions,
+  );
   return {
     source: config.dir,
     excludes,

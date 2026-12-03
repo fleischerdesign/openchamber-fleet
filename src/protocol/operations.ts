@@ -11,7 +11,8 @@ import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import type { CompiledMatcher, MatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
-import type { Entry, ScanStats, ScannedWorkspace, SourceReport } from './workspace.js';
+import type { Entry, ScanOptions, ScanStats, ScannedWorkspace, SourceReport } from './workspace.js';
+import type { ScanCacheStore } from './scan-cache.js';
 import { openTransport, spawnTransport } from './transport.js';
 import type { AgentTransport, HostTransport } from './transport.js';
 import type { PhaseTimingSink, RunPhase } from '../timing.js';
@@ -461,6 +462,10 @@ export interface SyncOptions {
   readonly onProgress?: (progress: SyncProgress) => void | Promise<void>;
   /** Additive phase timings; never changes behaviour. */
   readonly timings?: PhaseTimingSink;
+  /** Advisory digest cache for the sync's own fallback scan (no prepared scan supplied). */
+  readonly scanCache?: ScanCacheStore;
+  /** Hash every file on a hit and emit the fresh digest; requires `scanCache`. */
+  readonly scanVerify?: boolean;
   /**
    * A scan the caller already made for this exact source and exclude set. When it matches, the
    * sync reuses it instead of compiling and walking the tree a second time.
@@ -783,7 +788,16 @@ export async function syncWorkspace(
   } else {
     const agentMatcher = await compileAgentMatcher(client, options.excludes);
     matcherDigest = agentMatcher.matcherDigest;
-    scanned = await scanWorkspace(options.source, compileMatcherAst(agentMatcher.ast), options.timings);
+    const scanOptions: ScanOptions = {
+      ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
+      ...(options.scanVerify === true ? { verify: true } : {}),
+    };
+    scanned = await scanWorkspace(
+      options.source,
+      compileMatcherAst(agentMatcher.ast),
+      options.timings,
+      options.scanCache === undefined && options.scanVerify !== true ? undefined : scanOptions,
+    );
     scanStats = scanned.stats;
   }
   throwIfAborted(options.signal);

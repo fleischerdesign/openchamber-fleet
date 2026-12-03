@@ -14,4 +14,5 @@ export { artifactTarget, canonicalArtifactTarget, connectHost, connectProcess, c
 export { CONTROL, DATA, DATA_HEADER_BYTES, MAX_CONTROL, MAX_DATA, MAX_DATA_BYTES, FrameDecoder, decodeData, encodeControl, encodeData, encodeFrame, } from './protocol/frame.js';
 export { IROH_CONNECT_TIMEOUT_MS, IROH_DEFAULT_RELAY, connectionOptionsFor, endpointFields, endpointIdentity, irohArgs, irohHelperPath, irohKeyPath, irohTransport, irohTransportPaths, openTransport, sshArgs, spawnTransport, sshTransport, } from './protocol/transport.js';
 export { manifestDigest, scanWorkspace, sha256File } from './protocol/workspace.js';
+export { createFileScanCacheStore, decodeScanCache, encodeScanCache, identityOf, RACY_MARGIN_MS, sameIdentity, scanCacheFileName, storable, } from './protocol/scan-cache.js';
 //# sourceMappingURL=index.js.map

@@ -27,6 +27,9 @@ import type { RunSyncMode } from './run.js';
 import { inspectProcesses, unavailableProcessReport } from './processes.js';
 import type { ProcessReport } from './processes.js';
 import { scratchConfig } from './scratch.js';
+import { configuredStateRoot } from './jobs/paths.js';
+import { createFileScanCacheStore } from './protocol/scan-cache.js';
+import type { ScanCacheStore } from './protocol/scan-cache.js';
 import { emptyScanStats } from './protocol/workspace.js';
 import { PhaseTimings, emitTimings } from './timing.js';
 import { AgentError, exitCodeFor } from './protocol/errors.js';
@@ -118,6 +121,21 @@ function flagSet(flags: Map<string, string | boolean>, name: string): boolean {
 
 function hostPolicy(host: HostConfig): { maxReplicas: number; idleMs: number } {
   return { maxReplicas: host.maxReplicas, idleMs: host.replicaIdleHours * 3_600_000 };
+}
+
+/**
+ * The adapter policy for the advisory scan cache. This is one of the only two places that read
+ * `TUG_SCAN_CACHE`; the scan itself never sees an environment variable.
+ */
+export function scanCacheOptionsFor(
+  env: NodeJS.ProcessEnv = process.env,
+): { scanCache?: ScanCacheStore; scanVerify?: boolean } {
+  const value = env.TUG_SCAN_CACHE;
+  if (value !== 'on' && value !== 'verify') return {};
+  return {
+    scanCache: createFileScanCacheStore(path.join(configuredStateRoot(env), 'scan-cache', 'v1')),
+    ...(value === 'verify' ? { scanVerify: true } : {}),
+  };
 }
 
 function parse(argv: readonly string[]): Parsed {
@@ -635,6 +653,7 @@ async function cmdSync(parsed: Parsed): Promise<void> {
     );
   }
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
+  const scanOptions = scanCacheOptionsFor();
   try {
     const result = await syncWorkspace(client, {
       workspaceId: config.name,
@@ -649,6 +668,7 @@ async function cmdSync(parsed: Parsed): Promise<void> {
       ...(acceptRoot === undefined ? {} : { acceptRoot }),
       ...hostPolicy(host),
       ...(typeof tokenFlag === 'string' ? { planToken: tokenFlag } : {}),
+      ...scanOptions,
     });
     process.stdout.write(`plan ${result.changes.length} change(s) ${result.planDigest}\n`);
     if (result.planToken) process.stdout.write(`plan-token ${result.planToken}\n`);
@@ -781,6 +801,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
     : excludesOf(config, parsed.flags).filter((pattern) => !config.excludes.includes(pattern));
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
   const timings = new PhaseTimings();
+  const scanOptions = flagSet(parsed.flags, 'scratch') || sync === 'never' ? {} : scanCacheOptionsFor();
   try {
     const result = flagSet(parsed.flags, 'scratch')
       ? await execCommand(client, {
@@ -805,6 +826,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         owner: processOwner(),
         ...hostPolicy(host),
         timings,
+        ...scanOptions,
       });
     timings.finish();
     const phaseTimings = timings.snapshot();
@@ -1202,6 +1224,7 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
   const excludes = excludesOf(config, parsed.flags);
   const replica = replicaIdOf(parsed.flags);
   const client = await connectSsh(host, connectOptions(host, parsed.flags));
+  const scanOptions = scanCacheOptionsFor();
   try {
     const plan = await syncWorkspace(client, {
       workspaceId: config.name,
@@ -1213,6 +1236,7 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
       owner: processOwner(),
       ...hostPolicy(host),
       ...(replica === undefined ? {} : { preferReplica: replica }),
+      ...scanOptions,
     });
     const granted = flagSet(parsed.flags, 'yes');
     if (flagSet(parsed.flags, 'json')) {
@@ -1254,6 +1278,7 @@ async function cmdWorkspaces(parsed: Parsed): Promise<void> {
       ...hostPolicy(host),
       ...(plan.planToken === undefined ? {} : { planToken: plan.planToken }),
       ...(replica === undefined ? {} : { preferReplica: replica }),
+      ...scanOptions,
     });
     if (!flagSet(parsed.flags, 'json')) {
       for (const skipped of applied.sweepSkipped ?? []) {

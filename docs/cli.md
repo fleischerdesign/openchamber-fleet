@@ -96,21 +96,43 @@ was removed in 0.16.3, so a session that still calls it gets OpenCode's unknown-
 ```json
 {
   "timings": {
-    "matcherCompile": 2, "scanWalk": 4, "scanHash": 9, "claimAcquire": 12,
-    "syncBegin": 5, "entriesUpload": 3, "plan": 2, "commit": 8,
-    "execStartRtt": 14, "command": 830, "release": 1, "total": 891
+    "matcherCompile": 2, "scanWalk": 4, "scanHash": 9, "scanCacheLoad": 1,
+    "scanCacheSave": 2, "claimAcquire": 12, "syncBegin": 5, "entriesUpload": 3,
+    "plan": 2, "commit": 8, "execStartRtt": 14, "command": 830, "release": 1,
+    "total": 891
   },
-  "scan": { "scans": 1, "files": 42, "hashed": 42, "bytesHashed": 80123,
-            "walkMs": 4.1, "hashMs": 8.7 }
+  "scan": {
+    "scans": 1, "files": 42, "hashed": 0, "bytesHashed": 0,
+    "walkMs": 4.1, "hashMs": 0, "hits": 42, "racy": 0, "unstable": 0,
+    "clockSkew": 0, "verifyMismatches": 0, "cache": "loaded",
+    "saved": "unchanged", "loadMs": 4.2, "saveMs": 0
+  }
 }
 ```
 
-All values are milliseconds except `scan.scans`, `scan.files`, `scan.hashed` and
-`scan.bytesHashed`. `scan.scans` is `1` for a normal run; a value above `1` means the tree was walked
-again and is a regression. `timings.command` is the span from the accepted start to the terminal state and
-includes stream collection. `timings.release` is the claim release. `TUG_TIMINGS=1` writes the same
-numbers to stderr as `tug: timings: …` and `tug: scan: …`; they never appear on stdout unless
-`--json` asks for them.
+All values are milliseconds except `scan.scans`, `scan.files`, `scan.hashed`, `scan.bytesHashed`,
+`scan.hits`, `scan.racy`, `scan.unstable`, `scan.clockSkew` and `scan.verifyMismatches`.
+`scan.scans` is `1` for a normal run; a value above `1` means the tree was walked again and is a
+regression. `timings.command` is the span from the accepted start to the terminal state and includes
+stream collection. `timings.release` is the claim release. `scanCacheLoad` and `scanCacheSave` are
+the advisory cache load and save/GC times; they are `0` when the cache is off or a save is skipped.
+`TUG_TIMINGS=1` writes the same numbers to stderr as `tug: timings: …` and `tug: scan: …`; they
+never appear on stdout unless `--json` asks for them.
+
+`scan.cache` is `off`, `absent`, `loaded`, `discarded:<reason>` or `unavailable:<reason>`;
+`scan.saved` is `off`, `unchanged`, `written`, `skipped:<reason>` or `failed:<code>`. On a warm
+`on` run `hits` equals `files`, `hashed` and `bytesHashed` are `0`, `cache` is `loaded`,
+`saved` is `unchanged` and `scanCacheSave` is `0`. A cold run reports `absent`/`written` and hashes
+every file. `hashed` counts real reads only. `racy` and `unstable` count misses that were not
+stored (too new, or the opened descriptor no longer matched); `verifyMismatches` is non-zero only
+under `TUG_SCAN_CACHE=verify`, where every file is hashed and a stale cached digest is replaced by
+the fresh one without changing the manifest. See [config.md](config.md#scan-cache) for the
+environment variable and cache location.
+
+`TUG_SCAN_CACHE=on|verify` (off by default) enables the advisory cache for every command that scans
+the local tree: `tug run`, `tug sync` (`--plan` and `--apply`), `tug workspaces own` and the
+matching tools. `--sync never` and `tug exec` do not scan and therefore ignore it. Unknown values
+behave like `off`.
 
 `tug run --host auto --tag linux -- cargo test` selects the first configured host carrying every
 requested tag. The selection is an agent decision; there is no UI sync switch.
