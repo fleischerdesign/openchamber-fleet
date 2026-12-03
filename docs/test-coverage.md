@@ -73,7 +73,10 @@ not compatibility.
 | Claim identity recheck against sweep/recreation | CTL-41 | `agent/src/pool.rs`, `test/integration/pool.test.js` |
 | Adopted-workspace foreground never, verifyOnly and SYNC_REQUIRED | CTL-42 | `test/integration/legacy-state.test.js`, `test/unit/operations.test.js` |
 | Trash reclamation and failed-state-rename undo leaving other candidates intact | POOL-13 | `agent/src/pool.rs` tests |
-| Plain exec verifies/restores the committed manifest without a sync policy | EXEC-11 | `test/integration/legacy-state.test.js` |
+| Policy-bound exec (a workspace exec is `sync=never`), refused without the project policy | EXEC-11 | `test/integration/exec-policy.test.js`, `test/integration/legacy-state.test.js` |
+| Excluded untracked content survives adopted, created and background execs | EXEC-13 | `test/integration/exec-policy.test.js`, `test/unit/plugin-exec-policy.test.js`, `test/unit/cli.test.js` |
+| A sync-less `OWNERSHIP_REQUIRED` is non-grantable and redirects to a sync | EXEC-14 | `test/integration/exec-policy.test.js`, `test/unit/operations.test.js` |
+| Bun/Node scan conformance over both module roots | RUNTIME-01 | `test/integration/runtime-conformance.test.js` |
 | Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
 | Damaged replicas remain selectable and heal; corrupt c0 manifest is STORE_CORRUPT when reached | CTL-43 | `agent/src/pool.rs` tests |
 | Replica list reports recovery only for human causes; live and self-healing journals are `state` | WS-15 | `agent/src/pool.rs` tests, `test/integration/recovery-safety.test.js` |

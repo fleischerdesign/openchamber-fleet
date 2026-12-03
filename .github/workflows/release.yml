@@ -23,9 +23,15 @@ jobs:
         run: cargo build --manifest-path agent/Cargo.toml
       - run: npm ci
       - run: npm run typecheck
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
       - run: npm test
         env:
           TUG_AGENT_BIN: agent/target/debug/tug-agent
+          TUG_REQUIRE_BUN: '1'
+          TUG_BUN_VERSION: '1.4.4'
+          TUG_REQUIRE_SETUID: '1'
       - name: Package the portable extension
         run: |
           version="${GITHUB_REF_NAME#v}"

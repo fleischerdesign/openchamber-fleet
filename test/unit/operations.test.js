@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-operations-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -617,7 +618,7 @@ describe('ensureReplica', () => {
         throw new Error(`unexpected ${method}`);
       },
     };
-    const materialized = await ensureReplica(client, active, 'sha256:desired');
+    const materialized = await ensureReplica(client, active, 'sha256:desired', { excludes: [] });
     assert.deepEqual(calls, ['sync.begin']);
     assert.equal(materialized.generation, 4);
     assert.equal(materialized.manifestDigest, 'sha256:desired');
@@ -656,7 +657,7 @@ describe('ensureReplica', () => {
         throw new Error(`unexpected ${method}`);
       },
     };
-    const materialized = await ensureReplica(client, active, 'sha256:desired');
+    const materialized = await ensureReplica(client, active, 'sha256:desired', { excludes: [] });
     const methods = calls.map(([method]) => method);
     assert.deepEqual(methods, ['sync.begin', 'sync.plan', 'sync.commit']);
     assert.equal(materialized.generation, 5);
@@ -681,7 +682,7 @@ describe('ensureReplica', () => {
       },
     };
     await assert.rejects(
-      ensureReplica(client, active, 'sha256:missing'),
+      ensureReplica(client, active, 'sha256:missing', { excludes: [] }),
       (error) => error.code === 'SYNC_REQUIRED' && error.details.replicaId === 1,
     );
     assert.deepEqual(calls, ['sync.begin', 'sync.abort']);
@@ -799,5 +800,103 @@ describe('exec materialization policy', () => {
     const start = calls.find(([method]) => method === 'exec.start');
     assert.ok(start);
     assert.equal(Object.hasOwn(start[1], 'expectedManifestDigest'), false);
+  });
+
+  test('a managed exec without a claim or policy is refused before open or claim', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => Buffer.alloc(0),
+      close() {},
+    };
+    await assert.rejects(
+      startExecCommand(client, { workspaceId: 'guard', root: '/replica', argv: ['true'] }),
+      (error) => error.code === 'INVALID_REQUEST' && /sync policy/.test(error.message),
+    );
+    assert.deepEqual(calls, []);
+  });
+
+  test('an OWNERSHIP_REQUIRED from exec.start is mapped to a non-grantable exec error', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'exec.start') {
+          throw new AgentError('OWNERSHIP_REQUIRED', '3 foreign path(s)', false, {
+            count: 3,
+            replicaId: 2,
+            paths: [{ path: 'late.txt' }],
+            truncated: false,
+          });
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => Buffer.alloc(0),
+      close() {},
+    };
+    await assert.rejects(
+      startExecCommand(client, {
+        workspaceId: 'policy',
+        root: '/replica',
+        argv: ['true'],
+        claim: activeClaim(digest),
+        expectedManifestDigest: digest,
+      }),
+      (error) => {
+        assert.equal(error.code, 'OWNERSHIP_REQUIRED');
+        assert.equal(error.details.grantable, false);
+        assert.equal(error.details.operation, 'exec');
+        assert.equal(error.details.count, 3);
+        assert.equal(error.details.replicaId, 2);
+        assert.match(error.message, /3 path\(s\) in replica 2/);
+        assert.match(error.message, /never grants ownership/);
+        return true;
+      },
+    );
+  });
+
+  test('an OWNERSHIP_REQUIRED from sync.plan during materialization is mapped', async () => {
+    const calls = [];
+    const client = {
+      info: { capabilities: {}, agent: { installationId: 'test' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'sync.begin') return { mode: 'known', txnId: 'txn-policy' };
+        if (method === 'sync.plan') {
+          throw new AgentError('OWNERSHIP_REQUIRED', '1 foreign path', false, {
+            count: 1,
+            replicaId: 1,
+            paths: [],
+          });
+        }
+        if (method === 'sync.abort') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => Buffer.alloc(0),
+      close() {},
+    };
+    await assert.rejects(
+      startExecCommand(client, {
+        workspaceId: 'policy',
+        root: '/replica',
+        argv: ['true'],
+        claim: activeClaim(digest),
+        expectedManifestDigest: digest,
+        syncPolicy: { excludes: ['.env'] },
+      }),
+      (error) => {
+        assert.equal(error.code, 'OWNERSHIP_REQUIRED');
+        assert.equal(error.details.grantable, false);
+        assert.equal(error.details.operation, 'exec');
+        assert.match(error.message, /1 path\(s\) in replica 1/);
+        return true;
+      },
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['sync.begin', 'sync.plan', 'sync.abort']);
   });
 });

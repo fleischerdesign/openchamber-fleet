@@ -107,9 +107,10 @@ there is no export/import step and no loss of replicas or identity.
   Jobs end with their session and plan tokens are short-lived, so finish or discard any open work
   before upgrading.
 
-`tug run` synchronizes first (default `--sync auto`), then executes. `tug exec` is the low-level
-variant when the replica is intentionally current. `--scratch` selects a private per-session remote
-space without a source tree or manifest. Uploads go only into scratch; downloads can read scratch or
+`tug run` synchronizes first (default `--sync auto`), then executes. `tug exec` is `tug run --sync
+never`: its claim carries the project's excludes and it never touches an excluded path. `--scratch`
+selects a private per-session remote space without a source tree or manifest. Uploads go only into
+scratch; downloads can read scratch or
 one named replica (`--replica N`/`replicaId`); with several replicas and no id the read is refused
 with `REPLICA_REQUIRED` instead of guessing replica 0. A background `sync:"never"` job pins a
 committed snapshot and materializes its managed set under the current excludes on the claimed
