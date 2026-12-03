@@ -130,14 +130,18 @@ function fstatAsync(fd) {
  * the path was replaced after the walk's `lstat`: the read digest is emitted (exactly what an
  * uncached scan would read), but the entry is not stored. That check is cache-side, so it never
  * fails a scan.
+ *
+ * `buffer` is one allocation per scan, not per file: the walk is strictly sequential and
+ * `Hash.update` consumes each chunk before the next read starts, so reuse cannot mix file
+ * contents. A fresh 64 KiB buffer per file was measurable (about 300 ms at 20k files) because the
+ * allocation and its garbage dominate a miss.
  */
-async function sha256FileStable(file, expected) {
+async function sha256FileStable(file, expected, buffer) {
     const handle = await fsp.open(file, 'r');
     try {
         // Attach the catch immediately: an unverifiable descriptor is an unstable entry, not an error.
         const descriptor = fstatAsync(handle.fd).catch(() => null);
         const hash = crypto.createHash('sha256');
-        const buffer = Buffer.allocUnsafe(64 * 1024);
         let bytes = 0;
         for (;;) {
             const read = await handle.read(buffer, 0, buffer.length, null);
@@ -195,6 +199,8 @@ export async function scanWorkspace(root, excludes, timings, options) {
     let clockSkew = 0;
     let hashed = 0;
     let maxCtimeMs = 0;
+    // One read buffer for every storable miss in this scan; see sha256FileStable.
+    const hashBuffer = cache === undefined ? undefined : Buffer.allocUnsafe(64 * 1024);
     const hitEntries = new Map();
     const missEntries = new Map();
     // One load per scan, before the walk. Every failure is a status, never an error.
@@ -368,9 +374,10 @@ export async function scanWorkspace(root, excludes, timings, options) {
                 }
                 else if (scanRoot !== undefined
                     && scanStartMs !== undefined
+                    && hashBuffer !== undefined
                     && identity !== null
                     && storable(identity, scanStartMs)) {
-                    const read = await measured('scanHash', () => sha256FileStable(absolute, identity));
+                    const read = await measured('scanHash', () => sha256FileStable(absolute, identity, hashBuffer));
                     hashed += 1;
                     bytesHashed += read.bytes;
                     digest = read.digest;
