@@ -9,6 +9,10 @@ permissions:
   contents: write
 
 jobs:
+  # The suite runs once per release here, and only a passing run lets the release jobs start.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   extension:
     runs-on: ubuntu-latest
     steps:
@@ -16,31 +20,28 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Rust tests
-        run: cargo test --manifest-path agent/Cargo.toml
-      - name: Build agent
-        run: cargo build --manifest-path agent/Cargo.toml
       - run: npm ci
-      - run: npm run typecheck
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-      - run: npm test
-        env:
-          TUG_AGENT_BIN: agent/target/debug/tug-agent
-          TUG_REQUIRE_BUN: '1'
-          TUG_BUN_VERSION: '1.4.4'
-          TUG_REQUIRE_SETUID: '1'
-      - name: Package the portable extension
+      - name: Resolve the release version
         run: |
           version="${GITHUB_REF_NAME#v}"
           if [ "$version" = "$GITHUB_REF_NAME" ]; then
             version="$(node -p 'require("./package.json").version')"
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Package the portable extension
+        run: |
           mkdir -p release
           npm pack --pack-destination release
-          (cd extensions/openchamber && zip -qr "../../release/tug-extension-${version}.zip" .)
+          (cd extensions/openchamber && zip -qr "../../release/tug-extension-${VERSION}.zip" .)
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Check the packaged extension
+        run: |
+          unpacked="$(mktemp -d)"
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+            "release/tug-extension-${VERSION}.zip" "$unpacked"
+          bun node_modules/@openchamber/sdk/scripts/check-guest.ts "$unpacked"
       - uses: actions/upload-artifact@v4
         with:
           name: packages
@@ -180,11 +181,11 @@ jobs:
 
   release:
     # transport-macos is best effort: a runner may never be allocated and the
-    # job is then cancelled. Only the four required jobs gate the release, so a
+    # job is then cancelled. Only the required jobs gate the release, so a
     # cancelled (or failed) macOS job cannot hold it back; the download step
     # still picks up the macOS artifact when one exists.
-    needs: [extension, agent, transport, transport-macos, nix]
-    if: ${{ !cancelled() && needs.extension.result == 'success' && needs.agent.result == 'success' && needs.transport.result == 'success' && needs.nix.result == 'success' }}
+    needs: [ci, extension, agent, transport, transport-macos, nix]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.extension.result == 'success' && needs.agent.result == 'success' && needs.transport.result == 'success' && needs.nix.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -194,7 +195,7 @@ jobs:
       - name: Write checksums
         run: |
           cd release
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:

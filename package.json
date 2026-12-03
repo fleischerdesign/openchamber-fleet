@@ -35,6 +35,7 @@
     "build:extension": "node scripts/build-extension.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.extension.json",
     "test": "npm run build && node --test \"test/**/*.test.js\"",
+    "check:extension": "bun node_modules/@openchamber/sdk/scripts/check-guest.ts extensions/openchamber",
     "prepare": "npm run build"
   },
   "repository": {
