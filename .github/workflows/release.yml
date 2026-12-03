@@ -141,10 +141,11 @@ jobs:
 
   # GitHub does not always allocate an arm64 macOS runner: the job sits in the
   # queue and is cancelled before any step runs ("not acquired by Runner of type
-  # hosted"). That must not block the release: continue-on-error makes a
-  # cancelled job report success to the release job, which still waits for it
-  # so a successful macOS artifact is included. When no runner is allocated,
-  # the release ships without it.
+  # hosted"). That must not block the release. continue-on-error is not enough:
+  # it only covers a failed job, while a cancelled dependency still blocks every
+  # dependent job. The release job therefore names the required jobs explicitly
+  # and still waits for this one, so a macOS artifact is included when a runner
+  # is allocated.
   transport-macos:
     runs-on: macos-15
     continue-on-error: true
@@ -178,10 +179,12 @@ jobs:
         run: nix build .#controller .#tug-agent .#tug-connector .#tug-iroh --print-build-logs
 
   release:
-    # transport-macos is best effort (continue-on-error), so a cancelled macOS
-    # job reports success here and the release still runs; when a runner is
-    # allocated, its artifact is part of the release.
+    # transport-macos is best effort: a runner may never be allocated and the
+    # job is then cancelled. Only the four required jobs gate the release, so a
+    # cancelled (or failed) macOS job cannot hold it back; the download step
+    # still picks up the macOS artifact when one exists.
     needs: [extension, agent, transport, transport-macos, nix]
+    if: ${{ !cancelled() && needs.extension.result == 'success' && needs.agent.result == 'success' && needs.transport.result == 'success' && needs.nix.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
