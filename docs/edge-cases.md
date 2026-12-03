@@ -144,6 +144,27 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | CTL-45 | A 0.13 controller refuses a v0.12 agent after one connection with `UNSUPPORTED_PROTOCOL`; a 0.13 agent refuses a v0.12 journal with `STATE_TOO_OLD` and touches nothing | `test/integration/migration.test.js` with `TUG_AGENT_PREV_BIN` |
 | POOL-14 | Idle time counts from the last recorded claim or release; an agent killed before recording its release leaves the claim time, so eviction can come sooner than a full idle period after the job ended; a dropped SSH connection ends in EOF and records the release normally | `agent/src/pool.rs` release/idle code path |
 
+## Controller scan cache
+
+| ID | Statement | Test |
+|---|---|---|
+| SCAN-01 | With no `ScanOptions` the scan is the 0.16.3 scan: `cache:off`, `saved:off`, no cache syscalls, `scans:1`; `verify` without a store stays off | `test/integration/scan-cache.test.js` (`no options is the 0.16.3 path...`), `test/unit/timing.test.js` |
+| SCAN-02 | A cold scan writes the cache (`absent`/`written`, hashes every file); a warm scan hits every file (`loaded`, `hits=files`, `hashed=0`, `unchanged`) and does not rewrite the file; the directory is `0700`, the file `0600` | `test/integration/scan-cache.test.js` (`a cold scan writes...`), `test/unit/scan-cache.test.js` (`absent, written, loaded and unchanged`) |
+| SCAN-03 | Content, mtime, ctime, size and mode changes, deletes, creates, hardlinks, swaps, file↔symlink/dir/FIFO transitions, narrowed/widened excludes and non-UTF-8 siblings all miss once and stay byte-identical to the uncached scan | `test/integration/scan-cache.test.js` (`every change misses...`) |
+| SCAN-04 | A file inside the 3 s racy margin is hashed but not stored; after the margin it is stored and then hits. Clock skew suppresses new entries and keeps hits | `test/integration/scan-cache.test.js` (`a file inside the margin...`, `clock skew...`) |
+| SCAN-05 | A path replaced between `lstat` and open is `unstable`, emits the read digest and is not stored; a failed descriptor `fstat` is unstable, never a scan failure | `test/integration/scan-cache.test.js` (`a path replaced between lstat and open...`, `a failed descriptor fstat...`) |
+| SCAN-06 | Verify hashes every file, counts `verifyMismatches`, always emits the fresh digest and corrects the cached entry; a clean tree reports zero and unchanged | `test/integration/scan-cache.test.js` (`a poisoned digest...`) |
+| SCAN-07 | Header, root, future time, payload size, checksum, count, tuple, path, ordering and duplicate failures discard the whole file; truncation at every sampled offset and 256 bit flips never load a different entry set | `test/unit/scan-cache.test.js` (`every malformed file...`, `a truncation...`, `256 single-bit flips...`), `test/integration/scan-cache.test.js` (`a truncated or bit-flipped cache...`) |
+| SCAN-08 | A symlinked target is `discarded:symlink`, a group-writable file `discarded:permissions`, an oversized file `too-large`; a symlinked directory is `unavailable` and is never written through | `test/unit/scan-cache.test.js`, `test/integration/scan-cache.test.js` (`a symlinked or group-writable cache file...`, `a symlinked cache directory...`) |
+| SCAN-09 | A cache written with a future clock, or loaded after a clock rollback, is discarded and the tree is scanned uncached | `test/integration/scan-cache.test.js` (`clock rollback and a future file...`) |
+| SCAN-10 | Two roots keep separate files and never share entries; a replaced root inode discards its file | `test/integration/scan-cache.test.js` (`two roots...`, `a replaced root inode...`) |
+| SCAN-11 | A store whose load/save rejects, throws or returns garbage leaves the scan result unchanged with `unavailable`/`failed`; a walk error still rejects and no save happens | `test/integration/scan-cache.test.js` (`a rejecting or garbage store...`, `a scan error is not masked...`) |
+| SCAN-12 | A concurrent writer never causes a stored digest to disagree with its identity; four processes (two Node, two Bun) can save one root while it is mutated, and every published file decodes | `test/integration/scan-cache.test.js` (`never stores a digest...`, `four processes share one cache...`) |
+| SCAN-13 | Node writes and Bun reads a cache and vice versa: `hits=files`, `hashed=0` and the digest equals the uncached scan | `test/integration/runtime-conformance.test.js` (`Node and Bun read each other's scan cache`) |
+| SCAN-14 | `TUG_SCAN_CACHE` unset/`off`/unknown disables the cache and creates no store; `on` and `verify` build the store under the configured state root and set `scanVerify` only for `verify` | `test/unit/cli.test.js`, `test/unit/plugin.test.js` (`scan cache adapter policy`) |
+| SCAN-15 | A `runWorkspace` with the cache commits the same manifest as off; the warm and verify runs are `sync.begin` noops with `scans=1`, and verify reports zero mismatches on a clean tree | `test/integration/scan-cache.test.js` (`on and off produce the same manifest...`) |
+| SCAN-16 | `emptyScanStats`, `mergeScanStats` and `formatScanStats` carry the new counters and last-non-`off` statuses | `test/integration/scan-cache.test.js` (`empty, merge and format...`) |
+
 ## Context, transfers and read-only operations
 
 | ID | Statement | Test |

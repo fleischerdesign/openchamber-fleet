@@ -133,7 +133,11 @@ function sha256FileStable(file, expected) {
         let bytes = 0;
         let descriptor;
         stream.on('open', (fd) => {
-            descriptor = fstatAsync(fd);
+            // The stream may close the descriptor before the queued fstat is serviced. A cache-side
+            // check must never fail a scan: an unverifiable descriptor is treated exactly like an
+            // identity mismatch, so the read digest is emitted and the entry is not stored. The catch
+            // attaches immediately so a rejection can never surface as an unhandled one.
+            descriptor = fstatAsync(fd).catch(() => null);
         });
         stream.on('data', (chunk) => {
             bytes += chunk.length;
@@ -150,11 +154,12 @@ function sha256FileStable(file, expected) {
                 resolve({
                     digest,
                     bytes,
-                    stable: stats.dev === expected.dev
+                    stable: stats !== null
+                        && stats.dev === expected.dev
                         && stats.ino === expected.ino
                         && stats.ctimeMs === expected.ctimeMs,
                 });
-            }, reject);
+            });
         });
     });
 }

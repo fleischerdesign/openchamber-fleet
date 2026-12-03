@@ -148,4 +148,21 @@ export type {
   SshTransport,
 } from './protocol/transport.js';
 export { manifestDigest, scanWorkspace, sha256File } from './protocol/workspace.js';
-export type { Entry, ScannedWorkspace } from './protocol/workspace.js';
+export type { Entry, ScanOptions, ScannedWorkspace } from './protocol/workspace.js';
+export {
+  createFileScanCacheStore,
+  decodeScanCache,
+  encodeScanCache,
+  identityOf,
+  RACY_MARGIN_MS,
+  sameIdentity,
+  scanCacheFileName,
+  storable,
+} from './protocol/scan-cache.js';
+export type {
+  CacheLoad,
+  CachedFile,
+  FileIdentity,
+  ScanCacheStore,
+  ScanRoot,
+} from './protocol/scan-cache.js';

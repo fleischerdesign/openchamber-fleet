@@ -430,3 +430,24 @@ and any path with fewer than two segments, because commit deletes paths.
 be found in the SSH user's `PATH` or given as an absolute path without spaces. An iroh connector
 fixes the agent argv and environment itself; the controller does not choose the agent path for an
 iroh host.
+
+## Scan cache
+
+The controller can cache the SHA-256 digest of regular files it has already hashed for a scan root,
+so a warm run does not read unchanged file content again. The cache is advisory and **off by
+default**.
+
+| `TUG_SCAN_CACHE` | Behaviour |
+|---|---|
+| unset, `off`, or any other value | no cache; the scan is the 0.16.3 scan |
+| `on` | load and save the cache; a cached digest is used only when the file's identity matches |
+| `verify` | use the cache and hash every file; mismatches are reported and the fresh digest is used |
+
+The directory is `<TUG_STATE_DIR or ~/.local/state/tug>/scan-cache/v1/`, one file per real scan-root
+path. It is owner-only (`0700` for the directory, `0600` for the files), checksummed, never read
+through a symlink and discarded whole on any validation failure. It is safe to delete at any time;
+the next scan rebuilds it. It is not written into the repository and is not shared by different
+worktrees (the key is the real path). A cache failure never fails or changes a run.
+`TUG_SCAN_CACHE=verify` hashes every file even on a hit and is the trust check for a rollout; `off`
+is the revert. The counters are in `tug run --json` and `tug_run` metadata (`scan.cache`,
+`scan.saved`, `scan.hits`, `scan.hashed`, `scan.verifyMismatches`).

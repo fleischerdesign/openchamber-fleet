@@ -13,7 +13,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compileExcludes } from '../../dist/config.js';
+import { connectProcess } from '../../dist/protocol/operations.js';
 import { compileMatcherAst } from '../../dist/protocol/matcher.js';
+import { runWorkspace } from '../../dist/run.js';
 import {
   RACY_MARGIN_MS,
   createFileScanCacheStore,
@@ -30,6 +32,17 @@ import { formatScanStats } from '../../dist/timing.js';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-cache-it-'));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
+const agentAvailable = fs.existsSync(agentBinary);
+const bun = process.env.TUG_BUN_BIN ?? 'bun';
+let bunVersion = null;
+try {
+  bunVersion = execFileSync(bun, ['--version'], { encoding: 'utf8' }).trim();
+} catch {
+  // The concurrency test is skipped when Bun is absent, like the runtime-conformance suite.
+}
+const concurrencyHelper = path.resolve('test/fixtures/scan-cache-concurrent.mjs');
 
 const MATCHER = compileMatcherAst({ version: 1, patterns: [] });
 
@@ -372,6 +385,29 @@ describe('racy and unstable', () => {
     assert.equal(readCacheFile(root, 'unstable').header.count, 0, 'no unstable entry is stored');
   });
 
+  test('a failed descriptor fstat is unstable, not a scan failure', async () => {
+    const root = source('fstat-failure', { 'a.txt': 'alpha' });
+    const original = fs.fstat;
+    let calls = 0;
+    fs.fstat = function failing(_fd, callback) {
+      calls += 1;
+      queueMicrotask(() => callback(Object.assign(new Error('EBADF'), { code: 'EBADF' })));
+    };
+    let scanned;
+    try {
+      scanned = await scan(root, { cache: newStore('fstat-failure'), clock: () => FAR_MS });
+    } finally {
+      fs.fstat = original;
+    }
+    assert.equal(calls, 1);
+    assert.equal(scanned.stats.unstable, 1);
+    assert.equal(scanned.stats.hashed, 1);
+    assert.equal(scanned.stats.saved, 'written');
+    const entry = scanned.entries.find((value) => value.path === 'a.txt');
+    assert.equal(entry.digest, sha('alpha'), 'the read digest is still emitted');
+    assert.equal(readCacheFile(root, 'fstat-failure').header.count, 0, 'the entry is not stored');
+  });
+
   test('clock skew suppresses new entries and keeps hits', async () => {
     const root = source('skew', { 'a.txt': 'a', 'b.txt': 'b' });
     const start = Date.now() + 3700;
@@ -688,5 +724,128 @@ describe('scan stats helpers', () => {
       formatScanStats(two),
       /^scans=1 files=3 hashed=3 bytesHashed=30 walkMs=2 hashMs=4 hits=0 racy=1 unstable=1 verifyMismatches=2 cache=discarded:torn saved=written loadMs=1 saveMs=6$/,
     );
+  });
+});
+
+describe('runWorkspace with the cache', { skip: !agentAvailable && `agent binary not built at ${agentBinary}` }, () => {
+  test('on and off produce the same manifest; warm and verify runs are noops with one scan', { timeout: 120_000 }, async () => {
+    const runBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-run-'));
+    const project = path.join(runBase, 'project');
+    const remote = path.join(runBase, 'remote');
+    const agentState = path.join(runBase, 'agent-state');
+    fs.mkdirSync(project);
+    fs.mkdirSync(agentState);
+    fs.writeFileSync(path.join(project, 'a.txt'), 'alpha');
+    fs.writeFileSync(path.join(project, 'b.txt'), 'beta');
+    fs.mkdirSync(path.join(project, 'dir'));
+    fs.writeFileSync(path.join(project, 'dir', 'c.txt'), 'gamma');
+    const config = {
+      name: 'scan-cache-run',
+      dir: project,
+      hosts: {
+        local: {
+          alias: 'local',
+          transport: { kind: 'ssh', ssh: 'u@local', port: 22 },
+          root: remote,
+          tags: [],
+          maxReplicas: 4,
+          replicaIdleHours: 168,
+        },
+      },
+      excludes: [],
+      env: {},
+      shell: 'bash',
+    };
+    const host = config.hosts.local;
+    const previous = process.env.TUG_AGENT_STATE_DIR;
+    process.env.TUG_AGENT_STATE_DIR = agentState;
+    let client;
+    try {
+      client = await connectProcess(agentBinary);
+      // The first run has no injected clock; wait past the racy margin so misses are storable.
+      await new Promise((resolve) => setTimeout(resolve, 3200));
+      const store = createFileScanCacheStore(path.join(runBase, 'cache', 'v1'));
+      const first = await runWorkspace(client, config, host, {
+        argv: ['sh', '-c', 'printf ok'], sync: 'auto', scanCache: store,
+      });
+      assert.equal(first.state, 'succeeded');
+      assert.equal(first.scan.cache, 'absent');
+      assert.equal(first.scan.saved, 'written');
+      assert.equal(first.scan.scans, 1);
+      assert.equal(first.scan.hashed, first.scan.files);
+      const manifest = first.sync.manifestDigest;
+      assert.match(manifest, /^sha256:/);
+
+      const second = await runWorkspace(client, config, host, {
+        argv: ['sh', '-c', 'printf ok'], sync: 'auto', scanCache: store,
+      });
+      assert.equal(second.sync.mode, 'noop');
+      assert.equal(second.scan.cache, 'loaded');
+      assert.equal(second.scan.hits, second.scan.files);
+      assert.equal(second.scan.hashed, 0);
+      assert.equal(second.scan.saved, 'unchanged');
+      assert.equal(second.scan.scans, 1);
+      assert.equal(second.sync.manifestDigest, manifest);
+
+      const off = await runWorkspace(client, config, host, {
+        argv: ['sh', '-c', 'printf ok'], sync: 'auto',
+      });
+      assert.equal(off.sync.mode, 'noop');
+      assert.equal(off.scan.cache, 'off');
+      assert.equal(off.scan.scans, 1);
+      assert.equal(off.sync.manifestDigest, manifest);
+
+      const verify = await runWorkspace(client, config, host, {
+        argv: ['sh', '-c', 'printf ok'], sync: 'auto', scanCache: store, scanVerify: true,
+      });
+      assert.equal(verify.sync.mode, 'noop');
+      assert.equal(verify.scan.hits, verify.scan.files);
+      assert.equal(verify.scan.hashed, verify.scan.files);
+      assert.equal(verify.scan.verifyMismatches, 0);
+      assert.equal(verify.sync.manifestDigest, manifest);
+    } finally {
+      client?.close();
+      if (previous === undefined) delete process.env.TUG_AGENT_STATE_DIR;
+      else process.env.TUG_AGENT_STATE_DIR = previous;
+      fs.rmSync(runBase, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('concurrent cache writers', {
+  skip: bunVersion === null ? `Bun not available at ${bun}` : false,
+}, () => {
+  test('four processes share one cache while a writer mutates the tree', { timeout: 120_000 }, async () => {
+    const root = source('concurrent', { 'a.txt': 'a\n', 'b.txt': 'b\n', 'c.txt': 'c\n' });
+    const cacheDir = path.join(base, 'concurrent-cache');
+    const children = [process.execPath, process.execPath, bun, bun].map((runtime, index) => {
+      const child = spawn(runtime, [concurrencyHelper, path.resolve('dist'), root, cacheDir, '700'], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      return {
+        label: `${runtime === bun ? 'bun' : 'node'}-${index + 1}`,
+        exit: new Promise((resolve) => child.once('exit', (code) => resolve({ code, stderr }))),
+      };
+    });
+    const done = Promise.all(children.map((entry) => entry.exit));
+    const end = Date.now() + 700;
+    let index = 0;
+    while (Date.now() < end) {
+      fs.writeFileSync(path.join(root, 'a.txt'), `mutation ${index}\n`);
+      index += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const exits = await done;
+    for (const [position, exit] of exits.entries()) {
+      assert.equal(exit.code, 0, `${children[position].label}: ${exit.stderr}`);
+    }
+    const clock = () => Date.now() + 10 * 60_000;
+    const cached = await scanWorkspace(root, MATCHER, undefined, {
+      cache: createFileScanCacheStore(cacheDir), clock,
+    });
+    assertSame(cached, await uncached(root), 'after concurrent writers');
+    assert.equal(cached.stats.scans, 1);
   });
 });

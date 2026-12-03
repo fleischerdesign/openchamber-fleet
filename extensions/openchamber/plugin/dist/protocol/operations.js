@@ -383,7 +383,11 @@ export async function syncWorkspace(client, options) {
     else {
         const agentMatcher = await compileAgentMatcher(client, options.excludes);
         matcherDigest = agentMatcher.matcherDigest;
-        scanned = await scanWorkspace(options.source, compileMatcherAst(agentMatcher.ast), options.timings);
+        const scanOptions = {
+            ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
+            ...(options.scanVerify === true ? { verify: true } : {}),
+        };
+        scanned = await scanWorkspace(options.source, compileMatcherAst(agentMatcher.ast), options.timings, options.scanCache === undefined && options.scanVerify !== true ? undefined : scanOptions);
         scanStats = scanned.stats;
     }
     throwIfAborted(options.signal);

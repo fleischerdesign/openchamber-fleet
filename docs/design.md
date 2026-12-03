@@ -92,7 +92,10 @@ connection and exits. The agent has no listener, no credential store, no upgrade
 - `protocol/frame` and `protocol/client`: framing, JSON-RPC, streams, credits, structured error
   details.
 - `protocol/workspace`: local scan, SHA-256 per file, manifest digest sorted by path bytes exactly
-  like the agent.
+  like the agent; an optional advisory digest cache may replace a file's content read when this
+  scan's `lstat` identity matches the recorded one.
+- `protocol/scan-cache`: the advisory per-root digest cache and its private file store (format,
+  identity rule, implementation of the load/save policy).
 - `protocol/claim`: `replica.claim` and the admin/recovery `workspace.lease`, affinity keys and
   release.
 - `protocol/operations`: sync, exec, fetch, status, replica-pool, store GC and pin helpers.
@@ -101,7 +104,8 @@ connection and exits. The agent has no listener, no credential store, no upgrade
 - `status` and `duration`: pure pool summaries and duration parsing shared by the plugin, CLI and
   service.
 - `cli`, `plugin`, `in-process-jobs` and `supervisor`: thin adapters carrying owner, host pool
-  policy, expected manifest, preferred replica and manifest pin through the lifecycle.
+  policy, expected manifest, preferred replica, manifest pin and the `TUG_SCAN_CACHE` policy through
+  the lifecycle.
 
 No transport logic outside `protocol/transport.ts`; no agent logic in the plugin. Plan tokens and
 supervisor admission bind the endpoint identity (`ssh:port` for SSH, `iroh:<nodeId>` for iroh).
@@ -153,6 +157,15 @@ in-memory preview for `mode=plan`.
   or journal files are `STORE_CORRUPT`. A valid cache survives agent restarts: only a legacy
   `fleet` migration (or a cache whose `schema` is missing or not the current one) discards it, so a
   warm no-op verifies by lstat alone instead of hashing the managed tree again on every start.
+- The controller's local scan has its own advisory digest cache (0.16.4, `TUG_SCAN_CACHE`). It is
+  keyed by the scan root's real path and by each file's `dev/ino/mode/size/mtimeMs/ctimeMs`; only
+  `digest` can come from it, and every other manifest field still comes from this scan's `lstat`.
+  A miss is stored only when both timestamps are older than scan start minus 3 s and the opened
+  descriptor is still the walked object; a hit never reads the file. The file is checksummed,
+  owner-only, never followed through a symlink and discarded whole on any validation failure. The
+  cache is off unless `TUG_SCAN_CACHE=on` (or `verify`, which hashes every file and reports
+  mismatches); a cache failure never fails or changes a run. There is no walk cache: per-file
+  `lstat` remains.
 - `sync.plan` adds every desired file blob missing from the store to `needed`, even for unchanged
   paths. The controller uploads `needed` even when `changes` is empty. That is how an adopted or
   old-agent workspace completes the store, and why a no-op `sync.begin` requires every blob to be

@@ -53,6 +53,27 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   descriptor carries environment variable names, never values. An existing project file is
   returned without a permission question.
 
+## Controller scan cache
+
+The advisory scan cache is controller-local state under `<TUG_STATE_DIR or
+~/.local/state/tug>/scan-cache/v1/`. It stores only relative manifest paths and file identities with
+their SHA-256 digests; it never stores agent state, a manifest or a secret. The directory is `0700`
+and files are `0600`; a cache file is opened with `O_NOFOLLOW`, must be a regular file owned by the
+current user, and is discarded whole on any header, root, order, count, size or checksum mismatch.
+The cache is keyed by the scan root's real path, so it is not shared between worktrees.
+
+A cache failure is a miss, never a failed run: load and save errors, an unreadable `/proc`-free
+scan, a symlinked directory, a corrupt or oversized file and a rejected `fstat` all degrade to an
+uncached scan. A cached digest is used only when the current `lstat` identity matches exactly
+`(dev, ino, mode, size, mtimeMs, ctimeMs)`; an entry is recorded only when both timestamps are older
+than scan start minus 3 s and the opened descriptor still matches the walk's `lstat`. This is the
+same assumption as the agent stat cache: a content or metadata change advances ctime on the
+filesystem clock, the controller clock does not go backwards, and the filesystem clock is within
+about one second. Residual risk remains on network filesystems with a skewed clock and for mmap
+writers that do not update times until writeback. `TUG_SCAN_CACHE=off` (the default) disables the
+cache; `verify` hashes every file on every scan and reports a non-zero `verifyMismatches`, so a
+rollout can be audited without trusting the cache.
+
 ## Execution
 
 - `argv` only; no shell mode, so no word splitting or metacharacter expansion from the controller.

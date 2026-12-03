@@ -8,6 +8,8 @@ import { TugError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
 import { inspectProcesses, unavailableProcessReport } from '../processes.js';
+import { configuredStateRoot } from '../jobs/paths.js';
+import { createFileScanCacheStore } from '../protocol/scan-cache.js';
 import { emptyScanStats } from '../protocol/workspace.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
 import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
@@ -44,6 +46,19 @@ function commandText(argv) {
 }
 function agentPath() {
     return agentPathOverride() ?? 'tug-agent';
+}
+/**
+ * The adapter policy for the advisory scan cache. This is one of the only two places that read
+ * `TUG_SCAN_CACHE`; the scan itself never sees an environment variable.
+ */
+export function scanCacheOptionsFor(env = process.env) {
+    const value = env.TUG_SCAN_CACHE;
+    if (value !== 'on' && value !== 'verify')
+        return {};
+    return {
+        scanCache: createFileScanCacheStore(path.join(configuredStateRoot(env), 'scan-cache', 'v1')),
+        ...(value === 'verify' ? { scanVerify: true } : {}),
+    };
 }
 async function sessionDirectoryOf(ctx, context) {
     const sessionID = context?.sessionID;
@@ -373,6 +388,7 @@ export default {
     id: 'tug',
     async setup(ctx) {
         migrateControllerState();
+        const scanOptions = scanCacheOptionsFor();
         const registry = new BackgroundJobs(ctx, agentPath());
         await registry.recoverInterrupted();
         registry.watchSessionDeletion();
@@ -410,6 +426,7 @@ export default {
                 owner: ownerOf(context),
                 ...hostPolicy(host),
                 timings,
+                ...scanOptions,
                 signal: context?.signal,
                 onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                 argv: exec.argv,
@@ -433,6 +450,7 @@ export default {
                     owner: ownerOf(context),
                     ...hostPolicy(host),
                     timings,
+                    ...scanOptions,
                     signal: context?.signal,
                     onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     argv: exec.argv,
@@ -804,6 +822,7 @@ export default {
                                 mode: 'plan',
                                 owner: ownerOf(context),
                                 ...hostPolicy(host),
+                                ...scanOptions,
                                 signal: context?.signal,
                                 onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                             });
@@ -850,6 +869,7 @@ export default {
                             ...hostPolicy(host),
                             ...(approvedPlanToken === undefined ? {} : { planToken: approvedPlanToken }),
                             ...(input.grantOwnership === true ? { grantOwnership: true } : {}),
+                            ...scanOptions,
                             signal: context?.signal,
                             onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                         });
