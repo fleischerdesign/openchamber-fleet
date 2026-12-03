@@ -208,7 +208,7 @@ not compatibility.
 ## Current counts
 
 - `cd agent && nix develop .. -c cargo test`: 284 passed.
-- `NODE_ENV=development npm test`: 468 tests, 465 passed, 3 skipped (the migration suite without a
+- `NODE_ENV=development npm test`: 481 tests, 478 passed, 3 skipped (the migration suite without a
   v0.12 binary).
 - The clean-break migration suite runs when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; without it,
   those three tests skip.
